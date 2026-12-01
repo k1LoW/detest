@@ -177,7 +177,11 @@ func TestObserveRunsReportsTheViolationOnce(t *testing.T) {
 			without, _ := explore(t, model, tc.opts)
 			var log runLog
 			res, _ := explore(t, model, append(slices.Clip(tc.opts), log.option()))
-			if !res.Violated || res.Runs != without.Runs || res.Schedule != without.Schedule {
+			// Workers go on exploring past a violation for as long as the
+			// others take to see it, so only one worker makes as many runs
+			// every time.
+			sameRuns := res.Runs == without.Runs || workerCount(tc.opts) > 1
+			if !res.Violated || !sameRuns || res.Schedule != without.Schedule {
 				t.Fatalf("with ObserveRuns got %s\nwithout it got %s", res.report(), without.report())
 			}
 			counted, reported := log.split()
