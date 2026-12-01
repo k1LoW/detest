@@ -1267,6 +1267,26 @@ func (p *Proc) Step(format string, args ...any) {
 	p.r.depRecord(depAll, true) // what a user's step touches is not known
 }
 
+// Note adds a line to the trace, such as an operation the code under test
+// made on something detest does not simulate. Unlike Step it is no yield
+// point, so no other process runs between it and what p does next, and an
+// exploration makes the same runs, with the same schedules, with or without
+// it. The line shows wherever the trace does, such as under Verbose and in
+// the report of a violation. Exploring runs that keep no trace do not format
+// it.
+func (p *Proc) Note(format string, args ...any) {
+	r := p.r
+	// leave would count the call as one that touches a resource, which an
+	// eager start must not make, so the order back to the scheduler is
+	// leaveSched's, as for SequentialModel.Call.
+	defer r.s.leaveSched()
+	defer r.s.enterAny()()
+	if r.over() {
+		return
+	}
+	r.noteAt(p, format, args...)
+}
+
 // goroutineID returns the current goroutine's id from its stack header.
 func goroutineID() string {
 	buf := make([]byte, 64)

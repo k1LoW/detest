@@ -37,7 +37,7 @@ The process options are `detest.Instances(k)`, `detest.When(func() bool)` (start
 
 ## In a process (`p *detest.Proc`)
 
-`p.Context()` (always pass to the app), `p.Name()`, `p.Step("...")` (a visible yield point with no effect), `p.Choose(label, n)` (explorer tries all n), `p.Spawn(name, fn)`, `p.Now()`, `p.WaitUntil(t)`.
+`p.Context()` (always pass to the app), `p.Name()`, `p.Step("...")` (a visible yield point with no effect), `p.Note("...")` (a trace line that is no yield point, for what the app does outside detest), `p.Choose(label, n)` (explorer tries all n), `p.Spawn(name, fn)`, `p.Now()`, `p.WaitUntil(t)`.
 
 ## Reading state in invariants (`st *detest.State`)
 
