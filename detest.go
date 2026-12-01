@@ -273,6 +273,12 @@ const readsPrefix = "reads:"
 // with the options that bound leaves, with or without either option.
 const boundPrefix = "bound:"
 
+// noChoice is the schedule of a run that made no choice and carries no
+// prefix, which would otherwise be the empty string that leaves Replay and
+// DETEST_REPLAY unset. It is a word rather than a prefix, since a value that
+// ends in a colon cannot be written unquoted in YAML.
+const noChoice = "nochoice"
+
 // MaxRuns caps the number of runs an exhaustive exploration performs.
 // Under IterativeBounding the runs of fewer preemptions a pass makes again
 // are not counted. DETEST_MAX_RUNS overrides n.
@@ -330,7 +336,8 @@ func Workers(n int) Option { return func(s *Sim) { s.workers = n } }
 // replays its wake rule for idle loops with or without the option. One
 // printed by a pass of IterativeBounding under PartialOrder carries
 // "bound:" and the pass's number after "reads:", and replays under that
-// preemption bound. A regression test pins
+// preemption bound. The schedule of a run that made no choice and carries
+// none of these is "nochoice". A regression test pins
 // the counterexample of a bug with it: with
 // ExpectViolation it fails once the bug is fixed, without it it fails while the
 // bug is there. A schedule recorded before the code under test changed
@@ -993,6 +1000,9 @@ func (s *Sim) scheduleOf(r *run) string {
 	if s.lazy != "" {
 		schedule = lazyPrefix + schedule
 	}
+	if schedule == "" {
+		schedule = noChoice
+	}
 	return schedule
 }
 
@@ -1034,6 +1044,8 @@ func cutSchedulePrefixes(sched string) (lazy, reads bool, bound int, rest string
 				return lazy, reads, bound, sched // a bad schedule, reported as one
 			}
 			bound, sched = k, after
+		case sched == noChoice:
+			return lazy, reads, bound, ""
 		default:
 			return lazy, reads, bound, sched
 		}

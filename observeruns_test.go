@@ -212,3 +212,40 @@ func TestObserveRunsReplayedViolation(t *testing.T) {
 		t.Fatalf("the replayed run reached ObserveRuns as %s and %s", counted[0].Schedule, reported[0].Schedule)
 	}
 }
+
+// soloModel declares one process, so that its runs make no choice.
+func soloModel(t *testing.T, s *Sim) {
+	s.Manual("solo", 1, func(p *Proc) error {
+		p.Step("work")
+		return nil
+	})
+}
+
+// A run that makes no choice still has a schedule Replay takes, which
+// makes that run once rather than exploring again.
+func TestObserveRunsScheduleOfARunWithoutChoices(t *testing.T) {
+	opts := []Option{Random(1), MaxRuns(50)}
+	var log runLog
+	res, _ := explore(t, soloModel, append(slices.Clip(opts), log.option()))
+	counted, _ := log.split()
+	if len(counted) != res.Runs || len(counted) == 0 {
+		t.Fatalf("observed %d of %d runs", len(counted), res.Runs)
+	}
+	assertReplays(t, soloModel, opts, counted[0])
+}
+
+// The violation of a run that makes no choice is reported with a schedule
+// that replays it.
+func TestObserveRunsReportedRunWithoutChoices(t *testing.T) {
+	model := func(t *testing.T, s *Sim) {
+		soloModel(t, s)
+		s.AtQuiescence(func(*State) error { return errors.New("always broken") })
+	}
+	var log runLog
+	res, _ := explore(t, model, []Option{log.option()})
+	_, reported := log.split()
+	if !res.Violated || len(reported) != 1 || reported[0].Schedule != noChoice {
+		t.Fatalf("reported %v for %s", reported, res.report())
+	}
+	assertReplays(t, model, nil, reported[0])
+}
