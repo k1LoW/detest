@@ -211,6 +211,10 @@ type run struct {
 	prev       *State
 	version    int
 	idleAt     map[*procType]int
+	// tick counts the steps taken, ExploreAfter's included, which order the
+	// calls and returns a Model records in hist.
+	tick int
+	hist history
 	// idle holds, under PartialOrder, the last idle tick of each loop, as
 	// idleAt does otherwise, changes every change of committed state, and
 	// idleChildren marks a run in which a loop's tick spawned or adopted a
@@ -757,6 +761,7 @@ func (r *run) execute() (v *violation) {
 			}
 			r.sleepIn[ci] = cloneSleep(r.sleep)
 		}
+		r.tick++
 		r.depStart(o, opts, ci)
 		stepEvent := r.depCur()
 		// Moving off a spinner is fairness, not a preemption: it could not
@@ -1287,6 +1292,7 @@ var debugSched = os.Getenv("DETEST_DEBUG") != ""
 // WaitGroup) never reports back; resume detects that once the bubble is idle
 // and parks it as blocked outside, so other processes can run.
 func (r *run) resume(p *Proc) {
+	r.stamp(p)
 	r.current = p
 	r.began.Store(true)
 	if debugSched {

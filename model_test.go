@@ -1,0 +1,340 @@
+package detest
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/k1LoW/detest/db/postgres"
+)
+
+var errSoldOut = errors.New("sold out")
+
+type stockState struct{ N int }
+
+// stockStep accepts a purchase that succeeded while an item was left, a
+// sold out while none was, and any other failure as one that changed
+// nothing.
+func stockStep(st *stockState, op Op) error {
+	if op.Pending {
+		if st.N == 0 {
+			return errors.New("bought with none left")
+		}
+		st.N--
+		return nil
+	}
+	err, _ := op.Result.(error)
+	switch {
+	case err == nil:
+		if st.N == 0 {
+			return errors.New("bought with none left")
+		}
+		st.N--
+	case errors.Is(err, errSoldOut):
+		if st.N > 0 {
+			return fmt.Errorf("sold out with %d left", st.N)
+		}
+	}
+	return nil
+}
+
+// buyFunc is the code under test of the purchase scenarios.
+type buyFunc func(p *Proc, db *sql.DB) error
+
+// conditionalBuy takes the item in one conditional UPDATE, which is atomic.
+func conditionalBuy(p *Proc, db *sql.DB) error {
+	res, err := db.ExecContext(p.Context(), `UPDATE stock SET n = n - 1 WHERE sku = 'apple' AND n > 0`)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errSoldOut
+	}
+	return nil
+}
+
+// readThenWriteBuy reads the stock and writes it back decremented without a
+// lock, which loses an update.
+func readThenWriteBuy(p *Proc, db *sql.DB) error {
+	tx, err := db.BeginTx(p.Context(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var n int
+	if err := tx.QueryRowContext(p.Context(), `SELECT n FROM stock WHERE sku = 'apple'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errSoldOut
+	}
+	if _, err := tx.ExecContext(p.Context(), `UPDATE stock SET n = $1 WHERE sku = 'apple'`, n-1); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// purchase declares buyers of an item in stock, recording each purchase in a
+// Model unless withModel is false.
+func purchase(buy buyFunc, stock int, buyers []string, withModel bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("shop", postgres.New())
+		for _, q := range []string{`CREATE TABLE stock (sku text PRIMARY KEY, n int NOT NULL)`, `CREATE TABLE orders (sku text PRIMARY KEY)`} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Seed(func() {
+			_, _ = db.Exec(`INSERT INTO stock (sku, n) VALUES ('apple', $1)`, stock)
+		})
+		var m *Model[stockState]
+		if withModel {
+			m = NewModel(s, func() stockState { return stockState{N: stock} }, stockStep)
+			m.Final(func(st *State, want stockState) error {
+				row, _ := st.Row(store, "stock", "apple")
+				if got := row.Int64("n"); got != int64(want.N) {
+					return fmt.Errorf("stock %d, model says %d", got, want.N)
+				}
+				return nil
+			})
+		}
+		for _, name := range buyers {
+			s.Manual(name, 1, func(p *Proc) error {
+				if m == nil {
+					return buy(p, db)
+				}
+				call := m.Call(p, "Buy", "apple")
+				err := buy(p, db)
+				call.Return(err)
+				return nil
+			})
+		}
+	}
+}
+
+func TestModelAcceptsAnAtomicPurchase(t *testing.T) {
+	res, _ := explore(t, purchase(conditionalBuy, 1, []string{"alice", "bob"}, true), nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
+// takeThenRead takes the item and then reads the stock in a second
+// statement, so that a fault can fall between the two.
+func takeThenRead(p *Proc, db *sql.DB) error {
+	if err := conditionalBuy(p, db); err != nil {
+		return err
+	}
+	var n int
+	return db.QueryRowContext(p.Context(), `SELECT n FROM stock WHERE sku = 'apple'`).Scan(&n)
+}
+
+// A stall resumes the process into a sleep, after which it runs the
+// statement it stood at without another resume. Its operation starts at the
+// stall's step, and a run with a stall reports nothing.
+func TestModelStartsAnOperationAtAStall(t *testing.T) {
+	res, _ := explore(t, purchase(takeThenRead, 1, []string{"alice", "bob"}, true), []Option{MaxStalls(1, time.Second)})
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
+// A buyer that crashes after taking the item and before its next statement
+// never returns, and the stock it took is still gone. Its operation is
+// tried as applied, which Final accepts.
+func TestModelAppliesAnOperationLeftPendingByACrash(t *testing.T) {
+	res, _ := explore(t, purchase(takeThenRead, 1, []string{"alice", "bob"}, true), []Option{MaxCrashes(1)})
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
+func TestModelRejectsALostUpdate(t *testing.T) {
+	res, _ := explore(t, purchase(readThenWriteBuy, 1, []string{"alice", "bob"}, true), nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "history of 2 operations is not linearizable") || !strings.Contains(res.Err.Error(), "bought with none left") {
+		t.Fatalf("want the lost update reported, got %s", res.report())
+	}
+	replayed, _ := explore(t, purchase(readThenWriteBuy, 1, []string{"alice", "bob"}, true), []Option{Replay(res.Schedule)})
+	if !replayed.Violated || replayed.Err.Error() != res.Err.Error() {
+		t.Fatalf("replaying %s got %s", res.Schedule, replayed.report())
+	}
+}
+
+// Recording operations is no yield point and no choice, so a test explores
+// the same runs with a Model as without one.
+func TestModelExploresTheSameRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"default", nil},
+		{"without eager starts", []Option{EagerStart(false)}},
+		{"iterative bounding", []Option{IterativeBounding()}},
+		{"workers", []Option{Workers(2)}},
+		{"crashes", []Option{MaxCrashes(1)}},
+		{"stalls", []Option{MaxStalls(1, time.Second)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buyers := []string{"alice", "bob", "carol"}
+			with, _ := explore(t, purchase(conditionalBuy, 2, buyers, true), tc.opts)
+			without, _ := explore(t, purchase(conditionalBuy, 2, buyers, false), tc.opts)
+			if with.Violated || without.Violated {
+				t.Fatalf("want no violation, got %s and %s", with.report(), without.report())
+			}
+			if with.Runs != without.Runs || with.MaxDepth != without.MaxDepth {
+				t.Fatalf("with a Model %d runs of depth %d, without %d of depth %d", with.Runs, with.MaxDepth, without.Runs, without.MaxDepth)
+			}
+		})
+	}
+}
+
+// A buyer that decrements the stock and then fails to record the order
+// returns an error with the stock already taken. A predicate on the orders
+// holds, and the model, which takes a failure for no change, does not.
+func TestModelCatchesAFailureThatChangedState(t *testing.T) {
+	splitBuy := func(p *Proc, db *sql.DB) error {
+		if err := conditionalBuy(p, db); err != nil {
+			return err
+		}
+		_, err := db.ExecContext(p.Context(), `INSERT INTO orders (sku) VALUES ('apple')`)
+		return err
+	}
+	res, _ := explore(t, purchase(splitBuy, 2, []string{"alice", "bob"}, true), nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "every order the model accepts fails Final") {
+		t.Fatalf("want the failed purchase that took stock reported, got %s", res.report())
+	}
+}
+
+// A reader that starts after a write returned must see it. A replica that
+// lags makes the history serializable, with the read ordered first, and not
+// linearizable. The reader is called before the write and reads after it
+// returned, so its operation has to start at its first step rather than at
+// the call, a step of a goroutine it starts included.
+func TestModelRejectsAStaleReadAfterAWriteReturned(t *testing.T) {
+	type reg struct{ V int64 }
+	scenario := func(fanOut bool) func(t *testing.T, s *Sim) {
+		return func(t *testing.T, s *Sim) {
+			db, _ := s.DB("kv", postgres.New())
+			for _, q := range []string{`CREATE TABLE primary_kv (k text PRIMARY KEY, v bigint NOT NULL)`, `CREATE TABLE replica_kv (k text PRIMARY KEY, v bigint NOT NULL)`} {
+				if _, err := db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.Seed(func() {
+				_, _ = db.Exec(`INSERT INTO primary_kv VALUES ('x', 0)`)
+				_, _ = db.Exec(`INSERT INTO replica_kv VALUES ('x', 0)`)
+			})
+			m := NewModel(s, func() reg { return reg{} }, func(st *reg, op Op) error {
+				switch op.Name {
+				case "Set":
+					st.V, _ = op.Args[0].(int64)
+				case "Get":
+					if v, _ := op.Result.(int64); v != st.V {
+						return fmt.Errorf("read %d, last write %d", v, st.V)
+					}
+				}
+				return nil
+			})
+			s.Manual("writer", 1, func(p *Proc) error {
+				time.Sleep(500 * time.Millisecond)
+				call := m.Call(p, "Set", int64(1))
+				_, err := db.ExecContext(p.Context(), `UPDATE primary_kv SET v = 1 WHERE k = 'x'`)
+				call.Return(err)
+				return nil
+			})
+			s.Manual("replicator", 1, func(p *Proc) error {
+				time.Sleep(2 * time.Second)
+				_, err := db.ExecContext(p.Context(), `UPDATE replica_kv SET v = (SELECT v FROM primary_kv WHERE k = 'x') WHERE k = 'x'`)
+				return err
+			})
+			s.Manual("reader", 1, func(p *Proc) error {
+				call := m.Call(p, "Get")
+				var v int64
+				var err error
+				read := func() {
+					err = db.QueryRowContext(p.Context(), `SELECT v FROM replica_kv WHERE k = 'x'`).Scan(&v)
+				}
+				// Called before the write, it reads only after the write
+				// returned.
+				time.Sleep(time.Second)
+				if fanOut {
+					var wg sync.WaitGroup
+					wg.Go(read)
+					wg.Wait()
+				} else {
+					read()
+				}
+				if err != nil {
+					call.Return(err)
+					return nil
+				}
+				call.Return(v)
+				return nil
+			})
+		}
+	}
+	for _, fanOut := range []bool{false, true} {
+		for _, opts := range [][]Option{nil, {EagerStart(false)}} {
+			res, _ := explore(t, scenario(fanOut), opts)
+			if !res.Violated || !strings.Contains(res.Err.Error(), "read 0, last write 1") {
+				t.Fatalf("fan out %v, %v: want the stale read reported, got %s", fanOut, opts, res.report())
+			}
+		}
+	}
+}
+
+// An operation whose statements a goroutine it starts runs is stamped by
+// that goroutine's steps, so it overlaps what ran meanwhile.
+func TestModelStampsAnOperationByItsGoroutines(t *testing.T) {
+	fanOut := func(p *Proc, db *sql.DB) error {
+		var wg sync.WaitGroup
+		var err error
+		wg.Go(func() { err = conditionalBuy(p, db) })
+		wg.Wait()
+		return err
+	}
+	res, _ := explore(t, purchase(fanOut, 1, []string{"alice", "bob"}, true), nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
+func TestModelIsRefusedWithPartialOrder(t *testing.T) {
+	var got any
+	Explore(t, func(t *testing.T, s *Sim) {
+		func() {
+			defer func() { got = recover() }()
+			NewModel(s, func() stockState { return stockState{} }, stockStep)
+		}()
+	}, PartialOrder())
+	if msg, _ := got.(string); !strings.Contains(msg, "refused with PartialOrder") {
+		t.Fatalf("want NewModel refused, got %v", got)
+	}
+}
+
+func TestModelRefusesACallFromAnotherGoroutine(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, _ := s.DB("shop", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE stock (sku text PRIMARY KEY, n int NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		m := NewModel(s, func() stockState { return stockState{} }, stockStep)
+		s.Manual("alice", 1, func(p *Proc) error {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				m.Call(p, "Buy", "apple").Return(nil)
+			}()
+			<-done
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "from another goroutine") {
+		t.Fatalf("want the misuse reported, got %s", res.report())
+	}
+}

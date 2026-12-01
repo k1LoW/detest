@@ -1,0 +1,387 @@
+package detest
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// Op is one operation of a Model's history, as the model's step function is
+// given it.
+type Op struct {
+	// Proc is the process that called the operation, such as "alice#1".
+	Proc string
+	// Name and Args are what Model.Call was given.
+	Name string
+	Args []any
+	// Result is what Invocation.Return was given, such as the error the
+	// operation returned.
+	Result any
+	// Pending marks an operation that never returned, because its process
+	// crashed in the middle of it. It may have taken effect or not. The
+	// checker tries the orders that leave it out, and the step function is
+	// given it with Pending set in the others, to apply the effect it has
+	// when it succeeds, or reject it when it could not have.
+	Pending bool
+}
+
+func (op Op) String() string {
+	s := op.Proc + " " + op.call()
+	if op.Pending {
+		return s + " -> (no return)"
+	}
+	return fmt.Sprintf("%s -> %v", s, op.Result)
+}
+
+// call formats the operation's name and arguments.
+func (op Op) call() string {
+	args := make([]string, len(op.Args))
+	for i, a := range op.Args {
+		args[i] = fmt.Sprintf("%v", a)
+	}
+	return fmt.Sprintf("%s(%s)", op.Name, strings.Join(args, ", "))
+}
+
+// Model is a sequential specification of operations the processes call, which
+// every run's history is checked against when the run ends. A history passes
+// when there is an order of its operations that keeps every operation after
+// the ones that returned before it was called, and in which the step function
+// accepts every operation with the result it returned. This is
+// linearizability (Herlihy and Wing, 1990). It is stronger than
+// serializability, as a read that started after a write returned must see it.
+//
+// Recording an operation is no yield point and no choice, so a test explores
+// the same runs with a Model as without one.
+type Model[S any] struct {
+	s     *Sim
+	init  func() S
+	step  func(st *S, op Op) error
+	final func(st *State, model S) error
+}
+
+// NewModel declares a sequential specification. init returns the state of
+// the model at the start of a run, matching what the seeds leave. step
+// applies one operation to st and returns an error when the operation could
+// not have returned op.Result from st, such as a purchase that succeeded with
+// nothing left. The step judges the result rather than producing one, so that
+// a model can accept an error contention may cause, such as a deadlock
+// victim or a lock timeout, as an operation that changed nothing, and a value
+// it cannot predict, such as a generated id. step must be deterministic and
+// must not change anything but st, as the checker replays it many times.
+//
+// The check runs at quiescence, among the AtQuiescence invariants in the
+// order they were declared, and tries the orders depth first. Its cost grows
+// with the factorial of the number of operations that overlap, which stays
+// small for the two or three actors a scenario usually has.
+//
+// An operation starts at the first step its process, or a goroutine it
+// started, takes after Call, as code before it reaches no simulated resource
+// but through calls that do not yield, such as DB.Peek or Mutex.Unlock.
+// What such a call does before that step counts as done at it.
+//
+// NewModel is refused under PartialOrder. The reduction may keep only a run
+// in which the last step of one operation comes after the first step of
+// another, where both orders give every process the same results, and only
+// the other order would show that one returned before the other was called.
+func NewModel[S any](s *Sim, init func() S, step func(st *S, op Op) error) *Model[S] {
+	s.declare("NewModel")
+	if s.partialOrder {
+		panic("detest: NewModel is refused with PartialOrder, which may skip the runs whose order of a return and a call decides linearizability")
+	}
+	m := &Model[S]{s: s, init: init, step: step}
+	s.atQuiesce = append(s.atQuiesce, m.check)
+	return m
+}
+
+// Final adds a comparison of the state the run ends in with the model's
+// state after an order the step function accepted. The history passes when
+// some accepted order also passes fn.
+func (m *Model[S]) Final(fn func(st *State, model S) error) {
+	m.s.declare("Model.Final")
+	m.final = fn
+}
+
+// Invocation is an operation Model.Call recorded, for its Return.
+type Invocation struct {
+	r   *run
+	p   *Proc
+	rec *opRecord
+}
+
+// Call records that p calls the operation name with args. Call it right
+// before calling the code under test, from p's own goroutine, and call Return
+// on what it returns with the operation's result.
+func (m *Model[S]) Call(p *Proc, name string, args ...any) *Invocation {
+	r := p.r
+	// The mutex orders the tick and the trace after what the scheduler did,
+	// for a process woken outside detest, such as from a sleep. leave would
+	// count the call as one that touches a resource, which an eager start
+	// must not make, so the order back to the scheduler is leaveSched's.
+	defer r.s.leaveSched()
+	defer r.s.enterAny()()
+	if r.over() || !r.hist.callable(p) {
+		return &Invocation{}
+	}
+	h := &r.hist
+	h.mu.Lock()
+	rec := &opRecord{owner: m, p: p, seq: len(h.ops), call: r.tick, inv: -1, op: Op{Proc: p.name, Name: name, Args: args}}
+	h.ops = append(h.ops, rec)
+	if h.awaiting == nil {
+		h.awaiting = map[*Proc][]*opRecord{}
+	}
+	h.awaiting[p] = append(h.awaiting[p], rec)
+	h.used.Store(true)
+	h.mu.Unlock()
+	r.noteAt(p, "calls %s", rec.op.call())
+	return &Invocation{r: r, p: p, rec: rec}
+}
+
+// Return records that the operation returned result, such as its error.
+func (c *Invocation) Return(result any) {
+	r := c.r
+	if r == nil {
+		return
+	}
+	defer r.s.leaveSched()
+	defer r.s.enterAny()()
+	if r.over() || !r.hist.callable(c.p) {
+		return
+	}
+	h := &r.hist
+	h.mu.Lock()
+	if c.rec.done {
+		h.mu.Unlock()
+		h.misuse(fmt.Sprintf("Return called twice on %s %s", c.p.name, c.rec.op.Name))
+		return
+	}
+	c.rec.done, c.rec.ret, c.rec.op.Result = true, r.tick, result
+	h.mu.Unlock()
+	r.noteAt(c.p, "returns %v from %s", result, c.rec.op.Name)
+}
+
+// history is a run's record of the operations of every Model.
+type history struct {
+	mu  sync.Mutex
+	ops []*opRecord
+	// awaiting holds, by process, the operations called since the process
+	// last took a step, which its next step, or the next of a goroutine it
+	// started, stamps.
+	awaiting map[*Proc][]*opRecord
+	misused  string
+	used     atomic.Bool
+}
+
+type opRecord struct {
+	owner any
+	p     *Proc
+	seq   int // the order of Call in the run
+	call  int // the tick at Call
+	// inv is the tick of the first step the process, or a goroutine it
+	// started, took after Call, or -1. Under EagerStart every process runs
+	// to its first yield before the first step, so the tick at Call would
+	// make every operation overlap.
+	inv  int
+	ret  int
+	done bool
+	op   Op
+}
+
+// start is the earliest tick the operation may have taken effect at. Code
+// before its first step reaches a simulated resource only through calls that
+// do not yield, such as DB.Peek, and nothing the processes share outside
+// detest is checked.
+func (o *opRecord) start() int {
+	if o.inv >= 0 {
+		return o.inv
+	}
+	return o.call
+}
+
+// callable reports whether p may record an operation now. A crashed process
+// may still run code while it unwinds, and a goroutine other than p's own
+// would record in an order the runtime picks, which a replay does not
+// repeat.
+func (h *history) callable(p *Proc) bool {
+	if p.dead.Load() || p.away.Load() == awayCrashed {
+		return false
+	}
+	if goroutineID() != p.gid {
+		h.misuse(fmt.Sprintf("Model.Call or Return for %s called from another goroutine; call them from the process's own", p.name))
+		return false
+	}
+	return true
+}
+
+func (h *history) misuse(msg string) {
+	h.mu.Lock()
+	if h.misused == "" {
+		h.misused = msg
+	}
+	h.mu.Unlock()
+}
+
+// stamp marks the operations p's family called since it last ran as started
+// at the step the scheduler is about to let p run in, whether to run its
+// operation, to stall before it or to wake from a wait.
+func (r *run) stamp(p *Proc) {
+	h := &r.hist
+	if !h.used.Load() {
+		return
+	}
+	root := p.root()
+	h.mu.Lock()
+	for _, rec := range h.awaiting[root] {
+		rec.inv = r.tick
+	}
+	delete(h.awaiting, root)
+	h.mu.Unlock()
+}
+
+func (m *Model[S]) check(st *State) error {
+	r := m.s.run
+	h := &r.hist
+	h.mu.Lock()
+	misused := h.misused
+	var ops []*opRecord
+	for _, rec := range h.ops {
+		if rec.owner != any(m) {
+			continue
+		}
+		// One that never took a step reached no simulated resource, so it
+		// had no effect.
+		if !rec.done && rec.inv < 0 {
+			continue
+		}
+		ops = append(ops, rec)
+	}
+	h.mu.Unlock()
+	if misused != "" {
+		return fmt.Errorf("detest: %s", misused)
+	}
+	c := checker[S]{m: m, st: st, ops: ops, placed: make([]bool, len(ops))}
+	if c.search() {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "history of %d operations is not linearizable", len(ops))
+	for _, rec := range ops {
+		rec.op.Pending = !rec.done
+		fmt.Fprintf(&b, "\n  %s", rec.op)
+	}
+	switch {
+	case c.finalErr != nil:
+		fmt.Fprintf(&b, "\n  every order the model accepts fails Final, the first with: %v", c.finalErr)
+	case c.rejected != nil:
+		names := make([]string, len(c.rejectedAfter))
+		for i, k := range c.rejectedAfter {
+			names[i] = fmt.Sprintf("%s %s", ops[k].op.Proc, ops[k].op.Name)
+		}
+		after := "first"
+		if len(names) > 0 {
+			after = "after " + strings.Join(names, ", ")
+		}
+		fmt.Fprintf(&b, "\n  the longest accepted order is rejected at %s %s, %s: %v", ops[c.rejectedAt].op.Proc, ops[c.rejectedAt].op.Name, after, c.rejected)
+	}
+	return fmt.Errorf("%s", b.String())
+}
+
+type checker[S any] struct {
+	m      *Model[S]
+	st     *State
+	ops    []*opRecord
+	placed []bool
+	order  []int
+
+	// The deepest rejection, which the report names.
+	rejected      error
+	rejectedAt    int
+	rejectedAfter []int
+	finalErr      error
+}
+
+// before reports whether a must come before b in any order.
+func (c *checker[S]) before(a, b *opRecord) bool {
+	if !a.done {
+		return false
+	}
+	if a.p == b.p {
+		return a.seq < b.seq
+	}
+	return a.ret < b.start()
+}
+
+func (c *checker[S]) search() bool {
+	complete := true
+	for i, rec := range c.ops {
+		if !c.placed[i] && rec.done {
+			complete = false
+			break
+		}
+	}
+	if complete {
+		if c.m.final == nil {
+			return true
+		}
+		st, _ := c.replay(-1)
+		if err := c.m.final(c.st, st); err != nil {
+			if c.finalErr == nil {
+				c.finalErr = err
+			}
+		} else {
+			return true
+		}
+	}
+	for i := range c.ops {
+		if c.placed[i] || !c.ready(i) {
+			continue
+		}
+		if _, err := c.replay(i); err != nil {
+			if c.rejected == nil || len(c.order) > len(c.rejectedAfter) {
+				c.rejected, c.rejectedAt, c.rejectedAfter = err, i, append([]int(nil), c.order...)
+			}
+			continue
+		}
+		c.placed[i] = true
+		c.order = append(c.order, i)
+		if c.search() {
+			return true
+		}
+		c.order = c.order[:len(c.order)-1]
+		c.placed[i] = false
+	}
+	return false
+}
+
+// ready reports whether every operation that must come before i is placed.
+func (c *checker[S]) ready(i int) bool {
+	for j, rec := range c.ops {
+		if j != i && !c.placed[j] && c.before(rec, c.ops[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// replay runs the model from init over the order so far, and then over next
+// when it is not -1. It starts over each time, since copying the state could
+// share a map between the branches.
+func (c *checker[S]) replay(next int) (S, error) {
+	st := c.m.init()
+	ks := c.order
+	if next >= 0 {
+		ks = append(slices.Clip(ks), next)
+	}
+	for _, k := range ks {
+		op := c.ops[k].op
+		op.Pending = !c.ops[k].done
+		if op.Pending {
+			op.Result = nil
+		}
+		if err := c.m.step(&st, op); err != nil {
+			return st, err
+		}
+	}
+	return st, nil
+}
