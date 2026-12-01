@@ -772,6 +772,9 @@ func (p *Proc) resolve(first func() string) *Proc {
 func (s *Sim) leave() {
 	s.hb.Add(1)
 	s.calls.Add(1)
+	if r := s.live.Load(); r != nil {
+		r.touched()
+	}
 }
 
 // leaveSched is leave for a call that only asks the scheduler something and

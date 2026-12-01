@@ -213,7 +213,7 @@ type run struct {
 	idleAt     map[*procType]int
 	// tick counts the steps taken, ExploreAfter's included, which order the
 	// calls and returns a SequentialModel records in hist.
-	tick int
+	tick atomic.Int64
 	hist history
 	// idle holds, under PartialOrder, the last idle tick of each loop, as
 	// idleAt does otherwise, changes every change of committed state, and
@@ -761,7 +761,7 @@ func (r *run) execute() (v *violation) {
 			}
 			r.sleepIn[ci] = cloneSleep(r.sleep)
 		}
-		r.tick++
+		r.tick.Add(1)
 		r.depStart(o, opts, ci)
 		stepEvent := r.depCur()
 		// Moving off a spinner is fairness, not a preemption: it could not

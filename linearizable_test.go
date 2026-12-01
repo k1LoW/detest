@@ -367,3 +367,174 @@ func TestLinearizableRefusesACallFromAnotherGoroutine(t *testing.T) {
 		t.Fatalf("want the misuse reported, got %s", res.report())
 	}
 }
+
+type register struct{ V int64 }
+
+// registerStep sets on Set and requires a Get to return the last value set.
+func registerStep(st *register, op Op) error {
+	switch op.Name {
+	case "Set":
+		if op.Pending || op.Result == nil {
+			st.V, _ = op.Args[0].(int64)
+		}
+	case "Get":
+		if v, _ := op.Result.(int64); v != st.V {
+			return fmt.Errorf("read %d, last write %d", v, st.V)
+		}
+	}
+	return nil
+}
+
+// registerSim declares a writer that sets x to 1 and a reader whose get is
+// written by read, on a table kv holding x at 0.
+func registerSim(read func(p *Proc, db *sql.DB, store *DB) int64) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("kv", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE kv (k text PRIMARY KEY, v bigint NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		s.Seed(func() { _, _ = db.Exec(`INSERT INTO kv VALUES ('x', 0)`) })
+		m := Linearizable(s, func() register { return register{} }, registerStep)
+		s.Manual("writer", 1, func(p *Proc) error {
+			call := m.Call(p, "Set", int64(1))
+			_, err := db.ExecContext(p.Context(), `UPDATE kv SET v = 1 WHERE k = 'x'`)
+			if err != nil {
+				call.Return(err)
+				return nil
+			}
+			call.Return(nil)
+			return nil
+		})
+		s.Manual("reader", 1, func(p *Proc) error {
+			call := m.Call(p, "Get")
+			call.Return(read(p, db, store))
+			return nil
+		})
+	}
+}
+
+// A read through DB.Peek returns at once, without a step. The get takes
+// effect there, so a write that returns before the reader's next step still
+// overlaps it.
+func TestLinearizableStartsAnOperationAtACallThatDoesNotYield(t *testing.T) {
+	res, _ := explore(t, registerSim(func(p *Proc, db *sql.DB, store *DB) int64 {
+		v, _ := store.Peek("kv")[0]["v"].(int64)
+		p.Step("logs the read")
+		return v
+	}), nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
+// An operation that returns without a call into detest is done, and a later
+// step of its process does not move its start past its return.
+func TestLinearizableKeepsAReturnedOperationOutOfLaterSteps(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, _ := s.DB("kv", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE kv (k text PRIMARY KEY, v bigint NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		m := Linearizable(s, func() register { return register{} }, func(*register, Op) error { return nil })
+		s.Manual("alice", 1, func(p *Proc) error {
+			m.Call(p, "Noop").Return(nil)
+			p.Step("goes on")
+			return nil
+		})
+		s.Manual("bob", 1, func(p *Proc) error {
+			call := m.Call(p, "Noop")
+			p.Step("works")
+			call.Return(nil)
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
+// A goroutine the code under test starts can record its own operations
+// through Sim.Current, and its steps start them. The get is called before the
+// write returns and reads a lagging replica after, which is reported.
+func TestLinearizableRecordsFromAnAdoptedGoroutine(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, _ := s.DB("kv", postgres.New())
+		for _, q := range []string{`CREATE TABLE primary_kv (k text PRIMARY KEY, v bigint NOT NULL)`, `CREATE TABLE replica_kv (k text PRIMARY KEY, v bigint NOT NULL)`} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Seed(func() {
+			_, _ = db.Exec(`INSERT INTO primary_kv VALUES ('x', 0)`)
+			_, _ = db.Exec(`INSERT INTO replica_kv VALUES ('x', 0)`)
+		})
+		m := Linearizable(s, func() register { return register{} }, registerStep)
+		s.Manual("writer", 1, func(p *Proc) error {
+			time.Sleep(500 * time.Millisecond)
+			call := m.Call(p, "Set", int64(1))
+			_, err := db.ExecContext(p.Context(), `UPDATE primary_kv SET v = 1 WHERE k = 'x'`)
+			if err != nil {
+				call.Return(err)
+				return nil
+			}
+			call.Return(nil)
+			return nil
+		})
+		s.Manual("replicator", 1, func(p *Proc) error {
+			time.Sleep(2 * time.Second)
+			_, err := db.ExecContext(p.Context(), `UPDATE replica_kv SET v = (SELECT v FROM primary_kv WHERE k = 'x') WHERE k = 'x'`)
+			return err
+		})
+		s.Manual("reader", 1, func(p *Proc) error {
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				c := s.Current()
+				call := m.Call(c, "Get")
+				time.Sleep(time.Second)
+				var v int64
+				if err := db.QueryRowContext(p.Context(), `SELECT v FROM replica_kv WHERE k = 'x'`).Scan(&v); err != nil {
+					call.Return(err)
+					return
+				}
+				call.Return(v)
+			})
+			wg.Wait()
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "read 0, last write 1") {
+		t.Fatalf("want the stale read reported, got %s", res.report())
+	}
+}
+
+// An operation that changes a resource without a step, as a fake does with
+// SeedRowNow, and never returns, is tried as taken effect.
+func TestLinearizableAppliesAPendingOperationWithNoStep(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, store := s.DB("shop", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE orders (id text PRIMARY KEY)`); err != nil {
+			t.Fatal(err)
+		}
+		m := Linearizable(s, func() stockState { return stockState{} }, func(st *stockState, op Op) error {
+			st.N++
+			return nil
+		})
+		m.Final(func(st *State, want stockState) error {
+			if got := len(st.Rows(store, "orders")); got != want.N {
+				return fmt.Errorf("%d orders, model says %d", got, want.N)
+			}
+			return nil
+		})
+		s.Manual("alice", 1, func(p *Proc) error {
+			m.Call(p, "Order")
+			store.SeedRowNow("orders", Row{"id": "o1"}) // the response is taken as lost
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}

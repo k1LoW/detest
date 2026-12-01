@@ -99,9 +99,9 @@ type SequentialModel[S any] struct {
 // the two or three actors a scenario usually has.
 //
 // An operation starts at the first step its process, or a goroutine it
-// started, takes after Call, as code before it reaches no simulated resource
-// but through calls that do not yield, such as DB.Peek or Mutex.Unlock.
-// What such a call does before that step counts as done at it.
+// started, takes after Call, or at the first call into detest that returns
+// without a step, such as DB.Peek, SeedRowNow or Mutex.Unlock, whichever
+// comes first. Code before that reaches no simulated resource.
 //
 // Linearizable is refused under PartialOrder. The reduction may keep only a
 // run in which the last step of one operation comes after the first step of
@@ -152,7 +152,7 @@ func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation
 	}
 	h := &r.hist
 	h.mu.Lock()
-	rec := &opRecord{owner: m, p: p, seq: len(h.ops), call: r.tick, inv: -1, op: Op{Proc: p.name, Name: name, Args: args}}
+	rec := &opRecord{owner: m, p: p, seq: len(h.ops), call: int(r.tick.Load()), inv: -1, op: Op{Proc: p.name, Name: name, Args: args}}
 	h.ops = append(h.ops, rec)
 	if h.awaiting == nil {
 		h.awaiting = map[*Proc][]*opRecord{}
@@ -186,7 +186,9 @@ func (c *Invocation) Return(result any) {
 		h.misuse(fmt.Sprintf("Return called twice on %s %s", c.p.name, c.rec.op.Name))
 		return
 	}
-	c.rec.done, c.rec.ret, c.rec.op.Result = true, r.tick, result
+	c.rec.done, c.rec.ret, c.rec.op.Result = true, int(r.tick.Load()), result
+	// Once returned, no later step of the process belongs to it.
+	h.awaiting[c.p] = slices.DeleteFunc(h.awaiting[c.p], func(o *opRecord) bool { return o == c.rec })
 	h.mu.Unlock()
 	r.noteAt(c.p, "returns %v from %s", result, c.rec.op.Name)
 }
@@ -209,9 +211,10 @@ type opRecord struct {
 	seq   int // the order of Call in the run
 	call  int // the tick at Call
 	// inv is the tick of the first step the process, or a goroutine it
-	// started, took after Call, or -1. Under EagerStart every process runs
-	// to its first yield before the first step, so the tick at Call would
-	// make every operation overlap.
+	// started, took after Call, or of the first call into detest that
+	// returned without yielding, such as DB.Peek, whichever came first, or
+	// -1. Under EagerStart every process runs to its first yield before the
+	// first step, so the tick at Call would make every operation overlap.
 	inv  int
 	ret  int
 	done bool
@@ -219,9 +222,8 @@ type opRecord struct {
 }
 
 // start is the earliest tick the operation may have taken effect at. Code
-// before its first step reaches a simulated resource only through calls that
-// do not yield, such as DB.Peek, and nothing the processes share outside
-// detest is checked.
+// before it reaches no simulated resource, and nothing the processes share
+// outside detest is checked.
 func (o *opRecord) start() int {
 	if o.inv >= 0 {
 		return o.inv
@@ -252,21 +254,57 @@ func (h *history) misuse(msg string) {
 	h.mu.Unlock()
 }
 
-// stamp marks the operations p's family called since it last ran as started
-// at the step the scheduler is about to let p run in, whether to run its
-// operation, to stall before it or to wake from a wait.
+// stamp marks the operations p and the processes it descends from called
+// since they last ran as started at the step the scheduler is about to let
+// p run in, whether to run its operation, to stall before it or to wake from
+// a wait.
 func (r *run) stamp(p *Proc) {
 	h := &r.hist
 	if !h.used.Load() {
 		return
 	}
-	root := p.root()
 	h.mu.Lock()
-	for _, rec := range h.awaiting[root] {
-		rec.inv = r.tick
-	}
-	delete(h.awaiting, root)
+	r.stampFrom(p)
 	h.mu.Unlock()
+}
+
+// touched stamps the operations of the process running the calling
+// goroutine, and of the processes it descends from, at a call into detest
+// that returned without yielding, which may have read or changed a resource
+// before the operation's first step. A caller that is no process stamps
+// every operation waiting for one, which can only start it too early.
+func (r *run) touched() {
+	h := &r.hist
+	if !h.used.Load() || r.over() {
+		return
+	}
+	gid := goroutineID()
+	r.gidMu.Lock()
+	p := r.byGid[gid]
+	r.gidMu.Unlock()
+	h.mu.Lock()
+	if p != nil {
+		r.stampFrom(p)
+	} else {
+		for q := range h.awaiting {
+			r.stampFrom(q)
+		}
+	}
+	h.mu.Unlock()
+}
+
+// stampFrom stamps at the current tick, under h.mu.
+func (r *run) stampFrom(p *Proc) {
+	h := &r.hist
+	tick := int(r.tick.Load())
+	for q := p; q != nil; q = q.parent {
+		for _, rec := range h.awaiting[q] {
+			if rec.inv < 0 {
+				rec.inv = tick
+			}
+		}
+		delete(h.awaiting, q)
+	}
 }
 
 func (m *SequentialModel[S]) check(st *State) error {
@@ -277,11 +315,6 @@ func (m *SequentialModel[S]) check(st *State) error {
 	var ops []*opRecord
 	for _, rec := range h.ops {
 		if rec.owner != any(m) {
-			continue
-		}
-		// One that never took a step reached no simulated resource, so it
-		// had no effect.
-		if !rec.done && rec.inv < 0 {
 			continue
 		}
 		ops = append(ops, rec)
