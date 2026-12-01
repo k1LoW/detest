@@ -680,3 +680,37 @@ func TestLinearizableReportsWithAFormatterThatCallsDetest(t *testing.T) {
 		t.Fatalf("want the violation reported, got %s", res.report())
 	}
 }
+
+// Operations of one process overlap when it calls one before the other
+// returns, such as an outer call wrapping an inner one, and either may come
+// first.
+func TestLinearizableLetsOverlappingOperationsOfOneProcessGoEitherWay(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, _ := s.DB("kv", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE kv (k text PRIMARY KEY, v bigint NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		s.Seed(func() { _, _ = db.Exec(`INSERT INTO kv VALUES ('x', 0)`) })
+		m := Linearizable(s, func() register { return register{} }, registerStep)
+		s.Manual("alice", 1, func(p *Proc) error {
+			get := m.Call(p, "Get")
+			set := m.Call(p, "Set", int64(1))
+			if _, err := db.ExecContext(p.Context(), `UPDATE kv SET v = 1 WHERE k = 'x'`); err != nil {
+				set.Return(err)
+				return nil
+			}
+			set.Return(nil)
+			var v int64
+			if err := db.QueryRowContext(p.Context(), `SELECT v FROM kv WHERE k = 'x'`).Scan(&v); err != nil {
+				get.Return(err)
+				return nil
+			}
+			get.Return(v)
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}

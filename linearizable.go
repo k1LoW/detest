@@ -140,6 +140,10 @@ type Invocation struct {
 // Record every operation that changes what the answers depend on, the work of
 // a Loop or an OnMessage consumer included, from that process. A change the
 // model does not see makes a correct run fail.
+//
+// The arguments, and the result given to Return, are kept as given and read
+// by the step when the run ends. Pass values, not pointers or slices the code
+// under test changes afterwards, which the step would see changed.
 func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation {
 	r := p.r
 	// The mutex orders the tick and the trace after what the scheduler did,
@@ -153,7 +157,7 @@ func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation
 	}
 	h := &r.hist
 	h.mu.Lock()
-	rec := &opRecord{owner: m, p: p, seq: len(h.ops), call: h.at(r), inv: at{tick: -1}, op: Op{Proc: p.name, Name: name, Args: args}}
+	rec := &opRecord{owner: m, call: h.at(r), inv: at{tick: -1}, op: Op{Proc: p.name, Name: name, Args: args}}
 	h.ops = append(h.ops, rec)
 	if h.awaiting == nil {
 		h.awaiting = map[*Proc][]*opRecord{}
@@ -244,8 +248,6 @@ type history struct {
 
 type opRecord struct {
 	owner any
-	p     *Proc
-	seq   int // the order of Call in the run
 	call  at
 	// inv is when the process, or a goroutine it started, first took a
 	// step after Call, or first made a call into detest that returned
@@ -421,15 +423,11 @@ type checker[S any] struct {
 	finalErr      error
 }
 
-// before reports whether a must come before b in any order.
+// before reports whether a must come before b in any order. Operations of
+// one process are ordered by time like any others, since one called before
+// another returned overlaps it, as an outer call wrapping an inner one does.
 func (c *checker[S]) before(a, b *opRecord) bool {
-	if !a.done {
-		return false
-	}
-	if a.p == b.p {
-		return a.seq < b.seq
-	}
-	return a.ret.before(b.start())
+	return a.done && a.ret.before(b.start())
 }
 
 func (c *checker[S]) search() bool {
