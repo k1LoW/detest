@@ -347,6 +347,52 @@ func ObserveSQL(fn func(query string, err error)) Option {
 	return func(s *Sim) { s.sqlObserver = fn }
 }
 
+// ObserveRuns calls fn once for every run the exploration counts, as the run
+// ends, and once more, with Reported set, for the run a violation is reported
+// with once the exploration has settled on it. The runs shrinking tries and
+// the run Prioritized measures its depth on are not counted, and fn does not
+// see them. Nor does it see a run PartialOrder stops short because the runs
+// beside it explore the rest, which the run count includes, so under
+// PartialOrder fn may be called fewer times than the runs counted. A
+// violating run reaches fn twice, as it was found and as it is
+// reported, which shrinking may have changed; a replayed schedule that
+// violates reaches it twice unchanged. When the exploration starts over
+// without EagerStart, the runs made before it did reach fn too.
+//
+// The calls for the runs counted are made inside the run's synctest bubble,
+// so time in fn is the bubble's fake clock, and under Workers they are made
+// from the workers concurrently. Every run keeps its trace while fn is set,
+// as under Verbose, which slows the exploration down. detest keeps nothing
+// fn is given, so an fn that holds every RunInfo grows with the runs.
+func ObserveRuns(fn func(RunInfo)) Option {
+	return func(s *Sim) { s.runObserver = fn }
+}
+
+// RunInfo is what ObserveRuns tells of a run.
+type RunInfo struct {
+	// Schedule is the run's schedule, which Replay takes to make the run
+	// again under the options it was explored with.
+	Schedule string
+	// Trace is the run's trace, as a violation's report prints it.
+	Trace []TraceStep
+	// Err is the violation the run ended with, nil when it ended without one.
+	Err error
+	// Reported marks the run the violation is reported with.
+	Reported bool
+}
+
+// TraceStep is one line of a run's trace.
+type TraceStep struct {
+	// Proc names the process, such as "worker#1", or is "-" for detest.
+	Proc string
+	// Op says what the process did. Its wording is for people to read and
+	// may change between versions.
+	Op string
+	// Loc is the file and line in the code under test, empty when the
+	// operation has none.
+	Loc string
+}
+
 // Sim is the simulated world of one run: its simulated resources, process
 // types, seeds and invariants.
 type Sim struct {
@@ -380,6 +426,7 @@ type Sim struct {
 	progressEvery time.Duration
 	verbose       bool
 	sqlObserver   func(query string, err error)
+	runObserver   func(RunInfo)
 	shardIndex    int
 	shardTotal    int
 	shardDepth    int
@@ -637,6 +684,7 @@ type result struct {
 	// Again counts, under IterativeBounding, the runs made again in the
 	// pass of a higher level to reach its runs, which Runs leaves out.
 	Again int
+	steps []step // the trace of the run reported, for ObserveRuns
 	// Unreached are the Sometimes conditions no run explored so far met.
 	Unreached []string
 	// Unsupported are the statements refused with ErrUnsupportedSQL in any
@@ -837,6 +885,7 @@ func (s *Sim) check() *result {
 		if v != nil && v.kind == "fatal" {
 			return &result{Runs: 1, Fatal: v.err}
 		}
+		s.observeRun(r, v)
 		res := s.makeResult(r, v, 1, len(r.choices), true, start)
 		res.Replay = true
 		if r.cut {
@@ -863,7 +912,7 @@ func (s *Sim) printRun(n int, r *run) {
 }
 
 // retrace runs a violating schedule again with the trace kept, which exploring
-// runs skip. The run is deterministic, so it violates again; if it does not,
+// runs skip unless Verbose or ObserveRuns is set. The run is deterministic, so it violates again; if it does not,
 // the original violation is reported with the code's nondeterminism noted.
 // shrink looks for a simpler schedule with the same violation, so that the
 // one reported is easier to read. It goes through the choices in order and
@@ -920,6 +969,16 @@ func (s *Sim) ownsPrefix(prefix []choice) bool {
 }
 
 func (s *Sim) makeResult(r *run, v *violation, runs, depth int, complete bool, start time.Time) *result {
+	res := &result{Runs: runs, MaxDepth: depth, Complete: complete, Elapsed: time.Since(start),
+		Schedule: s.scheduleOf(r), Trace: r.traceString(), steps: r.trace}
+	if v != nil {
+		res.Violated, res.Kind, res.Err = true, v.kind, v.err
+	}
+	return res
+}
+
+// scheduleOf returns the schedule r took, in the form Replay takes.
+func (s *Sim) scheduleOf(r *run) string {
 	var sched []string
 	for _, c := range r.choices {
 		sched = append(sched, strconv.Itoa(c.picked))
@@ -934,12 +993,27 @@ func (s *Sim) makeResult(r *run, v *violation, runs, depth int, complete bool, s
 	if s.lazy != "" {
 		schedule = lazyPrefix + schedule
 	}
-	res := &result{Runs: runs, MaxDepth: depth, Complete: complete, Elapsed: time.Since(start),
-		Schedule: schedule, Trace: r.traceString()}
-	if v != nil {
-		res.Violated, res.Kind, res.Err = true, v.kind, v.err
+	return schedule
+}
+
+// observeRun calls the function ObserveRuns set, if any, with r and how it ended.
+func (s *Sim) observeRun(r *run, v *violation) {
+	if s.runObserver == nil {
+		return
 	}
-	return res
+	ri := RunInfo{Schedule: s.scheduleOf(r), Trace: traceSteps(r.trace)}
+	if v != nil {
+		ri.Err = v.err
+	}
+	s.runObserver(ri)
+}
+
+func traceSteps(trace []step) []TraceStep {
+	steps := make([]TraceStep, len(trace))
+	for i, st := range trace {
+		steps[i] = TraceStep{Proc: st.proc, Op: st.op, Loc: st.loc}
+	}
+	return steps
 }
 
 // cutSchedulePrefixes splits a schedule into the prefixes it carries and its

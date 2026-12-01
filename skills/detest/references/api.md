@@ -67,6 +67,7 @@ dropped := st.Dropped(q)                    // dropped after MaxRedeliveries; no
 | `DepthFirst()`, `IterativeBounding()`, `Random(seed)`, `Prioritized(seed, depth)` | `DepthFirst()` | `IterativeBounding()` makes every run with 0 preemptions, then 1, and so on, so a race needing few preemptions is found early wherever it falls, and a cut exploration reports `every run of up to K preemptions explored`; with `PartialOrder` each pass is reduced under its number as the bound, and its schedules carry `bound:K:` after `reads:`; `Random(seed)` draws every choice from a seeded generator until `MaxRuns` or `MaxDuration`; `Prioritized(seed, depth)` follows PCT, running each process on and switching at `depth`-1 drawn steps (depth 2 or 3 covers most races); both never complete, no `DETEST_CHECKPOINT` |
 | `Shard(index, total, depth)` | | One shard of the schedule tree, for splitting across machines (`DETEST_SHARD`); under `Random` or `Prioritized`, every `total`-th run, with `depth` unused |
 | `ObserveSQL(fn)` | | Called with every statement and its error |
+| `ObserveRuns(fn)` | | Called with every run's schedule, trace and violation, and again with `Reported` for the run reported |
 | `Replay(choices)` | | Run one schedule only |
 | `Verbose()` | | Print every run's trace |
 

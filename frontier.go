@@ -679,7 +679,7 @@ func (s *Sim) checkShared(f *frontier, worker int) *result {
 				r.prio = newPrioritized(r.rng, s.strategy.depth, k, s.maxCrashes, losses, s.maxStalls)
 			}
 		}
-		r.tracing = s.verbose
+		r.tracing = s.verbose || s.runObserver != nil
 		v := r.execute()
 		if !r.lead {
 			f.leadEnd.Store(int64(r.leadEnd))
@@ -736,6 +736,12 @@ func (s *Sim) checkShared(f *frontier, worker int) *result {
 		if v != nil && v.kind == "fatal" {
 			f.fail(v.err)
 			return &result{Runs: runs, MaxDepth: maxDepth, Elapsed: time.Since(start)}
+		}
+		if !r.covered {
+			// A covered run stopped where its siblings explore the rest, so
+			// it took no checks at quiescence and its schedule replays as a
+			// longer run than the one it made.
+			s.observeRun(r, v)
 		}
 		if v != nil {
 			if f.random {

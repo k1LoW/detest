@@ -362,6 +362,7 @@ The search space grows quickly. These options of `detest.Explore` bound it or ch
 | `detest.MaxStalls(n, d)` | Lets up to n processes per run stall for `d` at any step (none by default). A stalled process sleeps on the fake clock while the others go on, and the clock reaches the end of the stall once none of them can run, to check that a lock's TTL or a lease running out under a process does not let another act alongside it |
 | `detest.Replay(schedule)` | Runs the one schedule printed with a violation instead of exploring, to pin a counterexample in a regression test. With `s.ExpectViolation` it fails once the bug is fixed, without it while the bug is there. `DETEST_REPLAY` overrides it |
 | `detest.ObserveSQL(fn)` | Calls `fn` with every SQL statement the driver receives and the error detest produced for it, `nil` when it ran. Use it to measure which statements of a storage layer detest executes |
+| `detest.ObserveRuns(fn)` | Calls `fn` with the schedule, the trace and the violation of every run as it ends, apart from the runs `detest.PartialOrder` stops short, and once more, with `Reported` set, with the run a violation is reported with. Use it to hand runs to tools outside the test. Every run keeps its trace, as under `Verbose`, and under `Workers` `fn` is called concurrently |
 | `detest.Verbose()` | Prints every run's trace |
 
 These environment variables override or add to them.
