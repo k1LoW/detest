@@ -123,6 +123,7 @@ A test that pins a known violation calls `s.ExpectViolation(substr)`. It passes 
 | `s.Mutex(name)`, `s.RWMutex(name)` | Locks the scheduler can see, to inject in place of `sync.Mutex` |
 | `s.Always(fn)`, `s.AtQuiescence(fn)` | Invariants checked after every commit and every process completion, or once every process is done |
 | `s.Sometimes(name, fn)` | A condition at least one run must meet, so that an exploration that never gets near the bug fails |
+| `detest.Linearizable(s, init, step)` | A sequential specification of the operations processes record with `m.Call(p, name, args...)` and `Return(result)`. When a run ends, some order of the operations that keeps each after the ones that returned before it was called must have every result accepted by `step`, which is linearizability. Refused with `PartialOrder` |
 | `s.ExploreAfter(fn)` | A state the code under test leads to by one fixed schedule, from which the exploration starts, so that the steps a race needs before it do not multiply the runs |
 
 ## Simulated resources

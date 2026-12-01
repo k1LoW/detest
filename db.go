@@ -453,8 +453,11 @@ func (db *DB) Select(p *Proc, table string, pred func(Row) bool) []Row {
 // completes an execution only after its tracking row exists), never for model
 // code, which must read through transactions.
 func (db *DB) Peek(table string) []Row {
-	defer db.s.leave()
+	// leave runs before the mutex is released, so that a Linearizable
+	// operation is stamped before another process woken outside detest can
+	// change what this call read.
 	defer db.s.enterAny()()
+	defer db.s.leave()
 	db.depNow("db:"+db.name+":"+db.resolve(table), false)
 	return publicRows(db.selectCommitted(table, nil))
 }
@@ -852,8 +855,9 @@ func (def *tableDef) reads(col string) bool {
 // SeedRowNow inserts a committed row from a fake during a run, without a
 // transaction or a yield: the fake's own step is the yield point.
 func (db *DB) SeedRowNow(table string, row Row) {
-	defer db.s.leave()
+	// As in Peek, leave runs before the mutex is released.
 	defer db.s.enterAny()()
+	defer db.s.leave()
 	db.depNow("db:"+db.name+":"+db.resolve(table), true)
 	if def := db.defs[db.resolve(table)]; def != nil {
 		for col := range def.autoInc {
