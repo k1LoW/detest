@@ -538,3 +538,47 @@ func TestLinearizableAppliesAPendingOperationWithNoStep(t *testing.T) {
 		t.Fatalf("want a complete exploration without violation, got %s", res.report())
 	}
 }
+
+// A reader that wakes from a sleep once the writer has returned runs before
+// the next step, so its call and its read through DB.Peek fall in the step
+// the write returned in. The return still comes first, so a stale read there
+// is reported.
+func TestLinearizableOrdersAReturnBeforeACallInTheSameStep(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, store := s.DB("kv", postgres.New())
+		for _, q := range []string{`CREATE TABLE primary_kv (k text PRIMARY KEY, v bigint NOT NULL)`, `CREATE TABLE replica_kv (k text PRIMARY KEY, v bigint NOT NULL)`} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Seed(func() {
+			_, _ = db.Exec(`INSERT INTO primary_kv VALUES ('x', 0)`)
+			_, _ = db.Exec(`INSERT INTO replica_kv VALUES ('x', 0)`)
+		})
+		m := Linearizable(s, func() register { return register{} }, registerStep)
+		s.Manual("writer", 1, func(p *Proc) error {
+			time.Sleep(500 * time.Millisecond)
+			call := m.Call(p, "Set", int64(1))
+			_, err := db.ExecContext(p.Context(), `UPDATE primary_kv SET v = 1 WHERE k = 'x'`)
+			if err != nil {
+				call.Return(err)
+				return nil
+			}
+			call.Return(nil)
+			return nil
+		})
+		s.Manual("reader", 1, func(p *Proc) error {
+			time.Sleep(time.Second)
+			call := m.Call(p, "Get")
+			for _, r := range store.Peek("replica_kv") {
+				v, _ := r["v"].(int64)
+				call.Return(v)
+			}
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "read 0, last write 1") {
+		t.Fatalf("want the stale read reported, got %s", res.report())
+	}
+}

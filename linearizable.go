@@ -152,7 +152,7 @@ func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation
 	}
 	h := &r.hist
 	h.mu.Lock()
-	rec := &opRecord{owner: m, p: p, seq: len(h.ops), call: int(r.tick.Load()), inv: -1, op: Op{Proc: p.name, Name: name, Args: args}}
+	rec := &opRecord{owner: m, p: p, seq: len(h.ops), call: h.at(r), inv: at{tick: -1}, op: Op{Proc: p.name, Name: name, Args: args}}
 	h.ops = append(h.ops, rec)
 	if h.awaiting == nil {
 		h.awaiting = map[*Proc][]*opRecord{}
@@ -186,7 +186,7 @@ func (c *Invocation) Return(result any) {
 		h.misuse(fmt.Sprintf("Return called twice on %s %s", c.p.name, c.rec.op.Name))
 		return
 	}
-	c.rec.done, c.rec.ret, c.rec.op.Result = true, int(r.tick.Load()), result
+	c.rec.done, c.rec.ret, c.rec.op.Result = true, h.at(r), result
 	// Once returned, no later step of the process belongs to it.
 	h.awaiting[c.p] = slices.DeleteFunc(h.awaiting[c.p], func(o *opRecord) bool { return o == c.rec })
 	h.mu.Unlock()
@@ -202,6 +202,7 @@ type history struct {
 	// started, stamps.
 	awaiting map[*Proc][]*opRecord
 	misused  string
+	events   int // the events recorded so far, which order those of one step
 	used     atomic.Bool
 }
 
@@ -209,23 +210,40 @@ type opRecord struct {
 	owner any
 	p     *Proc
 	seq   int // the order of Call in the run
-	call  int // the tick at Call
-	// inv is the tick of the first step the process, or a goroutine it
-	// started, took after Call, or of the first call into detest that
-	// returned without yielding, such as DB.Peek, whichever came first, or
-	// -1. Under EagerStart every process runs to its first yield before the
-	// first step, so the tick at Call would make every operation overlap.
-	inv  int
-	ret  int
+	call  at
+	// inv is when the process, or a goroutine it started, first took a
+	// step after Call, or first made a call into detest that returned
+	// without yielding, such as DB.Peek, whichever came first, with a tick
+	// of -1 until then. Under EagerStart every process runs to its first
+	// yield before the first step, so the time of Call would make every
+	// operation overlap.
+	inv  at
+	ret  at
 	done bool
 	op   Op
 }
 
-// start is the earliest tick the operation may have taken effect at. Code
+// at is when an event of the history happened, by the step it fell in and,
+// within the step, by the order it was recorded in. A process woken from a
+// sleep runs before the next step, so a return and a call can fall in one
+// step, and the mutex they are recorded under orders them as they happened.
+type at struct{ tick, event int }
+
+func (a at) before(b at) bool {
+	return a.tick < b.tick || a.tick == b.tick && a.event < b.event
+}
+
+// at returns the time of an event recorded now, under h.mu.
+func (h *history) at(r *run) at {
+	h.events++
+	return at{tick: int(r.tick.Load()), event: h.events}
+}
+
+// start is the earliest time the operation may have taken effect at. Code
 // before it reaches no simulated resource, and nothing the processes share
 // outside detest is checked.
-func (o *opRecord) start() int {
-	if o.inv >= 0 {
+func (o *opRecord) start() at {
+	if o.inv.tick >= 0 {
 		return o.inv
 	}
 	return o.call
@@ -296,11 +314,14 @@ func (r *run) touched() {
 // stampFrom stamps at the current tick, under h.mu.
 func (r *run) stampFrom(p *Proc) {
 	h := &r.hist
-	tick := int(r.tick.Load())
+	var now at
 	for q := p; q != nil; q = q.parent {
 		for _, rec := range h.awaiting[q] {
-			if rec.inv < 0 {
-				rec.inv = tick
+			if rec.inv.tick < 0 {
+				if now.event == 0 {
+					now = h.at(r)
+				}
+				rec.inv = now
 			}
 		}
 		delete(h.awaiting, q)
@@ -372,7 +393,7 @@ func (c *checker[S]) before(a, b *opRecord) bool {
 	if a.p == b.p {
 		return a.seq < b.seq
 	}
-	return a.ret < b.start()
+	return a.ret.before(b.start())
 }
 
 func (c *checker[S]) search() bool {
