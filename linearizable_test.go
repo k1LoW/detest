@@ -615,3 +615,68 @@ func TestLinearizableStampsAReadBeforeAConcurrentWriteReturns(t *testing.T) {
 		}
 	}
 }
+
+// formatCounter counts the calls of its String and Error methods, which
+// also read through DB.Peek as an application's formatter might.
+type formatCounter struct {
+	n     *int
+	store *DB
+}
+
+func (f formatCounter) String() string {
+	*f.n++
+	f.store.Peek("kv")
+	return "formatted"
+}
+
+func (f formatCounter) Error() string { return f.String() }
+
+// The trace of Call and Return runs no method of the arguments or the result,
+// so a traced replay behaves as the run it replays, and a formatter that
+// calls into detest cannot wait for the engine the call holds.
+func TestLinearizableRunsNoMethodOfAnArgumentOrAResult(t *testing.T) {
+	calls := 0
+	scenario := func(t *testing.T, s *Sim) {
+		db, store := s.DB("kv", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE kv (k text PRIMARY KEY)`); err != nil {
+			t.Fatal(err)
+		}
+		m := Linearizable(s, func() register { return register{} }, func(*register, Op) error { return nil })
+		v := formatCounter{n: &calls, store: store}
+		s.Manual("alice", 1, func(p *Proc) error {
+			m.Call(p, "Op", v).Return(error(v))
+			return nil
+		})
+		s.AtQuiescence(func(*State) error { return errors.New("forced") })
+	}
+	res, _ := explore(t, scenario, nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "forced") {
+		t.Fatalf("want the forced violation, got %s", res.report())
+	}
+	if calls != 0 {
+		t.Fatalf("String or Error called %d times", calls)
+	}
+}
+
+// The report of a violation formats the operations at quiescence, holding
+// neither the engine nor the history, so a formatter that calls into detest
+// runs.
+func TestLinearizableReportsWithAFormatterThatCallsDetest(t *testing.T) {
+	calls := 0
+	scenario := func(t *testing.T, s *Sim) {
+		db, store := s.DB("kv", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE kv (k text PRIMARY KEY)`); err != nil {
+			t.Fatal(err)
+		}
+		m := Linearizable(s, func() register { return register{} }, func(*register, Op) error { return errors.New("rejected") })
+		v := formatCounter{n: &calls, store: store}
+		s.Manual("alice", 1, func(p *Proc) error {
+			m.Call(p, "Op").Return(error(v))
+			return nil
+		})
+	}
+	res, _ := explore(t, scenario, nil)
+	if !res.Violated || !strings.Contains(res.Err.Error(), "Op() -> formatted") {
+		t.Fatalf("want the violation reported, got %s", res.report())
+	}
+}

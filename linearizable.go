@@ -2,6 +2,7 @@ package detest
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -160,7 +161,7 @@ func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation
 	h.awaiting[p] = append(h.awaiting[p], rec)
 	h.used.Store(true)
 	h.mu.Unlock()
-	r.noteAt(p, "calls %s", rec.op.call())
+	r.noteAt(p, "calls %s(%s)", name, traceValues(args...))
 	return &Invocation{r: r, p: p, rec: rec}
 }
 
@@ -190,7 +191,42 @@ func (c *Invocation) Return(result any) {
 	// Once returned, no later step of the process belongs to it.
 	h.awaiting[c.p] = slices.DeleteFunc(h.awaiting[c.p], func(o *opRecord) bool { return o == c.rec })
 	h.mu.Unlock()
-	r.noteAt(c.p, "returns %v from %s", result, c.rec.op.Name)
+	r.noteAt(c.p, "returns %s from %s", traceValues(result), c.rec.op.Name)
+}
+
+// traceValues describes values for the trace, which only a traced run
+// builds. It shows a number, a bool, a string or nil, and only the type of
+// anything else, so that no String or Error method of the application runs
+// and no pointer is followed. A method would run on the traced replay of a
+// violation and not on the run that found it, and while Call or Return holds
+// the engine, which a formatter that calls into detest would wait for. A
+// pointer can reach memory another process changes meanwhile. The report of
+// a violation formats every value in full, at quiescence.
+func traceValues(vs ...any) lazyString {
+	return func() string {
+		parts := make([]string, len(vs))
+		for i, v := range vs {
+			parts[i] = traceValue(v)
+		}
+		return strings.Join(parts, ", ")
+	}
+}
+
+func traceValue(v any) string {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Invalid:
+		return "nil"
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64, reflect.String:
+		return canonical(v)
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		if rv.IsNil() {
+			return "nil"
+		}
+	}
+	return rv.Type().String()
 }
 
 // history is a run's record of the operations of every SequentialModel.
