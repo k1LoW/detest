@@ -582,3 +582,36 @@ func TestLinearizableOrdersAReturnBeforeACallInTheSameStep(t *testing.T) {
 		t.Fatalf("want the stale read reported, got %s", res.report())
 	}
 }
+
+// A read through DB.Peek and a write through SeedRowNow by two processes
+// woken from a sleep together run alongside each other. The read is stamped
+// while it holds the engine, so the write cannot return in between and be
+// taken to come before it.
+func TestLinearizableStampsAReadBeforeAConcurrentWriteReturns(t *testing.T) {
+	scenario := func(t *testing.T, s *Sim) {
+		db, store := s.DB("kv", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE events (id text PRIMARY KEY)`); err != nil {
+			t.Fatal(err)
+		}
+		m := Linearizable(s, func() register { return register{} }, registerStep)
+		s.Manual("writer", 1, func(p *Proc) error {
+			time.Sleep(time.Second)
+			call := m.Call(p, "Set", int64(1))
+			store.SeedRowNow("events", Row{"id": "e1"})
+			call.Return(nil)
+			return nil
+		})
+		s.Manual("reader", 1, func(p *Proc) error {
+			time.Sleep(time.Second)
+			call := m.Call(p, "Get")
+			call.Return(int64(len(store.Peek("events"))))
+			return nil
+		})
+	}
+	for range 20 {
+		res, _ := explore(t, scenario, nil)
+		if res.Violated {
+			t.Fatalf("want no violation, got %s", res.report())
+		}
+	}
+}
