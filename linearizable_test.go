@@ -303,6 +303,35 @@ func TestLinearizableStampsAnOperationByItsGoroutines(t *testing.T) {
 	}
 }
 
+// An operation whose outcome the caller cannot know is left without
+// Return, and is tried as taken effect, which Final needs here.
+func TestLinearizableTriesAnOperationWithoutReturn(t *testing.T) {
+	lostResponse := func(t *testing.T, s *Sim) {
+		db, store := s.DB("shop", postgres.New())
+		if _, err := db.Exec(`CREATE TABLE stock (sku text PRIMARY KEY, n int NOT NULL)`); err != nil {
+			t.Fatal(err)
+		}
+		s.Seed(func() { _, _ = db.Exec(`INSERT INTO stock VALUES ('apple', 1)`) })
+		m := Linearizable(s, func() stockState { return stockState{N: 1} }, stockStep)
+		m.Final(func(st *State, want stockState) error {
+			row, _ := st.Row(store, "stock", "apple")
+			if got := row.Int64("n"); got != int64(want.N) {
+				return fmt.Errorf("stock %d, model says %d", got, want.N)
+			}
+			return nil
+		})
+		s.Manual("alice", 1, func(p *Proc) error {
+			m.Call(p, "Buy", "apple")
+			_ = conditionalBuy(p, db) // the response is taken as lost
+			return nil
+		})
+	}
+	res, _ := explore(t, lostResponse, nil)
+	if res.Violated || !res.Complete {
+		t.Fatalf("want a complete exploration without violation, got %s", res.report())
+	}
+}
+
 func TestLinearizableIsRefusedWithPartialOrder(t *testing.T) {
 	var got any
 	Explore(t, func(t *testing.T, s *Sim) {

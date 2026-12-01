@@ -55,9 +55,15 @@ func (op Op) call() string {
 // that follows the code's logic accepts the code's bugs as correct, and the
 // exploration passes for nothing. Reject every result the specification does
 // not allow rather than accepting unknown errors as no change, which hides
-// the failures the model is there to find. Where the specification is as
-// short as a predicate on the state, AtQuiescence says the same with less
-// code.
+// the failures the model is there to find.
+//
+// A model is for answers whose right value depends on what the other
+// operations did, such as a sold out that is right only while nothing is
+// left, once items can come back, or a read that must return the last write.
+// The final state cannot tell such an answer right from wrong. A claim that
+// holds in any order, such as a bound, a conserved sum, an error no caller
+// should see or a job that ends done, is a predicate for Always or
+// AtQuiescence, which keeps PartialOrder available.
 type SequentialModel[S any] struct {
 	s     *Sim
 	init  func() S
@@ -129,6 +135,10 @@ type Invocation struct {
 // Call records that p calls the operation name with args. Call it right
 // before calling the code under test, from p's own goroutine, and call Return
 // on what it returns with the operation's result.
+//
+// Record every operation that changes what the answers depend on, the work of
+// a Loop or an OnMessage consumer included, from that process. A change the
+// model does not see makes a correct run fail.
 func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation {
 	r := p.r
 	// The mutex orders the tick and the trace after what the scheduler did,
@@ -155,6 +165,10 @@ func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation
 }
 
 // Return records that the operation returned result, such as its error.
+//
+// An operation whose outcome the caller cannot know, such as a call whose
+// response was lost, is left without Return. It is then tried both as taken
+// effect and as not, as one whose process crashed is.
 func (c *Invocation) Return(result any) {
 	r := c.r
 	if r == nil {
