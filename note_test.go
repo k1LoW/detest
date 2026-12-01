@@ -1,7 +1,6 @@
 package detest
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -94,30 +93,50 @@ func TestNoteShowsInTheTrace(t *testing.T) {
 	}
 }
 
-// peekFormatter reads through DB.Peek when it is formatted, as an
-// application's formatter might.
-type peekFormatter struct{ store *DB }
+// peekFormatter counts the calls of its String method, which also reads
+// through DB.Peek as an application's formatter might.
+type peekFormatter struct {
+	n     *int
+	store *DB
+}
 
 func (f peekFormatter) String() string {
+	*f.n++
 	f.store.Peek("counters")
 	return "peeked"
 }
 
-// A note formats its arguments without holding the engine, so a String
-// method that calls into detest does not wait for it, and the traced rerun of
-// a violation reports it rather than hanging.
-func TestNoteFormatsAnArgumentThatCallsIntoDetest(t *testing.T) {
-	model := func(t *testing.T, s *Sim) {
-		db, store := s.DB("app", postgres.New())
-		mustExec(t, db, `CREATE TABLE counters (id text PRIMARY KEY)`)
-		s.Manual("solo", 1, func(p *Proc) error {
-			p.Note("saw %v", peekFormatter{store: store})
-			return nil
-		})
-		s.AtQuiescence(func(*State) error { return errors.New("always broken") })
+// code is a named basic type with a String method of its own.
+type code int
+
+func (code) String() string { return "named" }
+
+// A note runs no method of its arguments, so a String method that calls into
+// detest leaves a traced exploration, EagerStart included, as it is without
+// the note, and a named number prints as its value.
+func TestNoteRunsNoMethodOfAnArgument(t *testing.T) {
+	calls := 0
+	model := func(notes bool) func(t *testing.T, s *Sim) {
+		return func(t *testing.T, s *Sim) {
+			noteCounterModel(false)(t, s)
+			if notes {
+				f := peekFormatter{n: &calls, store: s.dbs[0]}
+				s.Manual("noter", 1, func(p *Proc) error {
+					p.Note("saw %v, %d and %s", f, code(7), "text")
+					return nil
+				})
+			} else {
+				s.Manual("noter", 1, func(p *Proc) error { return nil })
+			}
+		}
 	}
-	res, _ := explore(t, model, nil)
-	if !res.Violated || !strings.Contains(res.Trace, "saw peeked") {
-		t.Fatalf("got %s", res.report())
+	opts := []Option{Verbose()}
+	without, _ := explore(t, model(false), opts)
+	with, _ := explore(t, model(true), opts)
+	if calls != 0 || with.Runs != without.Runs || with.Schedule != without.Schedule || with.lazy != without.lazy {
+		t.Fatalf("%d calls of String, with the note got %s\nwithout it got %s", calls, with.report(), without.report())
+	}
+	if !strings.Contains(with.Trace, "saw detest.peekFormatter, 7 and text") {
+		t.Fatalf("trace:\n%s", with.Trace)
 	}
 }

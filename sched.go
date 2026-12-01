@@ -1274,15 +1274,25 @@ func (p *Proc) Step(format string, args ...any) {
 // it. The line shows wherever the trace does, such as under Verbose and in
 // the report of a violation. Exploring runs that keep no trace do not format
 // it.
+//
+// An argument that is a number, a bool or a string prints as its value, and
+// anything else as its type or nil, without running any method of it, such
+// as String or Error. Call such a method before Note to show what it
+// returns.
 func (p *Proc) Note(format string, args ...any) {
 	r := p.r
 	if !r.tracing {
 		return
 	}
-	// Formatted before taking the engine, as Step formats before its yield,
-	// since a String or Error method of an argument may call into detest,
-	// such as DB.Peek, which would wait for the engine held here.
-	st := r.newStep(p, format, args, callerLoc())
+	// A method of an argument would run on the runs that keep a trace and
+	// not on the others, so one that calls into detest, such as DB.Peek,
+	// would count a call or add a yield point to a traced rerun only, and
+	// make it take another path than the run it reruns.
+	vs := make([]any, len(args))
+	for i, a := range args {
+		vs[i] = noteValue(a)
+	}
+	st := r.newStep(p, format, vs, callerLoc())
 	// leave would count the call as one that touches a resource, which an
 	// eager start must not make, so the order back to the scheduler is
 	// leaveSched's, as for SequentialModel.Call.
@@ -1292,6 +1302,26 @@ func (p *Proc) Note(format string, args ...any) {
 		return
 	}
 	r.trace = append(r.trace, st)
+}
+
+// noteValue is v as Note prints it, with a basic kind given as its plain
+// value, so that the verbs of the format apply but no method of a named type
+// runs, and anything else as traceValue describes it.
+func noteValue(v any) any {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Bool:
+		return rv.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return rv.Uint()
+	case reflect.Float32, reflect.Float64:
+		return rv.Float()
+	case reflect.String:
+		return rv.String()
+	}
+	return traceValue(v)
 }
 
 // goroutineID returns the current goroutine's id from its stack header.
