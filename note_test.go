@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -62,7 +63,11 @@ func TestNoteLeavesTheExplorationAsItIs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			without, _ := explore(t, noteCounterModel(false), tc.opts)
 			with, _ := explore(t, noteCounterModel(true), tc.opts)
-			if with.Runs != without.Runs || with.Schedule != without.Schedule || with.lazy != "" {
+			// Workers go on exploring past a violation for as long as the
+			// others take to see it, so only one worker makes as many runs
+			// every time.
+			sameRuns := with.Runs == without.Runs || workerCount(tc.opts) > 1
+			if !sameRuns || with.Schedule != without.Schedule || with.lazy != "" {
 				t.Fatalf("with notes got %s\nwithout them got %s", with.report(), without.report())
 			}
 		})
@@ -86,5 +91,33 @@ func TestNoteShowsInTheTrace(t *testing.T) {
 	want := []string{"read n = 0", "read n = 0", "wrote n = 1", "wrote n = 1"}
 	if strings.Join(notes, "|") != strings.Join(want, "|") {
 		t.Fatalf("notes %q, want %q\n%s", notes, want, res.Trace)
+	}
+}
+
+// peekFormatter reads through DB.Peek when it is formatted, as an
+// application's formatter might.
+type peekFormatter struct{ store *DB }
+
+func (f peekFormatter) String() string {
+	f.store.Peek("counters")
+	return "peeked"
+}
+
+// A note formats its arguments without holding the engine, so a String
+// method that calls into detest does not wait for it, and the traced rerun of
+// a violation reports it rather than hanging.
+func TestNoteFormatsAnArgumentThatCallsIntoDetest(t *testing.T) {
+	model := func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE counters (id text PRIMARY KEY)`)
+		s.Manual("solo", 1, func(p *Proc) error {
+			p.Note("saw %v", peekFormatter{store: store})
+			return nil
+		})
+		s.AtQuiescence(func(*State) error { return errors.New("always broken") })
+	}
+	res, _ := explore(t, model, nil)
+	if !res.Violated || !strings.Contains(res.Trace, "saw peeked") {
+		t.Fatalf("got %s", res.report())
 	}
 }

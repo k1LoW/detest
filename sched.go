@@ -1276,6 +1276,13 @@ func (p *Proc) Step(format string, args ...any) {
 // it.
 func (p *Proc) Note(format string, args ...any) {
 	r := p.r
+	if !r.tracing {
+		return
+	}
+	// Formatted before taking the engine, as Step formats before its yield,
+	// since a String or Error method of an argument may call into detest,
+	// such as DB.Peek, which would wait for the engine held here.
+	st := r.newStep(p, format, args, callerLoc())
 	// leave would count the call as one that touches a resource, which an
 	// eager start must not make, so the order back to the scheduler is
 	// leaveSched's, as for SequentialModel.Call.
@@ -1284,7 +1291,7 @@ func (p *Proc) Note(format string, args ...any) {
 	if r.over() {
 		return
 	}
-	r.noteAt(p, format, args...)
+	r.trace = append(r.trace, st)
 }
 
 // goroutineID returns the current goroutine's id from its stack header.
