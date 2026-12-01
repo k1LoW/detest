@@ -8,12 +8,12 @@ import (
 	"sync/atomic"
 )
 
-// Op is one operation of a Model's history, as the model's step function is
-// given it.
+// Op is one operation of a SequentialModel's history, as the model's step
+// function is given it.
 type Op struct {
 	// Proc is the process that called the operation, such as "alice#1".
 	Proc string
-	// Name and Args are what Model.Call was given.
+	// Name and Args are what SequentialModel.Call was given.
 	Name string
 	Args []any
 	// Result is what Invocation.Return was given, such as the error the
@@ -44,53 +44,69 @@ func (op Op) call() string {
 	return fmt.Sprintf("%s(%s)", op.Name, strings.Join(args, ", "))
 }
 
-// Model is a sequential specification of operations the processes call, which
-// every run's history is checked against when the run ends. A history passes
-// when there is an order of its operations that keeps every operation after
-// the ones that returned before it was called, and in which the step function
-// accepts every operation with the result it returned. This is
-// linearizability (Herlihy and Wing, 1990). It is stronger than
-// serializability, as a read that started after a write returned must see it.
+// SequentialModel is the behavior of the operations the processes call when
+// they run one at a time, which Linearizable declares.
 //
-// Recording an operation is no yield point and no choice, so a test explores
-// the same runs with a Model as without one.
-type Model[S any] struct {
+// A SequentialModel judges what the code under test did and never stands in
+// for it, as the code that runs is still the real one, unlike the
+// hand-written models of other systems built on DB.Tx. Write it from the
+// specification, such as "a purchase takes one item if any is left", in a
+// form much simpler than the code, with no SQL, locks or retries. A model
+// that follows the code's logic accepts the code's bugs as correct, and the
+// exploration passes for nothing. Reject every result the specification does
+// not allow rather than accepting unknown errors as no change, which hides
+// the failures the model is there to find. Where the specification is as
+// short as a predicate on the state, AtQuiescence says the same with less
+// code.
+type SequentialModel[S any] struct {
 	s     *Sim
 	init  func() S
 	step  func(st *S, op Op) error
 	final func(st *State, model S) error
 }
 
-// NewModel declares a sequential specification. init returns the state of
-// the model at the start of a run, matching what the seeds leave. step
-// applies one operation to st and returns an error when the operation could
-// not have returned op.Result from st, such as a purchase that succeeded with
-// nothing left. The step judges the result rather than producing one, so that
-// a model can accept an error contention may cause, such as a deadlock
-// victim or a lock timeout, as an operation that changed nothing, and a value
-// it cannot predict, such as a generated id. step must be deterministic and
-// must not change anything but st, as the checker replays it many times.
+// Linearizable declares that every run's history of operations must be
+// explained by a sequential model. The processes record each operation with
+// SequentialModel.Call and Invocation.Return around the call into the code
+// under test. A history passes when there is an order of its operations
+// that keeps every operation after the ones that returned before it was
+// called, and in which step accepts every operation with the result it
+// returned, as if the operations had run one at a time. This is
+// linearizability (Herlihy and Wing, 1990). It is stronger than
+// serializability, as a read that started after a write returned must see it.
 //
-// The check runs at quiescence, among the AtQuiescence invariants in the
-// order they were declared, and tries the orders depth first. Its cost grows
-// with the factorial of the number of operations that overlap, which stays
-// small for the two or three actors a scenario usually has.
+// init returns the state of the model at the start of a run,
+// matching what the seeds leave. step applies one operation to st and
+// returns an error when the operation could not have returned op.Result from
+// st, such as a purchase that succeeded with nothing left. The step judges
+// the result rather than producing one, so that a model can accept an error
+// contention may cause, such as a deadlock victim or a lock timeout, as an
+// operation that changed nothing, and a value it cannot predict, such as a
+// generated id. step must be deterministic and must not change anything but
+// st, as the checker replays it many times.
+//
+// Recording an operation is no yield point and no choice, so a test explores
+// the same runs with Linearizable as without it. The check runs at
+// quiescence, among the AtQuiescence invariants in the order they were
+// declared, and tries the orders depth first. Its cost grows with the
+// factorial of the number of operations that overlap, which stays small for
+// the two or three actors a scenario usually has.
 //
 // An operation starts at the first step its process, or a goroutine it
 // started, takes after Call, as code before it reaches no simulated resource
 // but through calls that do not yield, such as DB.Peek or Mutex.Unlock.
 // What such a call does before that step counts as done at it.
 //
-// NewModel is refused under PartialOrder. The reduction may keep only a run
-// in which the last step of one operation comes after the first step of
+// Linearizable is refused under PartialOrder. The reduction may keep only a
+// run in which the last step of one operation comes after the first step of
 // another, where both orders give every process the same results, and only
 // the other order would show that one returned before the other was called.
-func NewModel[S any](s *Sim, init func() S, step func(st *S, op Op) error) *Model[S] {
-	s.declare("NewModel")
+func Linearizable[S any](s *Sim, init func() S, step func(st *S, op Op) error) *SequentialModel[S] {
+	s.declare("Linearizable")
 	if s.partialOrder {
-		panic("detest: NewModel is refused with PartialOrder, which may skip the runs whose order of a return and a call decides linearizability")
+		panic("detest: Linearizable is refused with PartialOrder, which may skip the runs whose order of a return and a call decides linearizability")
 	}
-	m := &Model[S]{s: s, init: init, step: step}
+	m := &SequentialModel[S]{s: s, init: init, step: step}
 	s.atQuiesce = append(s.atQuiesce, m.check)
 	return m
 }
@@ -98,12 +114,12 @@ func NewModel[S any](s *Sim, init func() S, step func(st *S, op Op) error) *Mode
 // Final adds a comparison of the state the run ends in with the model's
 // state after an order the step function accepted. The history passes when
 // some accepted order also passes fn.
-func (m *Model[S]) Final(fn func(st *State, model S) error) {
-	m.s.declare("Model.Final")
+func (m *SequentialModel[S]) Final(fn func(st *State, model S) error) {
+	m.s.declare("SequentialModel.Final")
 	m.final = fn
 }
 
-// Invocation is an operation Model.Call recorded, for its Return.
+// Invocation is an operation SequentialModel.Call recorded, for its Return.
 type Invocation struct {
 	r   *run
 	p   *Proc
@@ -113,7 +129,7 @@ type Invocation struct {
 // Call records that p calls the operation name with args. Call it right
 // before calling the code under test, from p's own goroutine, and call Return
 // on what it returns with the operation's result.
-func (m *Model[S]) Call(p *Proc, name string, args ...any) *Invocation {
+func (m *SequentialModel[S]) Call(p *Proc, name string, args ...any) *Invocation {
 	r := p.r
 	// The mutex orders the tick and the trace after what the scheduler did,
 	// for a process woken outside detest, such as from a sleep. leave would
@@ -161,7 +177,7 @@ func (c *Invocation) Return(result any) {
 	r.noteAt(c.p, "returns %v from %s", result, c.rec.op.Name)
 }
 
-// history is a run's record of the operations of every Model.
+// history is a run's record of the operations of every SequentialModel.
 type history struct {
 	mu  sync.Mutex
 	ops []*opRecord
@@ -208,7 +224,7 @@ func (h *history) callable(p *Proc) bool {
 		return false
 	}
 	if goroutineID() != p.gid {
-		h.misuse(fmt.Sprintf("Model.Call or Return for %s called from another goroutine; call them from the process's own", p.name))
+		h.misuse(fmt.Sprintf("SequentialModel.Call or Return for %s called from another goroutine; call them from the process's own", p.name))
 		return false
 	}
 	return true
@@ -239,7 +255,7 @@ func (r *run) stamp(p *Proc) {
 	h.mu.Unlock()
 }
 
-func (m *Model[S]) check(st *State) error {
+func (m *SequentialModel[S]) check(st *State) error {
 	r := m.s.run
 	h := &r.hist
 	h.mu.Lock()
@@ -288,7 +304,7 @@ func (m *Model[S]) check(st *State) error {
 }
 
 type checker[S any] struct {
-	m      *Model[S]
+	m      *SequentialModel[S]
 	st     *State
 	ops    []*opRecord
 	placed []bool

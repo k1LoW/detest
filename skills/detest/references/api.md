@@ -28,6 +28,7 @@ The function declares the simulation and returns; the exploration runs after it,
 | `s.Always(func(st *detest.State) error)` | Invariant after every commit and process completion. `st.Prev()` is the previous state |
 | `s.AtQuiescence(func(st *detest.State) error)` | Invariant when all processes are done, queues drained, budgets spent |
 | `s.Sometimes(name, func(st *detest.State) bool)` | Must hold in at least one run; a complete exploration fails otherwise |
+| `m := detest.Linearizable(s, init, step)`, `call := m.Call(p, name, args...)`, `call.Return(result)`, `m.Final(fn)` | A sequential specification the history of each run is checked against for linearizability. `step(st *S, op detest.Op) error` rejects a result the specification does not allow from `st`. Write it from the specification, never from the code (see the rule in `SKILL.md`). Refused with `PartialOrder` |
 | `s.ExploreAfter(func(st *detest.State) bool)` | Every run follows one fixed schedule until fn holds and branches only from there. The real code produces the state, where a `Seed` would write it by hand. A run that ends before fn holds fails the test |
 | `s.ExpectViolation(substr)` | Pin a known bug: passes while found, fails once gone |
 | `s.Current()` | The process running the calling goroutine, for fakes that need a `*Proc` |

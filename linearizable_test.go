@@ -79,7 +79,7 @@ func readThenWriteBuy(p *Proc, db *sql.DB) error {
 }
 
 // purchase declares buyers of an item in stock, recording each purchase in a
-// Model unless withModel is false.
+// SequentialModel unless withModel is false.
 func purchase(buy buyFunc, stock int, buyers []string, withModel bool) func(t *testing.T, s *Sim) {
 	return func(t *testing.T, s *Sim) {
 		db, store := s.DB("shop", postgres.New())
@@ -91,9 +91,9 @@ func purchase(buy buyFunc, stock int, buyers []string, withModel bool) func(t *t
 		s.Seed(func() {
 			_, _ = db.Exec(`INSERT INTO stock (sku, n) VALUES ('apple', $1)`, stock)
 		})
-		var m *Model[stockState]
+		var m *SequentialModel[stockState]
 		if withModel {
-			m = NewModel(s, func() stockState { return stockState{N: stock} }, stockStep)
+			m = Linearizable(s, func() stockState { return stockState{N: stock} }, stockStep)
 			m.Final(func(st *State, want stockState) error {
 				row, _ := st.Row(store, "stock", "apple")
 				if got := row.Int64("n"); got != int64(want.N) {
@@ -116,7 +116,7 @@ func purchase(buy buyFunc, stock int, buyers []string, withModel bool) func(t *t
 	}
 }
 
-func TestModelAcceptsAnAtomicPurchase(t *testing.T) {
+func TestLinearizableAcceptsAnAtomicPurchase(t *testing.T) {
 	res, _ := explore(t, purchase(conditionalBuy, 1, []string{"alice", "bob"}, true), nil)
 	if res.Violated || !res.Complete {
 		t.Fatalf("want a complete exploration without violation, got %s", res.report())
@@ -136,7 +136,7 @@ func takeThenRead(p *Proc, db *sql.DB) error {
 // A stall resumes the process into a sleep, after which it runs the
 // statement it stood at without another resume. Its operation starts at the
 // stall's step, and a run with a stall reports nothing.
-func TestModelStartsAnOperationAtAStall(t *testing.T) {
+func TestLinearizableStartsAnOperationAtAStall(t *testing.T) {
 	res, _ := explore(t, purchase(takeThenRead, 1, []string{"alice", "bob"}, true), []Option{MaxStalls(1, time.Second)})
 	if res.Violated || !res.Complete {
 		t.Fatalf("want a complete exploration without violation, got %s", res.report())
@@ -146,14 +146,14 @@ func TestModelStartsAnOperationAtAStall(t *testing.T) {
 // A buyer that crashes after taking the item and before its next statement
 // never returns, and the stock it took is still gone. Its operation is
 // tried as applied, which Final accepts.
-func TestModelAppliesAnOperationLeftPendingByACrash(t *testing.T) {
+func TestLinearizableAppliesAnOperationLeftPendingByACrash(t *testing.T) {
 	res, _ := explore(t, purchase(takeThenRead, 1, []string{"alice", "bob"}, true), []Option{MaxCrashes(1)})
 	if res.Violated || !res.Complete {
 		t.Fatalf("want a complete exploration without violation, got %s", res.report())
 	}
 }
 
-func TestModelRejectsALostUpdate(t *testing.T) {
+func TestLinearizableRejectsALostUpdate(t *testing.T) {
 	res, _ := explore(t, purchase(readThenWriteBuy, 1, []string{"alice", "bob"}, true), nil)
 	if !res.Violated || !strings.Contains(res.Err.Error(), "history of 2 operations is not linearizable") || !strings.Contains(res.Err.Error(), "bought with none left") {
 		t.Fatalf("want the lost update reported, got %s", res.report())
@@ -165,8 +165,8 @@ func TestModelRejectsALostUpdate(t *testing.T) {
 }
 
 // Recording operations is no yield point and no choice, so a test explores
-// the same runs with a Model as without one.
-func TestModelExploresTheSameRuns(t *testing.T) {
+// the same runs with Linearizable as without it.
+func TestLinearizableExploresTheSameRuns(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		opts []Option
@@ -186,7 +186,7 @@ func TestModelExploresTheSameRuns(t *testing.T) {
 				t.Fatalf("want no violation, got %s and %s", with.report(), without.report())
 			}
 			if with.Runs != without.Runs || with.MaxDepth != without.MaxDepth {
-				t.Fatalf("with a Model %d runs of depth %d, without %d of depth %d", with.Runs, with.MaxDepth, without.Runs, without.MaxDepth)
+				t.Fatalf("with a SequentialModel %d runs of depth %d, without %d of depth %d", with.Runs, with.MaxDepth, without.Runs, without.MaxDepth)
 			}
 		})
 	}
@@ -195,7 +195,7 @@ func TestModelExploresTheSameRuns(t *testing.T) {
 // A buyer that decrements the stock and then fails to record the order
 // returns an error with the stock already taken. A predicate on the orders
 // holds, and the model, which takes a failure for no change, does not.
-func TestModelCatchesAFailureThatChangedState(t *testing.T) {
+func TestLinearizableCatchesAFailureThatChangedState(t *testing.T) {
 	splitBuy := func(p *Proc, db *sql.DB) error {
 		if err := conditionalBuy(p, db); err != nil {
 			return err
@@ -214,7 +214,7 @@ func TestModelCatchesAFailureThatChangedState(t *testing.T) {
 // linearizable. The reader is called before the write and reads after it
 // returned, so its operation has to start at its first step rather than at
 // the call, a step of a goroutine it starts included.
-func TestModelRejectsAStaleReadAfterAWriteReturned(t *testing.T) {
+func TestLinearizableRejectsAStaleReadAfterAWriteReturned(t *testing.T) {
 	type reg struct{ V int64 }
 	scenario := func(fanOut bool) func(t *testing.T, s *Sim) {
 		return func(t *testing.T, s *Sim) {
@@ -228,7 +228,7 @@ func TestModelRejectsAStaleReadAfterAWriteReturned(t *testing.T) {
 				_, _ = db.Exec(`INSERT INTO primary_kv VALUES ('x', 0)`)
 				_, _ = db.Exec(`INSERT INTO replica_kv VALUES ('x', 0)`)
 			})
-			m := NewModel(s, func() reg { return reg{} }, func(st *reg, op Op) error {
+			m := Linearizable(s, func() reg { return reg{} }, func(st *reg, op Op) error {
 				switch op.Name {
 				case "Set":
 					st.V, _ = op.Args[0].(int64)
@@ -289,7 +289,7 @@ func TestModelRejectsAStaleReadAfterAWriteReturned(t *testing.T) {
 
 // An operation whose statements a goroutine it starts runs is stamped by
 // that goroutine's steps, so it overlaps what ran meanwhile.
-func TestModelStampsAnOperationByItsGoroutines(t *testing.T) {
+func TestLinearizableStampsAnOperationByItsGoroutines(t *testing.T) {
 	fanOut := func(p *Proc, db *sql.DB) error {
 		var wg sync.WaitGroup
 		var err error
@@ -303,26 +303,26 @@ func TestModelStampsAnOperationByItsGoroutines(t *testing.T) {
 	}
 }
 
-func TestModelIsRefusedWithPartialOrder(t *testing.T) {
+func TestLinearizableIsRefusedWithPartialOrder(t *testing.T) {
 	var got any
 	Explore(t, func(t *testing.T, s *Sim) {
 		func() {
 			defer func() { got = recover() }()
-			NewModel(s, func() stockState { return stockState{} }, stockStep)
+			Linearizable(s, func() stockState { return stockState{} }, stockStep)
 		}()
 	}, PartialOrder())
 	if msg, _ := got.(string); !strings.Contains(msg, "refused with PartialOrder") {
-		t.Fatalf("want NewModel refused, got %v", got)
+		t.Fatalf("want Linearizable refused, got %v", got)
 	}
 }
 
-func TestModelRefusesACallFromAnotherGoroutine(t *testing.T) {
+func TestLinearizableRefusesACallFromAnotherGoroutine(t *testing.T) {
 	scenario := func(t *testing.T, s *Sim) {
 		db, _ := s.DB("shop", postgres.New())
 		if _, err := db.Exec(`CREATE TABLE stock (sku text PRIMARY KEY, n int NOT NULL)`); err != nil {
 			t.Fatal(err)
 		}
-		m := NewModel(s, func() stockState { return stockState{} }, stockStep)
+		m := Linearizable(s, func() stockState { return stockState{} }, stockStep)
 		s.Manual("alice", 1, func(p *Proc) error {
 			done := make(chan struct{})
 			go func() {

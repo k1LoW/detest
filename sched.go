@@ -212,7 +212,7 @@ type run struct {
 	version    int
 	idleAt     map[*procType]int
 	// tick counts the steps taken, ExploreAfter's included, which order the
-	// calls and returns a Model records in hist.
+	// calls and returns a SequentialModel records in hist.
 	tick int
 	hist history
 	// idle holds, under PartialOrder, the last idle tick of each loop, as
