@@ -2136,8 +2136,9 @@ func (r *run) takeCancels() bool {
 }
 
 // note records an operation in the trace. The trace is kept only by a run that
-// prints it (a replay, Verbose, or the rerun of a violating schedule), so
-// exploring runs neither format operations nor walk the stack for locations.
+// prints it or hands it over (a replay, Verbose, ObserveRuns, or the rerun of
+// a violating schedule), so exploring runs neither format operations nor walk
+// the stack for locations.
 func (r *run) note(p *Proc, format string, args ...any) {
 	if r.tracing {
 		r.addStep(p, format, args, "")

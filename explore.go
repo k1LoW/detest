@@ -184,6 +184,9 @@ func explore(t *testing.T, fn func(t *testing.T, s *Sim), opts []Option) (*resul
 	if res.Fatal != nil {
 		t.Fatal(res.Fatal)
 	}
+	if fn := runObserverOf(opts); fn != nil && res.Violated {
+		fn(RunInfo{Schedule: res.Schedule, Trace: traceSteps(res.steps), Err: res.Err, Reported: true})
+	}
 	res.Elapsed = time.Since(start) // the bubble's clock is fake
 	res.PriorRuns = f.prior
 	if ckpt != "" {
@@ -248,6 +251,14 @@ func exploreAllOf(opts []Option) bool {
 		o(probe)
 	}
 	return probe.exploreAll
+}
+
+func runObserverOf(opts []Option) func(RunInfo) {
+	probe := &Sim{}
+	for _, o := range opts {
+		o(probe)
+	}
+	return probe.runObserver
 }
 
 func workerCount(opts []Option) int {
