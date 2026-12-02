@@ -140,3 +140,43 @@ func TestNoteRunsNoMethodOfAnArgument(t *testing.T) {
 		t.Fatalf("trace:\n%s", with.Trace)
 	}
 }
+
+// Step prints its arguments as Note does, so a String method that calls into
+// detest leaves the exploration, EagerStart included, as a plain value does,
+// with or without Verbose, though the rerun of a violation keeps a trace.
+func TestStepRunsNoMethodOfAnArgument(t *testing.T) {
+	calls := 0
+	model := func(peek bool) func(t *testing.T, s *Sim) {
+		return func(t *testing.T, s *Sim) {
+			noteCounterModel(false)(t, s)
+			f := peekFormatter{n: &calls, store: s.dbs[0]}
+			s.Manual("stepper", 1, func(p *Proc) error {
+				if peek {
+					p.Step("saw %v, %d and %s", f, code(7), "text")
+				} else {
+					p.Step("saw %v, %d and %s", "x", 7, "text")
+				}
+				return nil
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{"Default", nil},
+		{"Verbose", []Option{Verbose()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls = 0
+			plain, _ := explore(t, model(false), tc.opts)
+			with, _ := explore(t, model(true), tc.opts)
+			if !with.Violated || calls != 0 || with.Runs != plain.Runs || with.Schedule != plain.Schedule || with.lazy != plain.lazy {
+				t.Fatalf("%d calls of String, with the formatter got %s\nwith a plain value got %s", calls, with.report(), plain.report())
+			}
+			if !strings.Contains(with.Trace, "saw detest.peekFormatter, 7 and text") {
+				t.Fatalf("trace:\n%s", with.Trace)
+			}
+		})
+	}
+}

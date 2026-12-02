@@ -1258,11 +1258,25 @@ func (r *run) spawn(pt *procType, msg *qmsg) *Proc {
 
 // Step records a step with no effect on a simulated resource, such as a decision made
 // by an external environment. It is a yield point.
+//
+// Its arguments print as Note's do, a number, a bool or a string as its value
+// and anything else as its type or nil, without running any method of it.
+// Call such a method before Step to show what it returns.
 func (p *Proc) Step(format string, args ...any) {
 	defer p.r.s.leave()
 	defer func() { absorbAbort(recover(), p, nil) }()
 	p = p.resolve(func() string { return canonical(format, args) })
 	goneStale(p)
+	if p.r.tracing {
+		// fmt would run a method of an argument on the traced runs only, as
+		// Note explains, so a String method that calls into detest would make
+		// the rerun of a violation take another path than the run it reruns.
+		vs := make([]any, len(args))
+		for i, a := range args {
+			vs[i] = noteValue(a)
+		}
+		args = vs
+	}
 	p.yieldf(format, args...)
 	p.r.depRecord(depAll, true) // what a user's step touches is not known
 }
@@ -1304,7 +1318,7 @@ func (p *Proc) Note(format string, args ...any) {
 	r.trace = append(r.trace, st)
 }
 
-// noteValue is v as Note prints it, with a basic kind given as its plain
+// noteValue is v as Note and Step print it, with a basic kind given as its plain
 // value, so that the verbs of the format apply but no method of a named type
 // runs, and anything else as traceValue describes it.
 func noteValue(v any) any {
