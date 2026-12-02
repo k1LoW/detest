@@ -1258,13 +1258,84 @@ func (r *run) spawn(pt *procType, msg *qmsg) *Proc {
 
 // Step records a step with no effect on a simulated resource, such as a decision made
 // by an external environment. It is a yield point.
+//
+// Its arguments print as Note's do, a number, a bool or a string as its value
+// and anything else as its type or nil, without running any method of it.
+// Call such a method before Step to show what it returns.
 func (p *Proc) Step(format string, args ...any) {
 	defer p.r.s.leave()
 	defer func() { absorbAbort(recover(), p, nil) }()
 	p = p.resolve(func() string { return canonical(format, args) })
 	goneStale(p)
+	if p.r.tracing {
+		// fmt would run a method of an argument on the traced runs only, as
+		// Note explains, so a String method that calls into detest would make
+		// the rerun of a violation take another path than the run it reruns.
+		vs := make([]any, len(args))
+		for i, a := range args {
+			vs[i] = noteValue(a)
+		}
+		args = vs
+	}
 	p.yieldf(format, args...)
 	p.r.depRecord(depAll, true) // what a user's step touches is not known
+}
+
+// Note adds a line to the trace, such as an operation the code under test
+// made on something detest does not simulate. Unlike Step it is no yield
+// point, so no other process runs between it and what p does next, and an
+// exploration makes the same runs, with the same schedules, with or without
+// it. The line shows wherever the trace does, such as under Verbose and in
+// the report of a violation. Exploring runs that keep no trace do not format
+// it.
+//
+// An argument that is a number, a bool or a string prints as its value, and
+// anything else as its type or nil, without running any method of it, such
+// as String or Error. Call such a method before Note to show what it
+// returns.
+func (p *Proc) Note(format string, args ...any) {
+	r := p.r
+	if !r.tracing {
+		return
+	}
+	// A method of an argument would run on the runs that keep a trace and
+	// not on the others, so one that calls into detest, such as DB.Peek,
+	// would count a call or add a yield point to a traced rerun only, and
+	// make it take another path than the run it reruns.
+	vs := make([]any, len(args))
+	for i, a := range args {
+		vs[i] = noteValue(a)
+	}
+	st := r.newStep(p, format, vs, callerLoc())
+	// leave would count the call as one that touches a resource, which an
+	// eager start must not make, so the order back to the scheduler is
+	// leaveSched's, as for SequentialModel.Call.
+	defer r.s.leaveSched()
+	defer r.s.enterAny()()
+	if r.over() {
+		return
+	}
+	r.trace = append(r.trace, st)
+}
+
+// noteValue is v as Note and Step print it, with a basic kind given as its plain
+// value, so that the verbs of the format apply but no method of a named type
+// runs, and anything else as traceValue describes it.
+func noteValue(v any) any {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Bool:
+		return rv.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return rv.Uint()
+	case reflect.Float32, reflect.Float64:
+		return rv.Float()
+	case reflect.String:
+		return rv.String()
+	}
+	return traceValue(v)
 }
 
 // goroutineID returns the current goroutine's id from its stack header.
