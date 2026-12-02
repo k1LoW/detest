@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.14.0](https://github.com/k1LoW/detest/compare/v0.13.0...v0.14.0) - 2026-12-02
+
+### New Features 🎉
+- feat: check each run's history against a sequential model by @k1LoW in https://github.com/k1LoW/detest/pull/258
+- feat: add ObserveRuns to hand every run's schedule and trace to the caller by @k1LoW in https://github.com/k1LoW/detest/pull/261
+- feat: add Proc.Note to put a line in the trace without yielding by @k1LoW in https://github.com/k1LoW/detest/pull/262
+### Fix bug 🐛
+- fix: run no method of a step's arguments by @k1LoW in https://github.com/k1LoW/detest/pull/264
+### Other Changes
+- docs: add CONTRIBUTING.md saying issues are welcome and pull requests are not by @k1LoW in https://github.com/k1LoW/detest/pull/259
+
 ## [v0.13.0](https://github.com/k1LoW/detest/compare/v0.12.0...v0.13.0) - 2026-11-20
 
 ### New Features 🎉
