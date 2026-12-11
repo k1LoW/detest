@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.15.0](https://github.com/k1LoW/detest/compare/v0.14.0...v0.15.0) - 2026-12-11
+
+### New Features 🎉
+- feat: add MaxLostCommits to apply a commit and still fail it by @k1LoW in https://github.com/k1LoW/detest/pull/268
+
 ## [v0.14.0](https://github.com/k1LoW/detest/compare/v0.13.0...v0.14.0) - 2026-12-02
 
 ### New Features 🎉
