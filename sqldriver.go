@@ -116,15 +116,31 @@ type sqlConn struct {
 	// pgx and go-sql-driver close such a connection, so every later call on
 	// it fails and the pool drops it.
 	bad bool
+	// lost marks a connection whose commit's acknowledgement was lost (see
+	// MaxLostCommits), until the pool hands it out again (ResetSession). A
+	// *sql.Conn that holds it fails every later call, as the closed
+	// connection of the real driver does.
+	lost bool
 }
 
 // IsValid tells database/sql not to put a connection back in the pool once
 // a canceled statement closed it.
 func (c *sqlConn) IsValid() bool { return !c.bad }
 
+// ResetSession is called by database/sql as the pool hands the connection
+// out again. A connection whose commit's acknowledgement was lost then
+// stands for the one the pool opened in its place.
+func (c *sqlConn) ResetSession(context.Context) error {
+	if c.lost {
+		c.lost = false
+		c.resetSession()
+	}
+	return nil
+}
+
 func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
-	if c.bad {
-		return nil, driver.ErrBadConn
+	if err := c.closedErr(); err != nil {
+		return nil, err
 	}
 	return &sqlStmt{c: c, query: query}, nil
 }
@@ -133,10 +149,7 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 func (c *sqlConn) Ping(context.Context) error {
-	if c.bad {
-		return driver.ErrBadConn
-	}
-	return nil
+	return c.closedErr()
 }
 
 func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.Tx, err error) {
@@ -154,8 +167,8 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.
 	// The caller is resolved before anything else, as a goroutine of an
 	// ended run must not read the connection's state, nor s.run, which the
 	// scheduler may be setting for the next run.
-	if c.bad {
-		return nil, driver.ErrBadConn
+	if err := c.closedErr(); err != nil {
+		return nil, err
 	}
 	p := c.db.s.currentAs(func() string { return canonical(c.db.name, "begin", opts.Isolation, opts.ReadOnly) })
 	if p.stale() {
@@ -283,7 +296,7 @@ func (t *sqlTx) Commit() (err error) {
 	if lost {
 		tx.p.r.lostCommits++
 		tx.p.r.note(tx.p, "%s: commit applied, its acknowledgement is lost", tx.db.name)
-		t.c.resetSession()
+		t.c.lost = true
 		return ErrConnLost
 	}
 	if tx.pendingLockTimeout != nil {
@@ -458,8 +471,23 @@ func (c *sqlConn) taintPool() {
 	}
 }
 
-// resetSession gives the connection the state of a new one, after a commit
-// whose acknowledgement was lost. pgx and go-sql-driver close the connection
+// closedErr is the error of a call on a connection the real driver closed.
+// A connection whose commit's acknowledgement was lost gives ErrConnLost
+// rather than driver.ErrBadConn, as database/sql closes a connection that
+// returns driver.ErrBadConn and opens its replacement from a goroutine of
+// its own (see resetSession).
+func (c *sqlConn) closedErr() error {
+	switch {
+	case c.bad:
+		return driver.ErrBadConn
+	case c.lost:
+		return ErrConnLost
+	}
+	return nil
+}
+
+// resetSession gives the connection the state of a new one, as the pool
+// hands out a connection whose commit's acknowledgement was lost. pgx and go-sql-driver close the connection
 // on the failed read and the pool opens another, which starts with the
 // server's settings and LAST_INSERT_ID() 0, and that is what the processes
 // see. The connection is not marked bad as a canceled statement's is,
@@ -516,8 +544,8 @@ func (c *sqlConn) run(ctx context.Context, query string, named []driver.NamedVal
 }
 
 func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.NamedValue) (*sqlRows, int64, error) {
-	if c.bad {
-		return nil, 0, driver.ErrBadConn
+	if err := c.closedErr(); err != nil {
+		return nil, 0, err
 	}
 	args := make([]driver.Value, len(named))
 	for i, nv := range named {

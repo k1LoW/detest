@@ -261,6 +261,52 @@ func TestLostCommitOnCappedPool(t *testing.T) {
 	})
 }
 
+// A *sql.Conn that held the connection of a lost commit fails every later
+// call, as the real driver closed the connection, while the pool hands out
+// a usable one with a new connection's state.
+func TestLostCommitClosesHeldConn(t *testing.T) {
+	seen := map[string]bool{}
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysqlBin())
+		mustExec(t, db, `CREATE TABLE marks (id INT AUTO_INCREMENT PRIMARY KEY, v INT)`)
+		s.Manual("writer", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			tx, err := conn.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO marks (v) VALUES (1)`); err != nil {
+				return err
+			}
+			if err := tx.Commit(); !errors.Is(err, ErrConnLost) {
+				seen[fmt.Sprintf("commit=%v", err)] = true
+				return conn.Close()
+			}
+			retry, retryErr := conn.BeginTx(p.Context(), nil)
+			if retryErr == nil {
+				_ = retry.Rollback()
+			}
+			_, execErr := conn.ExecContext(p.Context(), `INSERT INTO marks (v) VALUES (2)`)
+			if err := conn.Close(); err != nil {
+				return err
+			}
+			var n, id int
+			if err := db.QueryRowContext(p.Context(), `SELECT count(*), LAST_INSERT_ID() FROM marks`).Scan(&n, &id); err != nil {
+				return err
+			}
+			seen[fmt.Sprintf("lost begin=%v exec=%v rows=%d last=%d", errors.Is(retryErr, ErrConnLost), errors.Is(execErr, ErrConnLost), n, id)] = true
+			return nil
+		})
+	}, MaxLostCommits(1))
+	want := map[string]bool{"commit=<nil>": true, "lost begin=true exec=true rows=1 last=0": true}
+	if fmt.Sprint(seen) != fmt.Sprint(want) {
+		t.Fatalf("outcomes: %v, want %v", seen, want)
+	}
+}
+
 // The schedule a lost commit is reported with replays it.
 func TestLostCommitReplays(t *testing.T) {
 	model := chargeModel(postgres.New(), `INSERT INTO charges VALUES ($1, 'o1')`)

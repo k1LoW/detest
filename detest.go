@@ -92,8 +92,9 @@ func MaxCrashes(n int) Option { return func(s *Sim) { s.maxCrashes = n } }
 // 0 (the default) for none. A commit of a transaction through the
 // database/sql driver may then be applied, and seen by the other processes
 // as any commit is, while Commit returns ErrConnLost, as when the
-// connection drops before the server's reply arrives. The connection then
-// has a new one's session state. It checks code that retries a failed
+// connection drops before the server's reply arrives. A *sql.Conn that held
+// the connection fails every later call with ErrConnLost, and the pool
+// hands the connection out with a new one's session state. It checks code that retries a failed
 // transaction, or reports the failure to a caller that retries, which
 // writes the effect twice when the first commit did happen, or repeats
 // what it did outside the database while the transaction held its locks,
