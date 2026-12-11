@@ -143,13 +143,16 @@ func (c *sqlConn) IsValid() bool {
 }
 
 // ResetSession is called by database/sql as the pool hands the connection
-// out again. A connection whose commit's acknowledgement was lost then
-// stands for the one the pool opened in its place.
+// out again. A connection whose commit's acknowledgement was lost in the
+// run under way then stands for the one the pool opened in its place. One
+// lost in an ended run keeps the state the run under way gave it, as a
+// *sql.Conn may have held it from the one run into the next, and the run's
+// own start dropped what the ended one left (see dropStaleTx).
 func (c *sqlConn) ResetSession(context.Context) error {
-	if c.lost != nil {
-		c.lost = nil
+	if c.lostNow() {
 		c.resetSession()
 	}
+	c.lost = nil
 	return nil
 }
 

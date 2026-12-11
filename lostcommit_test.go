@@ -2,6 +2,7 @@ package detest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"testing"
@@ -412,6 +413,57 @@ func TestLostCommitPingUnderEagerStart(t *testing.T) {
 		if !seen["lost=false"] || !seen["lost=true"] {
 			t.Fatalf("%d options: the reader saw %v, want lost=false and lost=true", len(opts), seen)
 		}
+	}
+}
+
+// A connection a *sql.Conn held from a run with a lost commit into the next
+// keeps the session state the next run gives it when it goes back to the
+// pool, so the next statement reads the id its insert generated.
+func TestLostCommitMarkOfEndedRunKeepsSession(t *testing.T) {
+	seen := map[string]bool{}
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysqlBin())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE marks (id INT AUTO_INCREMENT PRIMARY KEY, v INT)`)
+		var held *sql.Conn
+		s.Manual("writer", 1, func(p *Proc) error {
+			for range 3 {
+				if held == nil {
+					c, err := db.Conn(p.Context())
+					if err != nil {
+						return err
+					}
+					held = c
+				}
+				tx, err := held.BeginTx(p.Context(), nil)
+				if err != nil {
+					return err
+				}
+				res, err := tx.Exec(`INSERT INTO marks (v) VALUES (1)`)
+				if err != nil {
+					return err
+				}
+				want, _ := res.LastInsertId()
+				if err := tx.Commit(); errors.Is(err, ErrConnLost) {
+					return nil // the run ends with the connection held
+				} else if err != nil {
+					return err
+				}
+				if err := held.Close(); err != nil {
+					return err
+				}
+				held = nil
+				var got int64
+				if err := db.QueryRowContext(p.Context(), `SELECT LAST_INSERT_ID()`).Scan(&got); err != nil {
+					return err
+				}
+				seen[fmt.Sprintf("read the id generated: %v", got == want)] = true
+			}
+			return nil
+		})
+	}, MaxLostCommits(1))
+	if !seen["read the id generated: true"] || seen["read the id generated: false"] {
+		t.Fatalf("outcomes: %v", seen)
 	}
 }
 
