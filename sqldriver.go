@@ -112,15 +112,14 @@ type sqlConn struct {
 	// lastRun is the run that used the connection last, whose session state
 	// lastInsertID and lockTimeout are.
 	lastRun *run
-	// bad marks a connection whose statement was canceled by its context,
-	// or whose commit's acknowledgement was lost (see MaxLostCommits). pgx
-	// and go-sql-driver close such a connection, so every later call on it
-	// fails and the pool drops it.
+	// bad marks a connection whose statement was canceled by its context.
+	// pgx and go-sql-driver close such a connection, so every later call on
+	// it fails and the pool drops it.
 	bad bool
 }
 
 // IsValid tells database/sql not to put a connection back in the pool once
-// a canceled statement or a lost commit closed it.
+// a canceled statement closed it.
 func (c *sqlConn) IsValid() bool { return !c.bad }
 
 func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
@@ -277,16 +276,14 @@ func (t *sqlTx) Commit() (err error) {
 		return t.c.db.kind.Convert(err)
 	}
 	lost := false
-	if p := tx.p; p != nil && p.r.lostCommits < p.r.s.maxLostCommits && tx.changes() {
+	if p := tx.p; p != nil && p.r.lostCommits < p.r.s.maxLostCommits {
 		lost = p.r.choose("acknowledgement of commit", 2) == 1
 	}
 	tx.commit()
 	if lost {
-		// pgx and go-sql-driver close the connection on the failed read, so
-		// the session settings the transaction set go with it.
 		tx.p.r.lostCommits++
 		tx.p.r.note(tx.p, "%s: commit applied, its acknowledgement is lost", tx.db.name)
-		t.c.bad = true
+		t.c.resetSession()
 		return ErrConnLost
 	}
 	if tx.pendingLockTimeout != nil {
@@ -460,6 +457,23 @@ func (c *sqlConn) taintPool() {
 		r.depTainted[c.poolID] = true
 	}
 }
+
+// resetSession gives the connection the state of a new one, after a commit
+// whose acknowledgement was lost. pgx and go-sql-driver close the connection
+// on the failed read and the pool opens another, which starts with the
+// server's settings and LAST_INSERT_ID() 0, and that is what the processes
+// see. The connection is not marked bad as a canceled statement's is,
+// because database/sql opens the replacement from its own goroutine, which
+// detest does not schedule, and hands it to a random one of the processes
+// waiting for a connection of a capped pool. The pool keeps one connection
+// open instead, which only db.Stats() tells apart. The state it drops was
+// set by a statement that already recorded the pool's connections as shared
+// (see taintPool), so dropping it needs no recording of its own.
+func (c *sqlConn) resetSession() {
+	c.lastInsertID, c.lockTimeout, c.noAutoZero, c.noFKChecks = 0, false, false, false
+	c.timeZone = nil
+}
+
 func (c *sqlConn) current() *Proc { return c.db.s.Current() }
 
 // statementTx returns the transaction a statement runs in: the open one, or an

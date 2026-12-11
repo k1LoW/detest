@@ -65,9 +65,9 @@ func TestNoLostCommitByDefault(t *testing.T) {
 }
 
 // The commit whose acknowledgement is lost is applied, so another statement
-// sees its row while Commit returned ErrConnLost. The connection it ran on
-// is not handed out again, so LAST_INSERT_ID() on the next one of a pool of
-// one is the new connection's 0 rather than the id the commit generated.
+// sees its row while Commit returned ErrConnLost. The connection the next
+// statement gets from a pool of one has a new connection's state, so
+// LAST_INSERT_ID() is 0 rather than the id the commit generated.
 func TestLostCommitIsApplied(t *testing.T) {
 	seen := map[string]bool{}
 	Explore(t, func(t *testing.T, s *Sim) {
@@ -101,31 +101,21 @@ func TestLostCommitIsApplied(t *testing.T) {
 	}
 }
 
-// A commit that changes nothing loses no acknowledgement, and the budget
-// bounds the commits that do.
+// Any commit may lose its acknowledgement, including one of a transaction
+// that wrote nothing, and the budget bounds how many do per run.
 func TestLostCommitBudget(t *testing.T) {
 	lost := map[int]bool{}
 	Explore(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		mustExec(t, db, `CREATE TABLE marks (id int PRIMARY KEY)`)
-		s.Manual("writer", 1, func(p *Proc) error {
+		s.Manual("reader", 1, func(p *Proc) error {
 			n := 0
-			for i := range 3 {
+			for range 3 {
 				tx, err := db.BeginTx(p.Context(), nil)
 				if err != nil {
 					return err
 				}
 				if _, err := tx.Exec(`SELECT count(*) FROM marks`); err != nil {
-					return err
-				}
-				if err := tx.Commit(); err != nil {
-					return fmt.Errorf("read-only commit failed: %w", err)
-				}
-				tx, err = db.BeginTx(p.Context(), nil)
-				if err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`INSERT INTO marks VALUES ($1)`, i); err != nil {
 					return err
 				}
 				if err := tx.Commit(); errors.Is(err, ErrConnLost) {
@@ -143,6 +133,134 @@ func TestLostCommitBudget(t *testing.T) {
 	}
 }
 
+// A transaction that only locks a row around a call to another service
+// writes nothing, and a retry after its lost commit still repeats the call.
+func TestLostCommitOfTxThatWritesNothing(t *testing.T) {
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE orders (id int PRIMARY KEY)`)
+		pay := s.External("payments")
+		charged := 0
+		s.Seed(func() {
+			mustExec(t, db, `INSERT INTO orders VALUES (1)`)
+			charged = 0
+		})
+		s.Manual("checkout", 1, func(p *Proc) error {
+			charge := func() error {
+				tx, err := db.BeginTx(p.Context(), nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(p.Context(), `SELECT id FROM orders WHERE id = 1 FOR UPDATE`); err != nil {
+					return err
+				}
+				if err := pay.Do(p, "charge o1", func() error { charged++; return nil }); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}
+			if err := charge(); err != nil {
+				return charge()
+			}
+			return nil
+		})
+		s.AtQuiescence(func(*State) error {
+			if charged > 1 {
+				return fmt.Errorf("order o1 charged %d times", charged)
+			}
+			return nil
+		})
+		s.ExpectViolation("charged 2 times")
+	}, MaxLostCommits(1), MaxFailures(0))
+}
+
+// cappedRetryModel shares a pool of one connection between writers, which
+// increment a counter and retry once after a lost commit, and with read, a
+// reader of the counter. The invariant fails when the reader read it
+// between a lost commit and its retry. No more than one process waits for
+// the connection at a time, as database/sql hands it to a random one of
+// several.
+func cappedRetryModel(read bool, writers ...string) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		var lost bool
+		var saw int
+		s.Seed(func() {
+			mustExec(t, db, `INSERT INTO c VALUES (1, 0)`)
+			lost, saw = false, -1
+		})
+		for _, name := range writers {
+			s.Manual(name, 1, func(p *Proc) error {
+				inc := func() error {
+					tx, err := db.BeginTx(p.Context(), nil)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback() }()
+					if _, err := tx.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}
+				err := inc()
+				if !errors.Is(err, ErrConnLost) {
+					return err
+				}
+				lost = true
+				return inc()
+			})
+		}
+		if read {
+			s.Manual("reader", 1, func(p *Proc) error {
+				return db.QueryRowContext(p.Context(), `SELECT n FROM c WHERE id = 1`).Scan(&saw)
+			})
+		}
+		s.AtQuiescence(func(*State) error {
+			if lost && saw == 1 {
+				return fmt.Errorf("the reader read the counter between the lost commit and the retry")
+			}
+			return nil
+		})
+	}
+}
+
+// A lost commit on a capped pool leaves the explorations deterministic. The
+// connection goes back to the pool as after any commit, rather than being
+// closed and replaced from database/sql's own goroutine, so the process
+// that retries waits behind the one already waiting, and every exploration
+// finds the violation and its schedule replays to it.
+func TestLostCommitOnCappedPool(t *testing.T) {
+	t.Run("writers", func(t *testing.T) {
+		for range 10 {
+			res, _ := exploreBubble(t, cappedRetryModel(false, "a", "b"), []Option{MaxLostCommits(2), EagerStart(false)}, nil, 0)
+			if res.Fatal != nil || res.Violated || !res.Complete {
+				t.Fatalf("fatal %v, violated %v: %s", res.Fatal, res.Violated, res.report())
+			}
+		}
+	})
+	t.Run("reader", func(t *testing.T) {
+		model := cappedRetryModel(true, "a")
+		opts := []Option{MaxLostCommits(1), EagerStart(false)}
+		var schedule string
+		for range 20 {
+			res, _ := exploreBubble(t, model, opts, nil, 0)
+			if res.Fatal != nil || !res.Violated {
+				t.Fatalf("fatal %v, violated %v: %s", res.Fatal, res.Violated, res.report())
+			}
+			schedule = res.Schedule
+		}
+		for range 20 {
+			res, _ := exploreBubble(t, model, append([]Option{Replay(schedule)}, opts...), nil, 0)
+			if res.Fatal != nil || !res.Violated {
+				t.Fatalf("replay of %q: fatal %v, violated %v", schedule, res.Fatal, res.Violated)
+			}
+		}
+	})
+}
+
 // The schedule a lost commit is reported with replays it.
 func TestLostCommitReplays(t *testing.T) {
 	model := chargeModel(postgres.New(), `INSERT INTO charges VALUES ($1, 'o1')`)
@@ -157,8 +275,8 @@ func TestLostCommitReplays(t *testing.T) {
 }
 
 // lostCommitPoolModel shares a pool of one connection between a writer,
-// whose lost commit closes the connection, and a reader, so that the
-// reduction sees the pool open a connection again.
+// whose lost commit gives the connection a new one's state, and a reader,
+// which may take the connection next.
 func lostCommitPoolModel(t *testing.T, s *Sim) {
 	db, _ := s.DB("app", postgres.New())
 	db.SetMaxOpenConns(1)
