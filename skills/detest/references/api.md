@@ -54,6 +54,7 @@ dropped := st.Dropped(q)                    // dropped after MaxRedeliveries; no
 | Option | Default | Effect |
 | --- | --- | --- |
 | `MaxCrashes(n)` | 0 | Any process may die at any step: its transactions roll back, mutexes free, message redelivered |
+| `MaxLostCommits(n)` | 0 | A commit of a transaction may be applied and still return `ErrConnLost`, so a retry after a failed commit writes twice or repeats a call made under its locks |
 | `MaxStalls(n, d)` | 0 | Any process may sleep for `d` on the fake clock at any step while the others go on, so a TTL or lease shorter than `d` expires under it |
 | `MaxFailures(n)` | 1 | External-call failures per run |
 | `MaxRedeliveries(n)` | 1 | Redeliveries of a failed message |

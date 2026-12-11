@@ -116,15 +116,52 @@ type sqlConn struct {
 	// pgx and go-sql-driver close such a connection, so every later call on
 	// it fails and the pool drops it.
 	bad bool
+	// lost is the run in which the connection's commit lost its
+	// acknowledgement (see MaxLostCommits), until the pool hands it out
+	// again (ResetSession). A *sql.Conn that holds it fails every later call
+	// of that run, as the closed connection of the real driver does. It is
+	// the run rather than a flag, because a *sql.Conn the declaration took
+	// is held across runs and must start each one usable.
+	lost *run
 }
 
 // IsValid tells database/sql not to put a connection back in the pool once
-// a canceled statement closed it.
-func (c *sqlConn) IsValid() bool { return !c.bad }
+// a canceled statement closed it, or once a lost commit did while another
+// connection is idle. The pool then hands out the idle one next, as after
+// the real driver closed the connection. With none idle it keeps the
+// connection, which stands for the one it would open in its place (see
+// resetSession), as discarding it then may leave database/sql to open the
+// replacement from a goroutine of its own. A process waits for a
+// connection only while none is idle, so no process waits when it is
+// discarded. database/sql asks before it takes the pool's lock, which
+// Stats takes.
+func (c *sqlConn) IsValid() bool {
+	if c.bad {
+		return false
+	}
+	return !c.lostNow() || c.pool == nil || c.pool.Stats().Idle == 0
+}
+
+// ResetSession is called by database/sql as the pool hands the connection
+// out again. A connection whose commit's acknowledgement was lost in the
+// run under way then stands for the one the pool opened in its place. One
+// lost in an ended run keeps the state the run under way gave it, as a
+// *sql.Conn may have held it from the one run into the next, and the run's
+// own start dropped what the ended one left (see dropStaleTx).
+func (c *sqlConn) ResetSession(context.Context) error {
+	if c.lostNow() {
+		c.resetSession()
+	}
+	c.lost = nil
+	return nil
+}
 
 func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
 	if c.bad {
 		return nil, driver.ErrBadConn
+	}
+	if c.lostNow() {
+		return nil, ErrConnLost
 	}
 	return &sqlStmt{c: c, query: query}, nil
 }
@@ -135,6 +172,9 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 func (c *sqlConn) Ping(context.Context) error {
 	if c.bad {
 		return driver.ErrBadConn
+	}
+	if c.lostNow() {
+		return ErrConnLost
 	}
 	return nil
 }
@@ -162,6 +202,9 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.
 		return nil, errRunOver
 	}
 	defer c.db.s.enter(p)()
+	if c.lostNow() {
+		return nil, ErrConnLost
+	}
 	c.depConn()
 	c.dropStaleTx()
 	if c.tx != nil {
@@ -275,7 +318,17 @@ func (t *sqlTx) Commit() (err error) {
 		tx.rollback()
 		return t.c.db.kind.Convert(err)
 	}
+	lost := false
+	if p := tx.p; p != nil && p.r.lostCommits < p.r.s.maxLostCommits {
+		lost = p.r.choose("acknowledgement of commit", 2) == 1
+	}
 	tx.commit()
+	if lost {
+		tx.p.r.lostCommits++
+		tx.p.r.note(tx.p, "%s: commit applied, its acknowledgement is lost", tx.db.name)
+		t.c.lost = tx.p.r
+		return ErrConnLost
+	}
 	if tx.pendingLockTimeout != nil {
 		t.c.lockTimeout = *tx.pendingLockTimeout
 		t.c.setSession(tx.p)
@@ -447,6 +500,35 @@ func (c *sqlConn) taintPool() {
 		r.depTainted[c.poolID] = true
 	}
 }
+
+// lostNow reports whether the connection's commit lost its acknowledgement
+// earlier in the run under way. A run ends before the next one starts, and
+// a goroutine of an ended run is turned away by the stale-caller checks, so
+// a lost commit of a run that is not over is one of the caller's run. A
+// call on the connection fails with ErrConnLost rather than
+// driver.ErrBadConn, as database/sql closes a connection that returns
+// driver.ErrBadConn and opens its replacement from a goroutine of its own
+// (see resetSession).
+func (c *sqlConn) lostNow() bool {
+	return c.lost != nil && !c.lost.over()
+}
+
+// resetSession gives the connection the state of a new one, as the pool
+// hands out a connection whose commit's acknowledgement was lost. pgx and go-sql-driver close the connection
+// on the failed read and the pool opens another, which starts with the
+// server's settings and LAST_INSERT_ID() 0, and that is what the processes
+// see. The connection is not marked bad as a canceled statement's is,
+// because database/sql opens the replacement from its own goroutine, which
+// detest does not schedule, and hands it to a random one of the processes
+// waiting for a connection of a capped pool. The pool keeps one connection
+// open instead, which only db.Stats() tells apart. The state it drops was
+// set by a statement that already recorded the pool's connections as shared
+// (see taintPool), so dropping it needs no recording of its own.
+func (c *sqlConn) resetSession() {
+	c.lastInsertID, c.lockTimeout, c.noAutoZero, c.noFKChecks = 0, false, false, false
+	c.timeZone = nil
+}
+
 func (c *sqlConn) current() *Proc { return c.db.s.Current() }
 
 // statementTx returns the transaction a statement runs in: the open one, or an
@@ -524,6 +606,9 @@ func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.Nam
 		p.drain()
 	}
 	defer c.db.s.enter(p)()
+	if c.lostNow() {
+		return nil, 0, ErrConnLost
+	}
 	c.depConn()
 	defer c.depConn() // the connection goes back to the pool
 	// The context may have ended while the statement waited above.

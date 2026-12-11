@@ -104,7 +104,7 @@ The invariant is always a business rule, checked from committed rows (`st.Rows`,
 
 **Look for** a call to a payment provider, another internal service or an email API, retried on error or timeout, without an idempotency key. And the reverse, a DB transaction that commits only after the remote call succeeded, which loses the record when the response is lost after the remote effect.
 
-**Scenario** inject `s.External(...).Transport(fake)` (or `Do`) into the client; the fake counts effects. `MaxFailures(1)` is the default.
+**Scenario** inject `s.External(...).Transport(fake)` (or `Do`) into the client; the fake counts effects. `MaxFailures(1)` is the default. For a transaction retried on a commit error, `detest.MaxLostCommits(1)` applies the commit and returns an error.
 
 **Invariant** the remote effect happened at most once per user action, and the local record agrees with the remote one at quiescence (charged implies recorded as paid, and vice versa or reconciled by a sweeper).
 

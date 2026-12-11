@@ -61,7 +61,7 @@ Every nondeterministic decision is a numbered choice among options.
 - which runnable process to resume, which message to deliver, which process type to start;
 - how an external call ends, among success, failure before its effect, and failure after it (the response lost);
 - whether a lock wait times out, when `lock_timeout` is set;
-- whether a process crashes here (`MaxCrashes`), whether a message is lost (`Losses`) or delivered twice (`Duplicates`);
+- whether a process crashes here (`MaxCrashes`), whether a commit is applied with its acknowledgement lost (`MaxLostCommits`), whether a message is lost (`Losses`) or delivered twice (`Duplicates`);
 - whether a process stalls here (`MaxStalls`), sleeping on the bubble's fake clock before its step while the others go on. It stands at its yield point again when it wakes, so processes whose stalls end at the same instant run in the order the schedule picks, not in the order the runtime wakes them;
 - choices a fake makes with `Proc.Choose`.
 
@@ -181,6 +181,10 @@ A consumer may handle every waiting message at once unless `Instances` bounds it
 ### Crashes
 
 `MaxCrashes` lets any process die at any step. Its transactions roll back as its connection drops, the mutexes it held are freed, and the message it was handling is redelivered. detest does not know which declared processes share a pod, so a crash kills one process, together with the goroutines adopted from it, as a goroutine cannot die without its pod. The crash may strike while any of them stands at a step, such as while the process waits in `errgroup.Wait` and its goroutines poll.
+
+### Lost commits
+
+`MaxLostCommits` lets a commit through the `database/sql` driver be applied and then fail with `ErrConnLost`, as when the connection drops between the commit and its acknowledgement. The process survives and takes its error path, which is where a retry writes the effect a second time. It is the counterpart of `External`'s failure after the effect for the simulated database. The choice is offered for every commit of a transaction, including one that wrote nothing, as a retry repeats what the process did outside the database while the transaction held its locks too, and only once the commit is known to succeed, so a crash at the commit or a deferred constraint failing spends none of the budget. pgx and go-sql-driver close the connection on the failed read, and the pool opens another, which starts with the server's settings. While another connection of the pool is idle, the pool discards the connection, as it does the real one, and hands out the idle one next. While none is, detest puts the connection back in the pool instead of closing it, and gives it a new one's session state as the pool hands it out again (`ResetSession`). A `*sql.Conn` that held it fails every later call of the run with `ErrConnLost` rather than `driver.ErrBadConn`, which would make database/sql close it as well. detest does not close it because database/sql opens the replacement from a goroutine of its own and hands it to a random one of the processes waiting for a capped pool, which would make the run nondeterministic. So the process that retries waits behind any process already waiting for the connection, and a real pool, where the retry may get the replacement first, is not modelled. Autocommit statements are left out for now.
 
 ## Checking
 
