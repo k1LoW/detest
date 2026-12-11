@@ -59,6 +59,7 @@ var (
 	ErrInvalidPowerArgument      = sqlir.ErrInvalidPowerArgument
 	ErrTargetTableRead           = sqlir.ErrTargetTableRead
 	ErrUnavailable               = errors.New("detest: external call failed (transport)")
+	ErrConnLost                  = errors.New("detest: connection lost before the commit was acknowledged")
 	ErrNotFound                  = errors.New("detest: not found")
 	ErrFailedPrecondition        = errors.New("detest: failed precondition")
 	ErrAborted                   = sqlir.ErrInFailedTx
@@ -86,6 +87,21 @@ func MaxRedeliveries(n int) Option { return func(s *Sim) { s.maxRedeliveries = n
 // recovered when the process dies halfway. A crash kills one process, as
 // detest does not know which processes share a pod.
 func MaxCrashes(n int) Option { return func(s *Sim) { s.maxCrashes = n } }
+
+// MaxLostCommits bounds the commits per run whose acknowledgement is lost,
+// 0 (the default) for none. A commit through the database/sql driver of a
+// transaction that wrote something may then be applied, and seen by the
+// other processes as any commit is, while Commit returns ErrConnLost, as
+// when the connection drops before the server's reply arrives. The
+// connection is closed, so the pool drops it. It checks code that retries a
+// failed transaction, or reports the failure to a caller that retries,
+// which writes the effect twice when the first commit did happen. A commit
+// that wrote nothing is left out, as losing its acknowledgement leaves
+// nothing behind, and so is an autocommit statement. ErrConnLost is not
+// the error a real driver returns, which is go-sql-driver's ErrInvalidConn
+// or pgx's network error, so code that retries only on its driver's error
+// does not take its retry in these runs.
+func MaxLostCommits(n int) Option { return func(s *Sim) { s.maxLostCommits = n } }
 
 // MaxStalls bounds the process stalls per run, 0 (the default) for none,
 // and sets how long each lasts. A stall is a choice at every step. Any
@@ -407,6 +423,7 @@ type Sim struct {
 	maxFailures      int
 	maxRedeliveries  int
 	maxCrashes       int
+	maxLostCommits   int
 	maxStalls        int
 	stallFor         time.Duration
 	maxPreemptions   int

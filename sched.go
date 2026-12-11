@@ -311,6 +311,9 @@ type run struct {
 	passBound   int
 	passBounded bool
 	boundCut    bool
+	// lostCommits counts the commits whose acknowledgement was lost, for
+	// MaxLostCommits.
+	lostCommits int
 }
 
 // stepCost is what the alternatives of a choice cost under

@@ -3015,6 +3015,12 @@ func (tx *Tx) selectNoYield(table string, pred func(Row) bool) []Row {
 	return out
 }
 
+// changes reports whether committing tx changes anything, rows or the
+// messages it enqueues.
+func (tx *Tx) changes() bool {
+	return len(tx.writes) > 0 || len(tx.deleted) > 0 || len(tx.deferred) > 0
+}
+
 func (tx *Tx) commit() {
 	if tx.p != nil && tx.p.r.over() {
 		tx.closed = true // a commit while the processes of an ended run unwind

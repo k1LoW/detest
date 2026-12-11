@@ -61,7 +61,7 @@ Every nondeterministic decision is a numbered choice among options.
 - which runnable process to resume, which message to deliver, which process type to start;
 - how an external call ends, among success, failure before its effect, and failure after it (the response lost);
 - whether a lock wait times out, when `lock_timeout` is set;
-- whether a process crashes here (`MaxCrashes`), whether a message is lost (`Losses`) or delivered twice (`Duplicates`);
+- whether a process crashes here (`MaxCrashes`), whether a commit is applied with its acknowledgement lost (`MaxLostCommits`), whether a message is lost (`Losses`) or delivered twice (`Duplicates`);
 - whether a process stalls here (`MaxStalls`), sleeping on the bubble's fake clock before its step while the others go on. It stands at its yield point again when it wakes, so processes whose stalls end at the same instant run in the order the schedule picks, not in the order the runtime wakes them;
 - choices a fake makes with `Proc.Choose`.
 
@@ -181,6 +181,10 @@ A consumer may handle every waiting message at once unless `Instances` bounds it
 ### Crashes
 
 `MaxCrashes` lets any process die at any step. Its transactions roll back as its connection drops, the mutexes it held are freed, and the message it was handling is redelivered. detest does not know which declared processes share a pod, so a crash kills one process, together with the goroutines adopted from it, as a goroutine cannot die without its pod. The crash may strike while any of them stands at a step, such as while the process waits in `errgroup.Wait` and its goroutines poll.
+
+### Lost commits
+
+`MaxLostCommits` lets a commit through the `database/sql` driver be applied and then fail with `ErrConnLost`, as when the connection drops between the commit and its acknowledgement. The process survives and takes its error path, which is where a retry writes the effect a second time. It is the counterpart of `External`'s failure after the effect for the simulated database. The choice is offered only for a transaction that changed rows or enqueued messages, as a lost acknowledgement of a commit that changed nothing leaves nothing to repeat, and only once the commit is known to succeed, so a crash at the commit or a deferred constraint failing spends none of the budget. The connection is marked bad, so the pool drops it and the session settings the transaction set go with it, as pgx and go-sql-driver close the connection on the failed read. Autocommit statements are left out for now.
 
 ## Checking
 

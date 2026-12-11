@@ -657,7 +657,7 @@ func contendedModel(t *testing.T, s *Sim) {
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
 // delivery, a capped pool, session state, a shared transaction's connection,
-// a backstop sweeper, and a crash.
+// a backstop sweeper, a crash, and a lost commit.
 func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -681,6 +681,8 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"subquery", subqueryModel, []Option{EagerStart(false)}},
 		{"last insert id", lastIDModel, []Option{EagerStart(false)}},
 		{"crash tx", crashTxModel, []Option{MaxCrashes(1), MaxPreemptions(2)}},
+		{"lost commit", contendedModel, []Option{MaxLostCommits(1), MaxPreemptions(1)}},
+		{"lost commit pool", lostCommitPoolModel, []Option{MaxLostCommits(1), EagerStart(false)}},
 		{"fk parent", fkParentModel, []Option{EagerStart(false)}},
 		{"fk deferred", fkDeferredModel, []Option{EagerStart(false)}},
 		{"pool wait", poolWaitModel, []Option{EagerStart(false)}},

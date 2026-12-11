@@ -112,14 +112,15 @@ type sqlConn struct {
 	// lastRun is the run that used the connection last, whose session state
 	// lastInsertID and lockTimeout are.
 	lastRun *run
-	// bad marks a connection whose statement was canceled by its context.
-	// pgx and go-sql-driver close such a connection, so every later call on
-	// it fails and the pool drops it.
+	// bad marks a connection whose statement was canceled by its context,
+	// or whose commit's acknowledgement was lost (see MaxLostCommits). pgx
+	// and go-sql-driver close such a connection, so every later call on it
+	// fails and the pool drops it.
 	bad bool
 }
 
 // IsValid tells database/sql not to put a connection back in the pool once
-// a canceled statement closed it.
+// a canceled statement or a lost commit closed it.
 func (c *sqlConn) IsValid() bool { return !c.bad }
 
 func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
@@ -275,7 +276,19 @@ func (t *sqlTx) Commit() (err error) {
 		tx.rollback()
 		return t.c.db.kind.Convert(err)
 	}
+	lost := false
+	if p := tx.p; p != nil && p.r.lostCommits < p.r.s.maxLostCommits && tx.changes() {
+		lost = p.r.choose("acknowledgement of commit", 2) == 1
+	}
 	tx.commit()
+	if lost {
+		// pgx and go-sql-driver close the connection on the failed read, so
+		// the session settings the transaction set go with it.
+		tx.p.r.lostCommits++
+		tx.p.r.note(tx.p, "%s: commit applied, its acknowledgement is lost", tx.db.name)
+		t.c.bad = true
+		return ErrConnLost
+	}
 	if tx.pendingLockTimeout != nil {
 		t.c.lockTimeout = *tx.pendingLockTimeout
 		t.c.setSession(tx.p)
