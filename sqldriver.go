@@ -126,8 +126,21 @@ type sqlConn struct {
 }
 
 // IsValid tells database/sql not to put a connection back in the pool once
-// a canceled statement closed it.
-func (c *sqlConn) IsValid() bool { return !c.bad }
+// a canceled statement closed it, or once a lost commit did while another
+// connection is idle. The pool then hands out the idle one next, as after
+// the real driver closed the connection. With none idle it keeps the
+// connection, which stands for the one it would open in its place (see
+// resetSession), as discarding it then may leave database/sql to open the
+// replacement from a goroutine of its own. A process waits for a
+// connection only while none is idle, so no process waits when it is
+// discarded. database/sql asks before it takes the pool's lock, which
+// Stats takes.
+func (c *sqlConn) IsValid() bool {
+	if c.bad {
+		return false
+	}
+	return !c.lostNow() || c.pool == nil || c.pool.Stats().Idle == 0
+}
 
 // ResetSession is called by database/sql as the pool hands the connection
 // out again. A connection whose commit's acknowledgement was lost then

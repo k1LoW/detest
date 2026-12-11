@@ -351,6 +351,54 @@ func TestLostCommitHeldConnAcrossRuns(t *testing.T) {
 	}
 }
 
+// The pool discards the connection of a lost commit when another is idle, as
+// it does the closed connection of the real driver, so the next statement
+// runs on the idle one and reads its LAST_INSERT_ID().
+func TestLostCommitLeavesIdleConnNext(t *testing.T) {
+	seen := map[string]bool{}
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysqlBin())
+		mustExec(t, db, `CREATE TABLE marks (id INT AUTO_INCREMENT PRIMARY KEY, v INT)`)
+		s.Manual("writer", 1, func(p *Proc) error {
+			a, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			b, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := a.ExecContext(p.Context(), `INSERT INTO marks (v) VALUES (1)`); err != nil {
+				return err
+			}
+			if err := a.Close(); err != nil {
+				return err
+			}
+			tx, err := b.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			commitErr := tx.Commit()
+			if commitErr != nil && !errors.Is(commitErr, ErrConnLost) {
+				return commitErr
+			}
+			if err := b.Close(); err != nil {
+				return err
+			}
+			var id int
+			if err := db.QueryRowContext(p.Context(), `SELECT LAST_INSERT_ID()`).Scan(&id); err != nil {
+				return err
+			}
+			seen[fmt.Sprintf("lost=%v last=%d", commitErr != nil, id)] = true
+			return nil
+		})
+	}, MaxLostCommits(1))
+	want := map[string]bool{"lost=false last=0": true, "lost=true last=1": true}
+	if fmt.Sprint(seen) != fmt.Sprint(want) {
+		t.Fatalf("outcomes: %v, want %v", seen, want)
+	}
+}
+
 // The schedule a lost commit is reported with replays it.
 func TestLostCommitReplays(t *testing.T) {
 	model := chargeModel(postgres.New(), `INSERT INTO charges VALUES ($1, 'o1')`)
