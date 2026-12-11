@@ -263,7 +263,7 @@ func TestLostCommitOnCappedPool(t *testing.T) {
 }
 
 // A *sql.Conn that held the connection of a lost commit fails every later
-// call, as the real driver closed the connection, while the pool hands out
+// call, a ping and a prepare included, as the real driver closed the connection, while the pool hands out
 // a usable one with a new connection's state.
 func TestLostCommitClosesHeldConn(t *testing.T) {
 	seen := map[string]bool{}
@@ -291,6 +291,8 @@ func TestLostCommitClosesHeldConn(t *testing.T) {
 				_ = retry.Rollback()
 			}
 			_, execErr := conn.ExecContext(p.Context(), `INSERT INTO marks (v) VALUES (2)`)
+			pingErr := conn.PingContext(p.Context())
+			_, prepErr := conn.PrepareContext(p.Context(), `SELECT 1`)
 			if err := conn.Close(); err != nil {
 				return err
 			}
@@ -298,11 +300,11 @@ func TestLostCommitClosesHeldConn(t *testing.T) {
 			if err := db.QueryRowContext(p.Context(), `SELECT count(*), LAST_INSERT_ID() FROM marks`).Scan(&n, &id); err != nil {
 				return err
 			}
-			seen[fmt.Sprintf("lost begin=%v exec=%v rows=%d last=%d", errors.Is(retryErr, ErrConnLost), errors.Is(execErr, ErrConnLost), n, id)] = true
+			seen[fmt.Sprintf("lost begin=%v exec=%v ping=%v prepare=%v rows=%d last=%d", errors.Is(retryErr, ErrConnLost), errors.Is(execErr, ErrConnLost), errors.Is(pingErr, ErrConnLost), errors.Is(prepErr, ErrConnLost), n, id)] = true
 			return nil
 		})
 	}, MaxLostCommits(1))
-	want := map[string]bool{"commit=<nil>": true, "lost begin=true exec=true rows=1 last=0": true}
+	want := map[string]bool{"commit=<nil>": true, "lost begin=true exec=true ping=true prepare=true rows=1 last=0": true}
 	if fmt.Sprint(seen) != fmt.Sprint(want) {
 		t.Fatalf("outcomes: %v, want %v", seen, want)
 	}
@@ -333,7 +335,7 @@ func TestLostCommitHeldConnAcrossRuns(t *testing.T) {
 				}
 				if err := tx.Commit(); errors.Is(err, ErrConnLost) {
 					_, err := conn.ExecContext(p.Context(), `SELECT 1`)
-					out += fmt.Sprintf("lost %d, then %v", i, errors.Is(err, ErrConnLost))
+					out += fmt.Sprintf("lost %d, then %v %v", i, errors.Is(err, ErrConnLost), errors.Is(conn.PingContext(p.Context()), ErrConnLost))
 					return nil
 				} else if err != nil {
 					return err
@@ -343,7 +345,7 @@ func TestLostCommitHeldConnAcrossRuns(t *testing.T) {
 			return nil
 		})
 	}, MaxLostCommits(1))
-	want := map[string]bool{"acknowledged": true, "lost 0, then true": true, "lost 1, then true": true}
+	want := map[string]bool{"acknowledged": true, "lost 0, then true true": true, "lost 1, then true true": true}
 	if fmt.Sprint(seen) != fmt.Sprint(want) {
 		t.Fatalf("outcomes: %v, want %v", seen, want)
 	}
@@ -385,3 +387,4 @@ func lostCommitPoolModel(t *testing.T, s *Sim) {
 		return db.QueryRowContext(p.Context(), `SELECT count(*) FROM marks`).Scan(&n)
 	})
 }
+

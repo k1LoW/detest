@@ -144,6 +144,9 @@ func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
 	if c.bad {
 		return nil, driver.ErrBadConn
 	}
+	if c.lostNow() {
+		return nil, ErrConnLost
+	}
 	return &sqlStmt{c: c, query: query}, nil
 }
 func (c *sqlConn) Close() error { return nil }
@@ -153,6 +156,9 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 func (c *sqlConn) Ping(context.Context) error {
 	if c.bad {
 		return driver.ErrBadConn
+	}
+	if c.lostNow() {
+		return ErrConnLost
 	}
 	return nil
 }
@@ -180,7 +186,7 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.
 		return nil, errRunOver
 	}
 	defer c.db.s.enter(p)()
-	if c.lostFor(p) {
+	if c.lostNow() {
 		return nil, ErrConnLost
 	}
 	c.depConn()
@@ -479,14 +485,16 @@ func (c *sqlConn) taintPool() {
 	}
 }
 
-// lostFor reports whether a call of p comes on a connection whose commit's
-// acknowledgement was lost earlier in p's run. The call fails with
-// ErrConnLost rather than driver.ErrBadConn, as database/sql closes a
-// connection that returns driver.ErrBadConn and opens its replacement from
-// a goroutine of its own (see resetSession). A statement prepared on it
-// fails as it runs, and a ping is let through.
-func (c *sqlConn) lostFor(p *Proc) bool {
-	return c.lost != nil && p != nil && c.lost == p.r
+// lostNow reports whether the connection's commit lost its acknowledgement
+// earlier in the run under way. A run ends before the next one starts, and
+// a goroutine of an ended run is turned away by the stale-caller checks, so
+// a lost commit of a run that is not over is one of the caller's run. A
+// call on the connection fails with ErrConnLost rather than
+// driver.ErrBadConn, as database/sql closes a connection that returns
+// driver.ErrBadConn and opens its replacement from a goroutine of its own
+// (see resetSession).
+func (c *sqlConn) lostNow() bool {
+	return c.lost != nil && !c.lost.over()
 }
 
 // resetSession gives the connection the state of a new one, as the pool
@@ -582,7 +590,7 @@ func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.Nam
 		p.drain()
 	}
 	defer c.db.s.enter(p)()
-	if c.lostFor(p) {
+	if c.lostNow() {
 		return nil, 0, ErrConnLost
 	}
 	c.depConn()
