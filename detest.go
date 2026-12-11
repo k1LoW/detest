@@ -88,21 +88,20 @@ func MaxRedeliveries(n int) Option { return func(s *Sim) { s.maxRedeliveries = n
 // detest does not know which processes share a pod.
 func MaxCrashes(n int) Option { return func(s *Sim) { s.maxCrashes = n } }
 
-// MaxLostCommits bounds the commits per run whose acknowledgement is lost,
-// 0 (the default) for none. A commit of a transaction through the
-// database/sql driver may then be applied, and seen by the other processes
-// as any commit is, while Commit returns ErrConnLost, as when the
-// connection drops before the server's reply arrives. A *sql.Conn that held
-// the connection fails every later call with ErrConnLost, and the pool
-// hands the connection out with a new one's session state. It checks code that retries a failed
-// transaction, or reports the failure to a caller that retries, which
-// writes the effect twice when the first commit did happen, or repeats
+// MaxLostCommits bounds the commits per run whose acknowledgement is lost, 0
+// (the default) for none. A commit of a transaction through the database/sql
+// driver may then be applied, and seen by the other processes as any commit
+// is, while Commit returns ErrConnLost, as when the connection drops before
+// the server's reply arrives. A *sql.Conn that held the connection fails
+// every later statement of the run with ErrConnLost, and the pool hands the
+// connection out with a new one's session state. It checks code that retries
+// a failed transaction, or reports the failure to a caller that retries,
+// which writes the effect twice when the first commit did happen, or repeats
 // what it did outside the database while the transaction held its locks,
 // even when the transaction wrote nothing. An autocommit statement is left
-// out. ErrConnLost is not
-// the error a real driver returns, which is go-sql-driver's ErrInvalidConn
-// or pgx's network error, so code that retries only on its driver's error
-// does not take its retry in these runs.
+// out. ErrConnLost is not the error a real driver returns, which is
+// go-sql-driver's ErrInvalidConn or pgx's network error, so code that
+// retries only on its driver's error does not take its retry in these runs.
 func MaxLostCommits(n int) Option { return func(s *Sim) { s.maxLostCommits = n } }
 
 // MaxStalls bounds the process stalls per run, 0 (the default) for none,

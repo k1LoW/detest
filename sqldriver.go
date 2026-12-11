@@ -116,11 +116,13 @@ type sqlConn struct {
 	// pgx and go-sql-driver close such a connection, so every later call on
 	// it fails and the pool drops it.
 	bad bool
-	// lost marks a connection whose commit's acknowledgement was lost (see
-	// MaxLostCommits), until the pool hands it out again (ResetSession). A
-	// *sql.Conn that holds it fails every later call, as the closed
-	// connection of the real driver does.
-	lost bool
+	// lost is the run in which the connection's commit lost its
+	// acknowledgement (see MaxLostCommits), until the pool hands it out
+	// again (ResetSession). A *sql.Conn that holds it fails every later call
+	// of that run, as the closed connection of the real driver does. It is
+	// the run rather than a flag, because a *sql.Conn the declaration took
+	// is held across runs and must start each one usable.
+	lost *run
 }
 
 // IsValid tells database/sql not to put a connection back in the pool once
@@ -131,16 +133,16 @@ func (c *sqlConn) IsValid() bool { return !c.bad }
 // out again. A connection whose commit's acknowledgement was lost then
 // stands for the one the pool opened in its place.
 func (c *sqlConn) ResetSession(context.Context) error {
-	if c.lost {
-		c.lost = false
+	if c.lost != nil {
+		c.lost = nil
 		c.resetSession()
 	}
 	return nil
 }
 
 func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
-	if err := c.closedErr(); err != nil {
-		return nil, err
+	if c.bad {
+		return nil, driver.ErrBadConn
 	}
 	return &sqlStmt{c: c, query: query}, nil
 }
@@ -149,7 +151,10 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 func (c *sqlConn) Ping(context.Context) error {
-	return c.closedErr()
+	if c.bad {
+		return driver.ErrBadConn
+	}
+	return nil
 }
 
 func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.Tx, err error) {
@@ -167,14 +172,17 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.
 	// The caller is resolved before anything else, as a goroutine of an
 	// ended run must not read the connection's state, nor s.run, which the
 	// scheduler may be setting for the next run.
-	if err := c.closedErr(); err != nil {
-		return nil, err
+	if c.bad {
+		return nil, driver.ErrBadConn
 	}
 	p := c.db.s.currentAs(func() string { return canonical(c.db.name, "begin", opts.Isolation, opts.ReadOnly) })
 	if p.stale() {
 		return nil, errRunOver
 	}
 	defer c.db.s.enter(p)()
+	if c.lostFor(p) {
+		return nil, ErrConnLost
+	}
 	c.depConn()
 	c.dropStaleTx()
 	if c.tx != nil {
@@ -296,7 +304,7 @@ func (t *sqlTx) Commit() (err error) {
 	if lost {
 		tx.p.r.lostCommits++
 		tx.p.r.note(tx.p, "%s: commit applied, its acknowledgement is lost", tx.db.name)
-		t.c.lost = true
+		t.c.lost = tx.p.r
 		return ErrConnLost
 	}
 	if tx.pendingLockTimeout != nil {
@@ -471,19 +479,14 @@ func (c *sqlConn) taintPool() {
 	}
 }
 
-// closedErr is the error of a call on a connection the real driver closed.
-// A connection whose commit's acknowledgement was lost gives ErrConnLost
-// rather than driver.ErrBadConn, as database/sql closes a connection that
-// returns driver.ErrBadConn and opens its replacement from a goroutine of
-// its own (see resetSession).
-func (c *sqlConn) closedErr() error {
-	switch {
-	case c.bad:
-		return driver.ErrBadConn
-	case c.lost:
-		return ErrConnLost
-	}
-	return nil
+// lostFor reports whether a call of p comes on a connection whose commit's
+// acknowledgement was lost earlier in p's run. The call fails with
+// ErrConnLost rather than driver.ErrBadConn, as database/sql closes a
+// connection that returns driver.ErrBadConn and opens its replacement from
+// a goroutine of its own (see resetSession). A statement prepared on it
+// fails as it runs, and a ping is let through.
+func (c *sqlConn) lostFor(p *Proc) bool {
+	return c.lost != nil && p != nil && c.lost == p.r
 }
 
 // resetSession gives the connection the state of a new one, as the pool
@@ -544,8 +547,8 @@ func (c *sqlConn) run(ctx context.Context, query string, named []driver.NamedVal
 }
 
 func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.NamedValue) (*sqlRows, int64, error) {
-	if err := c.closedErr(); err != nil {
-		return nil, 0, err
+	if c.bad {
+		return nil, 0, driver.ErrBadConn
 	}
 	args := make([]driver.Value, len(named))
 	for i, nv := range named {
@@ -579,6 +582,9 @@ func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.Nam
 		p.drain()
 	}
 	defer c.db.s.enter(p)()
+	if c.lostFor(p) {
+		return nil, 0, ErrConnLost
+	}
 	c.depConn()
 	defer c.depConn() // the connection goes back to the pool
 	// The context may have ended while the statement waited above.

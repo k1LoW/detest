@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -302,6 +303,47 @@ func TestLostCommitClosesHeldConn(t *testing.T) {
 		})
 	}, MaxLostCommits(1))
 	want := map[string]bool{"commit=<nil>": true, "lost begin=true exec=true rows=1 last=0": true}
+	if fmt.Sprint(seen) != fmt.Sprint(want) {
+		t.Fatalf("outcomes: %v, want %v", seen, want)
+	}
+}
+
+// A *sql.Conn the declaration took is held across runs, and a commit whose
+// acknowledgement was lost fails its later calls in that run only.
+func TestLostCommitHeldConnAcrossRuns(t *testing.T) {
+	seen := map[string]bool{}
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE marks (id int PRIMARY KEY)`)
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Manual("writer", 1, func(p *Proc) error {
+			out := ""
+			defer func() { seen[out] = true }()
+			for i := range 2 {
+				tx, err := conn.BeginTx(p.Context(), nil)
+				if err != nil {
+					out += fmt.Sprintf("begin %d: %v", i, err)
+					return nil
+				}
+				if _, err := tx.ExecContext(p.Context(), `INSERT INTO marks VALUES ($1)`, i); err != nil {
+					return err
+				}
+				if err := tx.Commit(); errors.Is(err, ErrConnLost) {
+					_, err := conn.ExecContext(p.Context(), `SELECT 1`)
+					out += fmt.Sprintf("lost %d, then %v", i, errors.Is(err, ErrConnLost))
+					return nil
+				} else if err != nil {
+					return err
+				}
+			}
+			out += "acknowledged"
+			return nil
+		})
+	}, MaxLostCommits(1))
+	want := map[string]bool{"acknowledged": true, "lost 0, then true": true, "lost 1, then true": true}
 	if fmt.Sprint(seen) != fmt.Sprint(want) {
 		t.Fatalf("outcomes: %v, want %v", seen, want)
 	}
