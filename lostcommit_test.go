@@ -388,3 +388,40 @@ func lostCommitPoolModel(t *testing.T, s *Sim) {
 	})
 }
 
+// heldConnLostModel shares a *sql.Conn the declaration took between a
+// writer, whose commit may lose its acknowledgement, and a reader, which
+// fails on the connection once it has. Processes that share a *sql.Conn
+// take turns on it under a mutex, so that a statement never comes while
+// the other's transaction is open.
+func heldConnLostModel(readerFirst bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu := s.Mutex("conn")
+		writer := func(p *Proc) error {
+			mu.Lock()
+			defer mu.Unlock()
+			tx, err := conn.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		reader := func(p *Proc) error {
+			mu.Lock()
+			defer mu.Unlock()
+			_, err := conn.ExecContext(p.Context(), `SELECT 1`)
+			return err
+		}
+		if readerFirst {
+			s.Manual("reader", 1, reader)
+			s.Manual("writer", 1, writer)
+		} else {
+			s.Manual("writer", 1, writer)
+			s.Manual("reader", 1, reader)
+		}
+	}
+}
