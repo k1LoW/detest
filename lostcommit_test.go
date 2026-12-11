@@ -399,6 +399,22 @@ func TestLostCommitLeavesIdleConnNext(t *testing.T) {
 	}
 }
 
+// A process that pings a held connection first, before its first yield
+// point, sees the ping fail after the other's lost commit under EagerStart
+// as without it.
+func TestLostCommitPingUnderEagerStart(t *testing.T) {
+	for _, opts := range [][]Option{{MaxLostCommits(1)}, {MaxLostCommits(1), EagerStart(false)}} {
+		seen := map[string]bool{}
+		res, _ := exploreBubble(t, heldConnLostModel(false, true, seen), opts, nil, 0)
+		if res.Fatal != nil || res.Violated {
+			t.Fatal(res.report())
+		}
+		if !seen["lost=false"] || !seen["lost=true"] {
+			t.Fatalf("%d options: the reader saw %v, want lost=false and lost=true", len(opts), seen)
+		}
+	}
+}
+
 // The schedule a lost commit is reported with replays it.
 func TestLostCommitReplays(t *testing.T) {
 	model := chargeModel(postgres.New(), `INSERT INTO charges VALUES ($1, 'o1')`)
@@ -438,10 +454,12 @@ func lostCommitPoolModel(t *testing.T, s *Sim) {
 
 // heldConnLostModel shares a *sql.Conn the declaration took between a
 // writer, whose commit may lose its acknowledgement, and a reader, which
-// fails on the connection once it has. Processes that share a *sql.Conn
-// take turns on it under a mutex, so that a statement never comes while
-// the other's transaction is open.
-func heldConnLostModel(readerFirst bool) func(t *testing.T, s *Sim) {
+// runs a statement on the connection, or with ping pings it, and fails
+// once the acknowledgement is lost, into seen when it is not nil. Processes that share a *sql.Conn take
+// turns on it under a mutex. Without one, a call that comes while the
+// other's transaction stands at its yield point waits for database/sql's
+// lock of the connection, which detest does not schedule.
+func heldConnLostModel(readerFirst, ping bool, seen map[string]bool) func(t *testing.T, s *Sim) {
 	return func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		conn, err := db.Conn(context.Background())
@@ -461,7 +479,15 @@ func heldConnLostModel(readerFirst bool) func(t *testing.T, s *Sim) {
 		reader := func(p *Proc) error {
 			mu.Lock()
 			defer mu.Unlock()
-			_, err := conn.ExecContext(p.Context(), `SELECT 1`)
+			var err error
+			if ping {
+				err = conn.PingContext(p.Context())
+			} else {
+				_, err = conn.ExecContext(p.Context(), `SELECT 1`)
+			}
+			if seen != nil {
+				seen[fmt.Sprintf("lost=%v", errors.Is(err, ErrConnLost))] = true
+			}
 			return err
 		}
 		if readerFirst {
