@@ -314,6 +314,11 @@ type run struct {
 	// lostCommits counts the commits whose acknowledgement was lost, for
 	// MaxLostCommits.
 	lostCommits int
+	// poolBreak is the refusal of a connection given back to a capped pool
+	// while two processes waited for it, and poolStep what the step under
+	// way did on the capped pools (see poolUnsound).
+	poolBreak atomic.Pointer[violation]
+	poolStep  poolStep
 }
 
 // stepCost is what the alternatives of a choice cost under
@@ -640,11 +645,31 @@ func (r *run) execute() (v *violation) {
 			v = &violation{kind: "fatal", err: fmt.Errorf("detest: the state ExploreAfter waits for never held: the run ended after %d choices without exploring anything; run with Verbose to see its trace", len(r.choices))}
 		}
 	}()
+	// A refused pool comes before whatever else the run ended in, such as a
+	// replay's mismatch or a violation, as the random hand-out it stands for
+	// decided the run, and after a start over without EagerStart, whose runs
+	// may not wait so. It is checked before the processes unwind, which
+	// gives connections back.
+	defer func() {
+		var eager *eagerStartError
+		if v != nil && errors.As(v.err, &eager) {
+			return
+		}
+		if pv := r.poolUnsound(); pv != nil {
+			v = pv
+			if ev := r.eagerUnsound(); ev != nil {
+				v = ev
+			}
+		}
+	}()
 	for {
 		if r.s.progress != nil {
 			r.s.progress.steps.Add(1)
 		}
 		r.settle()
+		if v := r.poolUnsound(); v != nil {
+			return v
+		}
 		if r.pending != nil {
 			return r.pending
 		}
