@@ -601,3 +601,108 @@ func TestPoolRefusesAGiveBackAfterTheCapIsLifted(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// Two goroutines each take a connection of a pool of three and race for
+// the third, and both then wait for one more with a deadline. Their waits
+// are let stand as a deadlock, but when the deadlines end them the winner
+// of the race goes on, so the race is refused then.
+func TestPoolRefusesARaceOfHoldersOnceTheirWaitsEnd(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(3)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("worker", 1, func(p *Proc) error {
+			var held, done sync.WaitGroup
+			held.Add(2)
+			for range 2 {
+				done.Go(func() {
+					first, err := db.Conn(p.Context())
+					held.Done()
+					if err != nil {
+						return
+					}
+					defer func() { _ = first.Close() }()
+					held.Wait()
+					ctx, cancel := context.WithTimeout(p.Context(), time.Millisecond)
+					defer cancel()
+					for {
+						conn, err := db.Conn(ctx)
+						if err != nil {
+							break
+						}
+						defer func() { _ = conn.Close() }()
+					}
+					_, _ = first.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				})
+			}
+			done.Wait()
+			return nil
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A process gives back a connection it took in an earlier step, takes one
+// again and asks for another, all in one step. It holds a connection while
+// it waits, which is the pool's deadlock, so it is reported as one.
+func TestPoolReportsAHolderAcrossStepsAsAProgressViolation(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("a", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			_ = conn.Close()
+			conn, err = db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal != nil || !res.Violated || res.Kind != "progress" {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A process that holds the pool's connection and asks for another with a
+// deadline raced nobody, so it goes on with the connection it holds once
+// the deadline ends its wait.
+func TestPoolKeepsAHolderWhoseWaitEndsOnADeadline(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("a", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			ctx, cancel := context.WithTimeout(p.Context(), time.Millisecond)
+			defer cancel()
+			_ = db.PingContext(ctx)
+			_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}

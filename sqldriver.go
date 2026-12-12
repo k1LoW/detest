@@ -118,23 +118,35 @@ func poolCounts(db *sql.DB) (waits int64, waiting int) {
 	return count.Int(), set.Len()
 }
 
-// poolStep is what the step under way did on the capped pools of the run,
-// which poolUnsound reads: the goroutines that gave a connection back or
-// took a free one, by the pool's number. Goroutines record into it at once,
-// as a step may run several.
+// poolStep is what the run did on its capped pools, which poolUnsound
+// reads. moved holds the connections given back or taken in the step under
+// way, by the pool's number. The rest lasts the run: the goroutine holding
+// each connection taken, the hand-out a giver expects for a connection it
+// gave back to the single process waiting, the givers whose hand-out that
+// process took, and the waits poolUnsound let stand while it suspects a
+// race behind them. Goroutines record into it at once, as a step may run
+// several.
 type poolStep struct {
-	mu    sync.Mutex
-	moved map[int][]poolMove
+	mu       sync.Mutex
+	moved    map[int][]poolMove
+	held     map[*sqlConn]string
+	handTo   map[*sqlConn]poolHandOut
+	handed   map[string]bool
+	suspects map[string]int
 }
 
 // poolMove is a connection given back or taken by a goroutine, with the
-// waits the pool had counted before it. handed marks one given back while
-// a single process waited, which database/sql hands to that process.
+// waits the pool had counted before it.
 type poolMove struct {
-	gid    string
-	waits  int64
-	take   bool
-	handed bool
+	gid   string
+	waits int64
+}
+
+// poolHandOut is a connection given back while a single process waited for
+// one: the goroutine that gave it and the one waiting, to which
+// database/sql hands it unless that one left first.
+type poolHandOut struct {
+	giver, waiter string
 }
 
 // next returns the moves of the step and starts the next step.
@@ -146,14 +158,64 @@ func (ps *poolStep) next() map[int][]poolMove {
 	return moved
 }
 
-func (ps *poolStep) record(pool int, m poolMove) {
-	m.gid = goroutineID()
+// give records that the connection went back to its pool, with waiter the
+// single process waiting for one, if any.
+func (ps *poolStep) give(c *sqlConn, waits int64, waiter string) {
+	gid := goroutineID()
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+	ps.add(c.poolID, poolMove{gid: gid, waits: waits})
+	delete(ps.held, c)
+	if ps.handed == nil {
+		ps.handed = map[string]bool{}
+	}
+	ps.handed[gid] = false
+	delete(ps.handTo, c)
+	if waiter != "" {
+		if ps.handTo == nil {
+			ps.handTo = map[*sqlConn]poolHandOut{}
+		}
+		ps.handTo[c] = poolHandOut{giver: gid, waiter: waiter}
+	}
+}
+
+// take records that the calling goroutine took the connection. Taken by
+// the process its giver saw waiting, it was handed out as the giver
+// expected.
+func (ps *poolStep) take(c *sqlConn, waits int64) {
+	gid := goroutineID()
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.add(c.poolID, poolMove{gid: gid, waits: waits})
+	if ps.held == nil {
+		ps.held = map[*sqlConn]string{}
+	}
+	ps.held[c] = gid
+	if ps.handed == nil {
+		ps.handed = map[string]bool{}
+	}
+	ps.handed[gid] = false
+	if h, ok := ps.handTo[c]; ok {
+		delete(ps.handTo, c)
+		ps.handed[h.giver] = h.waiter == gid
+	}
+}
+
+func (ps *poolStep) add(pool int, m poolMove) {
 	if ps.moved == nil {
 		ps.moved = map[int][]poolMove{}
 	}
 	ps.moved[pool] = append(ps.moved[pool], m)
+}
+
+// holds reports whether the goroutine holds a connection of the pool.
+func (ps *poolStep) holds(gid string, pool int) bool {
+	for c, g := range ps.held {
+		if g == gid && c.poolID == pool {
+			return true
+		}
+	}
+	return false
 }
 
 // poolUnsound refuses a run in which the Go runtime rather than detest
@@ -169,22 +231,49 @@ func (ps *poolStep) record(pool int, m poolMove) {
 // of the clock, which moves while processes sleep without a yield point in
 // between, so that one is refused as well. A wait that began before the
 // move was counted with it, and a connection given back goes to it alone.
-// The goroutines that moved a connection may be the ones that then wait
-// for the same pool, as when processes hold connections and ask the pool
-// for more, which is the pool's deadlock rather than a race, and is left
-// to the progress check, or when one gave its connection back to the one
-// waiting and asks for another. Their own waits are not counted, and any
-// other wait after the step's first move is. Making the waiter a choice of the
-// scheduler would need detest to enforce the cap itself, as database/sql
-// picks the waiter before any call reaches the driver, so until then the
-// forms are refused. A refusal is kept for the rest of the run, so that
-// execute returns it in place of what else the run ended in.
+//
+// Two waits are let stand. A goroutine that holds a connection of the pool
+// and waits for another may be in the pool's deadlock, which the progress
+// check reports. One whose last move gave its connection back to the single
+// process waiting, which took it, waits behind that process alone. Every
+// waiter of the pool at the check began after the step's first move, as a
+// free connection is taken only while none waits and a connection given
+// back to two waiters is refused, so the waits after it are compared with
+// those two kinds. When goroutines other than one moved or waited in the
+// step, the holders let stand may have raced for the connections they hold,
+// and which of them won shows once a wait ends, on a deadline or by a
+// connection given back, so such a holder is refused as soon as it waits
+// no longer, and a deadlock it stays in is reported as before.
+//
+// Making the waiter a choice of the scheduler would need detest to enforce
+// the cap itself, as database/sql picks the waiter before any call reaches
+// the driver, so until then the forms are refused. A refusal is kept for
+// the rest of the run, so that execute returns it in place of what else
+// the run ended in.
 func (r *run) poolUnsound() *violation {
 	if v := r.poolBreak.Load(); v != nil {
 		return v
 	}
-	moved := r.poolStep.next()
+	ps := &r.poolStep
+	moved := ps.next()
 	var waiting map[string]string
+	wait := func() map[string]string {
+		if waiting == nil {
+			waiting = poolWaitingGoroutines()
+		}
+		return waiting
+	}
+	refuse := func(db *sql.DB, what string) *violation {
+		r.poolBreak.CompareAndSwap(nil, &violation{kind: "fatal", err: fmt.Errorf("detest: %s a connection of a pool capped at %d (SetMaxOpenConns), so which of them got it was the Go runtime's choice, which detest cannot choose or replay; raise the cap in the test so that no process waits for a connection of the pool", what, db.Stats().MaxOpenConnections)})
+		return r.poolBreak.Load()
+	}
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	for gid, id := range ps.suspects {
+		if wait()[gid] != fmt.Sprintf("%p", r.s.sqlDBs[id]) {
+			return refuse(r.s.sqlDBs[id], "a process that waited after goroutines running alongside it raced for")
+		}
+	}
 	for id, db := range r.s.sqlDBs {
 		if len(moved[id]) == 0 {
 			continue
@@ -196,45 +285,38 @@ func (r *run) poolUnsound() *violation {
 		if waits == base {
 			continue
 		}
-		if waiting == nil {
-			waiting = poolWaitingGoroutines()
+		pool := fmt.Sprintf("%p", db)
+		var holders []string
+		own, involved := int64(0), map[string]bool{}
+		for _, m := range moved[id] {
+			involved[m.gid] = true
 		}
-		own := int64(0)
-		for gid, explained := range poolOwnWaits(moved[id]) {
-			if explained && waiting[gid] == fmt.Sprintf("%p", db) {
+		for gid, on := range wait() {
+			if on != pool {
+				continue
+			}
+			involved[gid] = true
+			switch {
+			case ps.holds(gid, id):
+				own++
+				holders = append(holders, gid)
+			case ps.handed[gid]:
 				own++
 			}
 		}
 		if waits-base > own {
-			r.poolBreak.CompareAndSwap(nil, &violation{kind: "fatal", err: fmt.Errorf("detest: a process began to wait for a connection of a pool capped at %d (SetMaxOpenConns) after another gave one back or took a free one, before either reached a yield point, so which of them got it was the Go runtime's choice, which detest cannot choose or replay; raise the cap in the test so that no process waits for a connection of the pool", db.Stats().MaxOpenConnections)})
-			return r.poolBreak.Load()
+			return refuse(db, "a process began to wait after another gave back or took")
+		}
+		if len(involved) > 1 {
+			for _, gid := range holders {
+				if ps.suspects == nil {
+					ps.suspects = map[string]int{}
+				}
+				ps.suspects[gid] = id
+			}
 		}
 	}
 	return nil
-}
-
-// poolOwnWaits tells, for each goroutine that moved a connection of a pool
-// in the step, whether a wait of its own for the pool decides nothing at
-// random: it still holds a connection it took in the step, as processes
-// that hold connections and ask for more do, or its last move gave a
-// connection back to the single process waiting. A goroutine that took a
-// connection and gave it back, such as for a Ping, and then lost a race for
-// another holds nothing and handed nothing.
-func poolOwnWaits(moves []poolMove) map[string]bool {
-	held, handed := map[string]int{}, map[string]bool{}
-	for _, m := range moves {
-		if m.take {
-			held[m.gid]++
-		} else {
-			held[m.gid]--
-		}
-		handed[m.gid] = !m.take && m.handed
-	}
-	own := map[string]bool{}
-	for gid, n := range held {
-		own[gid] = n > 0 || handed[gid]
-	}
-	return own
 }
 
 // poolWaitingGoroutines maps the id of each goroutine that waits in
@@ -718,7 +800,8 @@ func (c *sqlConn) poolRun() *run {
 // givenBack records that the connection goes back to its pool, which
 // database/sql asks IsValid about right before. With two or more processes
 // waiting, database/sql hands it to a random one of them, which refuses the
-// run (see poolUnsound).
+// run (see poolUnsound). With one, it is handed to that one unless it left
+// first, which its take tells (see poolStep.take).
 func (c *sqlConn) givenBack() {
 	r := c.poolRun()
 	if r == nil {
@@ -728,12 +811,20 @@ func (c *sqlConn) givenBack() {
 	if n > 1 {
 		r.poolBreak.CompareAndSwap(nil, &violation{kind: "fatal", err: fmt.Errorf("detest: a connection was given back to a pool capped at %d (SetMaxOpenConns) while %d processes waited for one, and database/sql hands it to a random one of them, which detest cannot choose or replay; raise the cap in the test so that no process waits for a connection of the pool", c.pool.Stats().MaxOpenConnections, n)})
 	}
-	r.poolStep.record(c.poolID, poolMove{waits: waits, handed: n == 1})
+	waiter := ""
+	if n == 1 {
+		pool := fmt.Sprintf("%p", c.pool)
+		for gid, on := range poolWaitingGoroutines() {
+			if on == pool {
+				waiter = gid
+			}
+		}
+	}
+	r.poolStep.give(c, waits, waiter)
 }
 
 // taken records that a goroutine took the connection, free or as the waiter
-// it was given back to, which ResetSession cannot tell apart, as a waiter
-// may have left or two connections come back for one waiter. database/sql
+// it was given back to, which ResetSession cannot tell apart. database/sql
 // hands out a free connection only while none waits, and a given-back one
 // to a waiter that began before the giver counted it, so a process waiting
 // now began after the move it waits behind, even when the goroutine reaches
@@ -742,7 +833,7 @@ func (c *sqlConn) givenBack() {
 func (c *sqlConn) taken() {
 	if r := c.poolRun(); r != nil {
 		waits, n := poolCounts(c.pool)
-		r.poolStep.record(c.poolID, poolMove{waits: waits - int64(n), take: true})
+		r.poolStep.take(c, waits-int64(n))
 	}
 }
 
