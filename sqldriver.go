@@ -84,7 +84,15 @@ type sqlConnector struct {
 
 func (c *sqlConnector) Connect(context.Context) (driver.Conn, error) {
 	conn := &sqlConn{db: c.db, pool: c.pool, poolID: c.id}
-	conn.taken()
+	if strings.Contains(debugStack(), "database/sql.(*DB).connectionOpener(") {
+		// database/sql's own goroutine opens it in place of one it closed,
+		// such as one past SetConnMaxLifetime, for the processes waiting,
+		// and hands it out as one given back.
+		conn.givenBack()
+		conn.toWaiter = false
+	} else {
+		conn.taken()
+	}
 	return conn, nil
 }
 
@@ -162,7 +170,9 @@ func (ps *poolStep) record(pool int, waits int64) {
 // The goroutine that moved the connection may be the one that then waits
 // for the same pool, as when a process holds a connection and asks the
 // pool for another, which is the pool's deadlock rather than a race, and
-// is left to the progress check. Making the waiter a choice of the
+// is left to the progress check, or when it gave its connection back to
+// the one waiting and asks for another. That wait of its own is not
+// counted, and any other wait after the move is. Making the waiter a choice of the
 // scheduler would need detest to enforce the cap itself, as database/sql
 // picks the waiter before any call reaches the driver, so until then the
 // forms are refused. A refusal is kept for the rest of the run, so that
@@ -182,7 +192,11 @@ func (r *run) poolUnsound() *violation {
 			if waiting == nil {
 				waiting = poolWaitingGoroutines()
 			}
-			if waiting[m.gid] != fmt.Sprintf("%p", db) {
+			own := int64(0)
+			if waiting[m.gid] == fmt.Sprintf("%p", db) {
+				own = 1
+			}
+			if waits-m.waits > own {
 				r.poolBreak.CompareAndSwap(nil, &violation{kind: "fatal", err: fmt.Errorf("detest: a process began to wait for a connection of a pool capped at %d (SetMaxOpenConns) after another gave one back or took a free one, before either reached a yield point, so which of them got it was the Go runtime's choice, which detest cannot choose or replay; raise the cap in the test so that no process waits for a connection of the pool", db.Stats().MaxOpenConnections)})
 				return r.poolBreak.Load()
 			}

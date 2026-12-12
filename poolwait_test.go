@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -341,6 +342,108 @@ func TestPoolRefusalStartsOverWithoutEagerStart(t *testing.T) {
 	}, nil, nil, 0)
 	var eager *eagerStartError
 	if res.Fatal == nil || !errors.As(res.Fatal, &eager) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// The process that won the race asks the same pool for a second connection
+// with a deadline, so its wait ends and it goes on with the connection it
+// won. Its wait is its own, but the other's wait after the take is not.
+func TestPoolRefusesARaceWhoseWinnerWaitsForItsOwnPool(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				conn, err := db.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				defer func() { _ = conn.Close() }()
+				ctx, cancel := context.WithTimeout(p.Context(), time.Millisecond)
+				defer cancel()
+				_ = db.PingContext(ctx)
+				_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A process that gives its connection back to the one waiting and then
+// asks the pool for another waits after the move of its own, which decides
+// nothing at random, so the exploration goes on.
+func TestPoolKeepsAGiverThatWaitsAgain(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"a", "b"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				tx, err := db.BeginTx(p.Context(), nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+					return err
+				}
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+				_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A connection given back past SetConnMaxLifetime is closed, and
+// database/sql's own goroutine opens the one it hands to the single
+// waiter, which is no race either.
+func TestPoolKeepsAWaiterOfAReplacedConnection(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		db.SetConnMaxLifetime(time.Millisecond)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			return conn.Close()
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			p.Choose("probe", 2)
+			return tx.Commit()
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
