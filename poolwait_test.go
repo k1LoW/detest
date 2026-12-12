@@ -795,3 +795,42 @@ func TestPoolRefusesARaceAfterTheGiverMovedAgain(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// database/sql's own goroutine opens the connection that replaces one past
+// SetConnMaxLifetime and hands it to the single waiter, which then asks the
+// pool for another while it holds it. That is the pool's deadlock, so it is
+// reported as one, although no ResetSession told who took the connection.
+func TestPoolReportsAHolderOfAReplacedConnectionAsAProgressViolation(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		db.SetConnMaxLifetime(time.Millisecond)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			return conn.Close()
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal != nil || !res.Violated || res.Kind != "progress" {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}

@@ -88,8 +88,11 @@ func (c *sqlConnector) Connect(context.Context) (driver.Conn, error) {
 	if strings.Contains(debugStack(), "database/sql.(*DB).connectionOpener(") {
 		// database/sql's own goroutine opens it in place of one it closed,
 		// such as one past SetConnMaxLifetime, for the processes waiting,
-		// and hands it out as one given back.
-		conn.givenBack()
+		// and hands it out as one given back. The waiter it goes to calls no
+		// ResetSession on a new connection, so the waiter is its holder.
+		if r, waiter := conn.givenBack(); r != nil && waiter.gid != "" {
+			r.poolStep.hold(conn, waiter.gid)
+		}
 	} else {
 		conn.taken()
 	}
@@ -210,6 +213,17 @@ func (ps *poolStep) take(c *sqlConn, waits int64, line int) {
 			ps.handed[h.giver] = h
 		}
 	}
+}
+
+// hold records the goroutine as the holder of the connection, which it
+// took without a call the driver sees.
+func (ps *poolStep) hold(c *sqlConn, gid string) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.held == nil {
+		ps.held = map[*sqlConn]string{}
+	}
+	ps.held[c] = gid
 }
 
 // moveBy ends what the goroutine handed out and expected to hand out, as
@@ -468,7 +482,7 @@ type sqlConn struct {
 // discarded. database/sql asks before it takes the pool's lock, which
 // Stats takes.
 func (c *sqlConn) IsValid() bool {
-	c.givenBack()
+	_, _ = c.givenBack()
 	if c.bad {
 		return false
 	}
@@ -859,11 +873,12 @@ func (c *sqlConn) poolRun() *run {
 // database/sql asks IsValid about right before. With two or more processes
 // waiting, database/sql hands it to a random one of them, which refuses the
 // run (see poolUnsound). With one, it is handed to that one unless it left
-// first, which its take tells (see poolStep.take).
-func (c *sqlConn) givenBack() {
+// first, which its take tells (see poolStep.take). It returns the run and
+// that waiter.
+func (c *sqlConn) givenBack() (*run, poolWaiter) {
 	r := c.poolRun()
 	if r == nil {
-		return
+		return nil, poolWaiter{}
 	}
 	waits, n := poolCounts(c.pool)
 	if n > 1 {
@@ -879,6 +894,7 @@ func (c *sqlConn) givenBack() {
 		}
 	}
 	r.poolStep.give(c, waits, waiter)
+	return r, waiter
 }
 
 // taken records that a goroutine took the connection, free or as the waiter
