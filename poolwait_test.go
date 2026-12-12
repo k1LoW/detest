@@ -447,3 +447,84 @@ func TestPoolKeepsAWaiterOfAReplacedConnection(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// Two goroutines each take one of the pool's two connections and ask for
+// another before any statement, which is the pool's deadlock with no
+// connection ever given back, so it is reported as one.
+func TestPoolReportsHoldersWaitingForEachOtherAsAProgressViolation(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("worker", 1, func(p *Proc) error {
+			var held, done sync.WaitGroup
+			held.Add(2)
+			for range 2 {
+				done.Go(func() {
+					conn, err := db.Conn(p.Context())
+					if err != nil {
+						held.Done()
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					held.Done()
+					held.Wait()
+					_, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				})
+			}
+			done.Wait()
+			return nil
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal != nil || !res.Violated || res.Kind != "progress" {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// Two connections come back at one instant while one process waits, so one
+// of them goes idle. Two processes that a timer wakes later race for it,
+// and the one that took it is recorded although a giver counted a waiter.
+func TestPoolRefusesARaceForAConnectionLeftIdleByTwoGivers(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"h1", "h2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				conn, err := db.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(p.Context(), `SELECT n FROM c WHERE id = 1`); err != nil {
+					return err
+				}
+				time.Sleep(2 * time.Millisecond)
+				return conn.Close()
+			})
+		}
+		s.Manual("w", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			time.Sleep(10 * time.Millisecond)
+			return nil
+		})
+		for _, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(3 * time.Millisecond)
+				_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
