@@ -2,7 +2,9 @@ package detest
 
 import (
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/k1LoW/detest/db/postgres"
 )
@@ -35,7 +37,7 @@ func incrementersModel(n, limit int, choose bool) func(t *testing.T, s *Sim) {
 	}
 }
 
-const poolWaitersRefusal = "wait at once for a connection of a pool"
+const poolWaitersRefusal = "which detest cannot choose or replay"
 
 // database/sql hands a returned connection to a random one of the processes
 // waiting for it, so two waiting at once is refused rather than explored as
@@ -79,5 +81,144 @@ func TestPoolKeepsASingleWaiter(t *testing.T) {
 				t.Fatalf("got %v, %s", res.Fatal, res.report())
 			}
 		})
+	}
+}
+
+// A *sql.Conn given back after a sleep reaches the pool without a yield
+// point, while two processes that woke at earlier instants wait for it, so
+// the refusal is taken when the connection goes back rather than when the
+// scheduler next looks.
+func TestPoolRefusesAGiveBackWithoutAYieldPoint(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			return conn.Close()
+		})
+		for i, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Duration(i+1) * time.Millisecond)
+				_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// Goroutines a process starts in one step ask for a connection in the order
+// the runtime runs them, so the one that takes the connection the rows gave
+// back and the one left waiting are the runtime's choice.
+func TestPoolRefusesGoroutinesRacingForAConnection(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE jobs (id int PRIMARY KEY, done int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO jobs VALUES (1, 0), (2, 0)`) })
+		s.Manual("worker", 1, func(p *Proc) error {
+			rows, err := db.QueryContext(p.Context(), `SELECT id FROM jobs ORDER BY id`)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
+			var wg sync.WaitGroup
+			for rows.Next() {
+				var id int
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				wg.Go(func() {
+					_, _ = db.ExecContext(p.Context(), `UPDATE jobs SET done = 1 WHERE id = $1`, id)
+				})
+			}
+			wg.Wait()
+			return nil
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// Processes that each hold a connection and ask the pool for another wait
+// at once, but no connection is ever given back, so nothing is drawn at
+// random and the deadlock is reported.
+func TestPoolReportsExhaustionAsAProgressViolation(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (0, 0), (1, 0)`) })
+		for i, name := range []string{"a", "b"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				tx, err := db.BeginTx(p.Context(), nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				if _, err := tx.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = $1`, i); err != nil {
+					return err
+				}
+				if _, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = $1`, 1-i); err != nil {
+					return err
+				}
+				return tx.Commit()
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal != nil || !res.Violated || res.Kind != "progress" {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A process that began to wait at an earlier instant than the one at which
+// the connection is given back is its only waiter, so the hand-out is no
+// choice of the runtime and the exploration goes on.
+func TestPoolKeepsAWaiterOfAnEarlierInstant(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			return conn.Close()
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			p.Choose("probe", 2)
+			return tx.Commit()
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }

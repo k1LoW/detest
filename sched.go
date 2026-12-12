@@ -314,6 +314,11 @@ type run struct {
 	// lostCommits counts the commits whose acknowledgement was lost, for
 	// MaxLostCommits.
 	lostCommits int
+	// poolBreak is the refusal of a connection given back to a capped pool
+	// while two processes waited for it, and poolStep what the step under
+	// way did on the capped pools (see poolUnsound).
+	poolBreak atomic.Pointer[violation]
+	poolStep  poolStep
 }
 
 // stepCost is what the alternatives of a choice cost under
@@ -640,11 +645,31 @@ func (r *run) execute() (v *violation) {
 			v = &violation{kind: "fatal", err: fmt.Errorf("detest: the state ExploreAfter waits for never held: the run ended after %d choices without exploring anything; run with Verbose to see its trace", len(r.choices))}
 		}
 	}()
+	// A refused pool comes before whatever else the run ended in, such as a
+	// replay's mismatch or a violation, as the random hand-out it stands for
+	// decided the run, and after a start over without EagerStart, whose runs
+	// may not wait so. It is checked before the processes unwind, which
+	// gives connections back.
+	defer func() {
+		var eager *eagerStartError
+		if v != nil && errors.As(v.err, &eager) {
+			return
+		}
+		if pv := r.poolUnsound(); pv != nil {
+			v = pv
+			if ev := r.eagerUnsound(); ev != nil {
+				v = ev
+			}
+		}
+	}()
 	for {
 		if r.s.progress != nil {
 			r.s.progress.steps.Add(1)
 		}
 		r.settle()
+		if v := r.poolUnsound(); v != nil {
+			return v
+		}
 		if r.pending != nil {
 			return r.pending
 		}
@@ -655,9 +680,6 @@ func (r *run) execute() (v *violation) {
 			return r.checkAlways()
 		}
 		if v := r.eagerUnsound(); v != nil {
-			return v
-		}
-		if v := r.poolUnsound(); v != nil {
 			return v
 		}
 		if r.lead && r.s.exploreAfter(r.snapshot()) {
@@ -1215,22 +1237,6 @@ func (r *run) eagerUnsound() *violation {
 	}
 	if r.s.poolWaits() != r.poolWaits {
 		return &violation{kind: "fatal", err: &eagerStartError{what: "waited for a connection of a pool"}}
-	}
-	return nil
-}
-
-// poolUnsound refuses a run in which two processes wait at once for a
-// connection of a pool. database/sql hands a returned connection to a
-// random one of its waiters, which detest neither chooses nor records, so
-// the run would stand for whichever order the runtime drew. Making the
-// waiter a choice of the scheduler would need detest to enforce the cap
-// itself, as database/sql picks the waiter before any call reaches the
-// driver, so until then the form is refused.
-func (r *run) poolUnsound() *violation {
-	for _, db := range r.s.sqlDBs {
-		if n := poolWaiters(db); n > 1 {
-			return &violation{kind: "fatal", err: fmt.Errorf("detest: %d processes wait at once for a connection of a pool capped at %d (SetMaxOpenConns), and database/sql hands a returned connection to a random one of them, which detest cannot choose or replay; raise the cap so that at most one process waits for a connection at a time", n, db.Stats().MaxOpenConnections)}
-		}
 	}
 	return nil
 }

@@ -49,9 +49,9 @@ Replaying the same choices produced different operations. Look for:
 - goroutines the code starts that sleep before their first call into detest and outlive the run that started them;
 - Go state shared across workers (with `Workers(n)`, the declaration function runs once per worker; avoid package-level state).
 
-## `processes wait at once for a connection of a pool capped at N`
+## `... a pool capped at N (SetMaxOpenConns) ... which detest cannot choose or replay`
 
-Two processes waited for a connection of a pool capped with `SetMaxOpenConns`, and database/sql would hand the next returned connection to a random one of them, which detest cannot replay. The cap is usually copied from production. Raise it in the test until at most one process waits for a connection at a time. A process that holds a connection, such as through an open transaction, while it or a goroutine it started asks the pool for another counts toward that.
+The Go runtime rather than detest decided which process got a connection of a pool capped with `SetMaxOpenConns`. Either a connection went back to the pool while two processes waited for it, and database/sql hands it to a random one of them, or a process began to wait at the instant another gave a connection back or took a free one, such as goroutines a process starts for the rows it read, or processes that timers wake together. The cap is usually copied from production. Raise it in the test until no process waits for a connection of the pool. Processes that each hold a connection and wait for another, with none ever given back, are not this error but a progress violation, the pool's deadlock, which raising the cap only hides.
 
 ## `waits for ... held by its own open transaction`
 
