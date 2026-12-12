@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -219,6 +220,127 @@ func TestPoolKeepsAWaiterOfAnEarlierInstant(t *testing.T) {
 		})
 	}, []Option{EagerStart(false)})
 	if res.Fatal != nil || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// Two processes that timers wake together race for the pool's free
+// connection, and the one that took it may reach the driver only after the
+// other began to wait.
+func TestPoolRefusesProcessesWokenTogether(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// The process that won the race for the connection holds it across a
+// sleep before its first statement, so the scheduler looks again only at a
+// later instant, which tells nothing about when the other began to wait.
+func TestPoolRefusesAWinnerThatSleepsBeforeItsStatement(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				conn, err := db.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				defer func() { _ = conn.Close() }()
+				time.Sleep(time.Millisecond)
+				_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// The process that won the race for pool a's connection then waits for
+// pool b, which a holder gives back later, so it is no deadlock of pool a
+// and the race for a is refused.
+func TestPoolRefusesARaceWhoseWinnerWaitsForAnotherPool(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		dbA, _ := s.DB("a", postgres.New())
+		dbB, _ := s.DB("b", postgres.New())
+		dbA.SetMaxOpenConns(1)
+		dbB.SetMaxOpenConns(1)
+		mustExec(t, dbA, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		mustExec(t, dbB, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() {
+			mustExec(t, dbA, `INSERT INTO c VALUES (1, 0)`)
+			mustExec(t, dbB, `INSERT INTO c VALUES (1, 0)`)
+		})
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := dbB.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(2 * time.Millisecond)
+			return conn.Close()
+		})
+		for _, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				conn, err := dbA.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				defer func() { _ = conn.Close() }()
+				_, err = dbB.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// Under EagerStart a refused race still starts the exploration over
+// without it first, since an eager start can make a process wait that a
+// lazy one would not.
+func TestPoolRefusalStartsOverWithoutEagerStart(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, nil, nil, 0)
+	var eager *eagerStartError
+	if res.Fatal == nil || !errors.As(res.Fatal, &eager) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
