@@ -657,6 +657,9 @@ func (r *run) execute() (v *violation) {
 		if v := r.eagerUnsound(); v != nil {
 			return v
 		}
+		if v := r.poolUnsound(); v != nil {
+			return v
+		}
 		if r.lead && r.s.exploreAfter(r.snapshot()) {
 			r.lead, r.leadEnd = false, len(r.choices)
 		}
@@ -1212,6 +1215,22 @@ func (r *run) eagerUnsound() *violation {
 	}
 	if r.s.poolWaits() != r.poolWaits {
 		return &violation{kind: "fatal", err: &eagerStartError{what: "waited for a connection of a pool"}}
+	}
+	return nil
+}
+
+// poolUnsound refuses a run in which two processes wait at once for a
+// connection of a pool. database/sql hands a returned connection to a
+// random one of its waiters, which detest neither chooses nor records, so
+// the run would stand for whichever order the runtime drew. Making the
+// waiter a choice of the scheduler would need detest to enforce the cap
+// itself, as database/sql picks the waiter before any call reaches the
+// driver, so until then the form is refused.
+func (r *run) poolUnsound() *violation {
+	for _, db := range r.s.sqlDBs {
+		if n := poolWaiters(db); n > 1 {
+			return &violation{kind: "fatal", err: fmt.Errorf("detest: %d processes wait at once for a connection of a pool capped at %d (SetMaxOpenConns), and database/sql hands a returned connection to a random one of them, which detest cannot choose or replay; raise the cap so that at most one process waits for a connection at a time", n, db.Stats().MaxOpenConnections)}
+		}
 	}
 	return nil
 }

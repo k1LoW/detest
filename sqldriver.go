@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"time"
 
@@ -83,6 +84,22 @@ func (c *sqlConnector) Connect(context.Context) (driver.Conn, error) {
 }
 
 func (c *sqlConnector) Driver() driver.Driver { return sqlDriver{} }
+
+// poolWaiters counts the callers waiting for a connection of the pool. The
+// count is read from database/sql's own set of waiters, the one TakeRandom
+// draws from, since Stats has no such count and a wait starts before any
+// call reaches the driver.
+func poolWaiters(db *sql.DB) int {
+	db.Stats() // takes the pool's lock, so the read follows the waiters' writes
+	set := reflect.ValueOf(db).Elem().FieldByName("connRequests")
+	if set.IsValid() {
+		set = set.FieldByName("s")
+	}
+	if !set.IsValid() {
+		panic("detest: database/sql no longer keeps its waiters in DB.connRequests.s")
+	}
+	return set.Len()
+}
 
 type sqlDriver struct{}
 
