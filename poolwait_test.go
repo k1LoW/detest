@@ -834,3 +834,47 @@ func TestPoolReportsAHolderOfAReplacedConnectionAsAProgressViolation(t *testing.
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// A process gives back a connection past SetConnMaxLifetime while another
+// waits, which database/sql closes and replaces for the waiter, and once
+// the waiter has it asks for another. The waiter got the replacement in place of the one
+// given back, so the giver waits behind it alone and the exploration goes
+// on.
+func TestPoolKeepsAGiverThatWaitsAgainAfterAReplacement(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		db.SetConnMaxLifetime(time.Millisecond)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("g", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			_ = conn.Close()
+			time.Sleep(time.Millisecond)
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			time.Sleep(3 * time.Millisecond)
+			_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
