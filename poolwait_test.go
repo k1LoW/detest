@@ -1003,3 +1003,39 @@ func TestPoolRefusesAGiverRacingInTheStepOfItsHandOut(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// A process waits for the pool's connection, is handed it, gives it back
+// idle after a Ping and takes it again for its statement, all at the
+// instant of the hand-out. It waited before the give-back and its later
+// take is free with none waiting, so the exploration goes on.
+func TestPoolKeepsAWaiterThatPingsAfterItsHandOut(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("g", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			return conn.Close()
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			if err := db.PingContext(p.Context()); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}

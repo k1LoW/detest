@@ -191,6 +191,15 @@ type poolStep struct {
 	handed   map[string]poolHandOut
 	suspects map[string]int
 	openers  map[string]bool
+	mine     map[string]poolOwnCount
+}
+
+// poolOwnCount is the latest count of a pool's waits a goroutine read
+// itself, at the instant of the clock it read it.
+type poolOwnCount struct {
+	pool  int
+	waits int64
+	at    time.Time
 }
 
 // poolCount is the latest count of a pool's waits known, cur, at the
@@ -235,7 +244,7 @@ func (ps *poolStep) give(c *sqlConn, waits int64, waiter poolWaiter) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ps.add(c.poolID, poolMove{gid: gid, waits: waits})
-	ps.count(c.poolID, waits, time.Now())
+	ps.count(gid, c.poolID, waits, time.Now())
 	delete(ps.held, c)
 	ps.moveBy(gid)
 	for g, h := range ps.handed {
@@ -262,8 +271,8 @@ func (ps *poolStep) give(c *sqlConn, waits int64, waiter poolWaiter) {
 // which the count holds and the waiting do not, so the count is bounded by
 // one known before the take. A count read by another goroutine at the same
 // instant may have been read after the take, while this goroutine ran
-// toward here, so only one of an earlier instant, or of the last look,
-// which the take followed, bounds it.
+// toward here, so only one of an earlier instant, of the last look, which
+// the take followed, or of this goroutine's own earlier move bounds it.
 func (ps *poolStep) take(c *sqlConn, waits int64, line int) {
 	gid, now := goroutineID(), time.Now()
 	ps.mu.Lock()
@@ -274,11 +283,15 @@ func (ps *poolStep) take(c *sqlConn, waits int64, line int) {
 		if now.After(l.at) {
 			waits = min(waits, l.cur)
 		} else {
-			waits = min(waits, l.before)
+			bound := l.before
+			if m, mine := ps.mine[gid]; mine && m.pool == c.poolID && !now.After(m.at) {
+				bound = max(bound, m.waits)
+			}
+			waits = min(waits, bound)
 		}
 	}
 	ps.add(c.poolID, poolMove{gid: gid, waits: waits})
-	ps.count(c.poolID, waits, now)
+	ps.count(gid, c.poolID, waits, now)
 	if ps.held == nil {
 		ps.held = map[*sqlConn]string{}
 	}
@@ -293,11 +306,16 @@ func (ps *poolStep) take(c *sqlConn, waits int64, line int) {
 	}
 }
 
-// count records the pool's waits as the latest count known, read at now.
-func (ps *poolStep) count(pool int, waits int64, now time.Time) {
+// count records the pool's waits as the latest count known, read at now by
+// the goroutine.
+func (ps *poolStep) count(gid string, pool int, waits int64, now time.Time) {
 	if ps.latest == nil {
 		ps.latest = map[int]poolCount{}
 	}
+	if ps.mine == nil {
+		ps.mine = map[string]poolOwnCount{}
+	}
+	ps.mine[gid] = poolOwnCount{pool: pool, waits: waits, at: now}
 	l, known := ps.latest[pool]
 	if !known || now.After(l.at) {
 		l.before = l.cur
