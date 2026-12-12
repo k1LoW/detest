@@ -190,6 +190,7 @@ type poolStep struct {
 	handTo   map[*sqlConn]poolHandOut
 	handed   map[string]poolHandOut
 	suspects map[string]int
+	openers  map[string]bool
 }
 
 // poolCount is the latest count of a pool's waits known, cur, at the
@@ -329,6 +330,10 @@ func (ps *poolStep) replace(c *sqlConn, gid string) {
 		ps.held = map[*sqlConn]string{}
 	}
 	ps.held[c] = gid
+	if ps.openers == nil {
+		ps.openers = map[string]bool{}
+	}
+	ps.openers[goroutineID()] = true
 	delete(ps.handTo, c)
 	for old, h := range ps.handTo {
 		if old.poolID == c.poolID && h.waiter == gid {
@@ -403,7 +408,9 @@ func (ps *poolStep) holds(gid string, pool int) bool {
 // step, the holders let stand may have raced for the connections they hold,
 // and which of them won shows once a wait ends, on a deadline or by a
 // connection given back, so such a holder is refused as soon as it waits
-// no longer, and a deadlock it stays in is reported as before.
+// no longer, and a deadlock it stays in is reported as before. So is a
+// giver let stand when goroutines other than it and the one it handed to
+// moved or waited in the step, as its wait may be behind their moves.
 //
 // Making the waiter a choice of the scheduler would need detest to enforce
 // the cap itself, as database/sql picks the waiter before any call reaches
@@ -458,10 +465,15 @@ func (r *run) poolUnsound() *violation {
 			continue
 		}
 		pool := fmt.Sprintf("%p", db)
-		var holders []string
+		var holders, givers []string
 		own, involved := int64(0), map[string]bool{}
+		// database/sql's opener gives a replacement out on behalf of the
+		// goroutine that gave back the connection it replaces, so it is no
+		// goroutine of its own running alongside.
 		for _, m := range moved[id] {
-			involved[m.gid] = true
+			if !ps.openers[m.gid] {
+				involved[m.gid] = true
+			}
 		}
 		for gid, w := range wait() {
 			if w.pool != pool {
@@ -474,17 +486,32 @@ func (r *run) poolUnsound() *violation {
 				holders = append(holders, gid)
 			case ps.handsOut(gid, id) && moversOf(moved[id])[gid]:
 				own++
+				givers = append(givers, gid)
 			}
 		}
 		if waits-base > own {
 			return refuse(db, "a process began to wait after another gave back or took")
 		}
+		suspect := func(gid string) {
+			if ps.suspects == nil {
+				ps.suspects = map[string]int{}
+			}
+			ps.suspects[gid] = id
+		}
 		if len(involved) > 1 {
 			for _, gid := range holders {
-				if ps.suspects == nil {
-					ps.suspects = map[string]int{}
+				suspect(gid)
+			}
+		}
+		// A giver's wait may as well be behind a take of another goroutine
+		// that ran alongside it, when goroutines other than the giver and
+		// the one it handed to moved or waited in the step.
+		for _, gid := range givers {
+			for other := range involved {
+				if other != gid && other != ps.handed[gid].waiter {
+					suspect(gid)
+					break
 				}
-				ps.suspects[gid] = id
 			}
 		}
 	}
