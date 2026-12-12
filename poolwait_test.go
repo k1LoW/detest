@@ -706,3 +706,92 @@ func TestPoolKeepsAHolderWhoseWaitEndsOnADeadline(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// A process hands its connection to the one waiting, which gives it back
+// idle once done. The hand-out ended there, so when the giver later races
+// another process for the idle connection and waits, its wait is the
+// race's.
+func TestPoolRefusesARaceAfterAHandOutEnded(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("g", 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(2 * time.Millisecond)
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(5 * time.Millisecond)
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A process gives one connection back to the one waiting and another back
+// idle, and then races a process a timer woke with it for the idle one.
+// Its later move ends the hand-out it expected, so a take of the first
+// connection after that does not let its wait stand.
+func TestPoolRefusesARaceAfterTheGiverMovedAgain(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("g", 1, func(p *Proc) error {
+			c1, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			c2, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := c1.ExecContext(p.Context(), `SELECT n FROM c WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(2 * time.Millisecond)
+			_ = c1.Close()
+			_ = c2.Close()
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(2 * time.Millisecond)
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
