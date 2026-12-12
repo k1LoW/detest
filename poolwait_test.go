@@ -878,3 +878,61 @@ func TestPoolKeepsAGiverThatWaitsAgainAfterAReplacement(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// A process hands one connection to the one waiting, which keeps it, and
+// later waits behind another process that took the pool's other connection
+// free. Its wait is behind that take, not behind its hand-out, so it is
+// refused as a wait after another took a free connection.
+func TestPoolRefusesAGiverWaitingBehindAnotherTake(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("g", 1, func(p *Proc) error {
+			c1, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			time.Sleep(time.Millisecond)
+			_ = c1.Close()
+			time.Sleep(2 * time.Millisecond)
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("h", 1, func(p *Proc) error {
+			c2, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			time.Sleep(2 * time.Millisecond)
+			return c2.Close()
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond / 2)
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			time.Sleep(5 * time.Millisecond)
+			_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(5 * time.Millisecond / 2)
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			time.Sleep(5 * time.Millisecond)
+			_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
