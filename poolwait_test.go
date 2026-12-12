@@ -528,3 +528,76 @@ func TestPoolRefusesARaceForAConnectionLeftIdleByTwoGivers(t *testing.T) {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
+
+// Two goroutines each ping the pool, one after the other, and then race for
+// its connection. The one that lost took and gave back a connection in the
+// step, but holds none and handed none to a waiter, so its wait is the
+// race's.
+func TestPoolRefusesARaceAfterPings(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("worker", 1, func(p *Proc) error {
+			var mu sync.Mutex
+			var pinged, done sync.WaitGroup
+			pinged.Add(2)
+			for range 2 {
+				done.Go(func() {
+					mu.Lock()
+					_ = db.PingContext(p.Context())
+					mu.Unlock()
+					pinged.Done()
+					pinged.Wait()
+					conn, err := db.Conn(p.Context())
+					if err != nil {
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					_, _ = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				})
+			}
+			done.Wait()
+			return nil
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// SetMaxOpenConns(0) lifts the cap but keeps the processes already
+// waiting, and the connection given back next still goes to a random one.
+func TestPoolRefusesAGiveBackAfterTheCapIsLifted(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			db.SetMaxOpenConns(0)
+			return conn.Close()
+		})
+		for i, name := range []string{"x1", "x2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				time.Sleep(time.Duration(i+1) * time.Millisecond)
+				_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}

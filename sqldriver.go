@@ -127,11 +127,14 @@ type poolStep struct {
 	moved map[int][]poolMove
 }
 
-// poolMove is a connection given back or taken free by a goroutine, with
-// the waits the pool had counted before it.
+// poolMove is a connection given back or taken by a goroutine, with the
+// waits the pool had counted before it. handed marks one given back while
+// a single process waited, which database/sql hands to that process.
 type poolMove struct {
-	gid   string
-	waits int64
+	gid    string
+	waits  int64
+	take   bool
+	handed bool
 }
 
 // next returns the moves of the step and starts the next step.
@@ -143,8 +146,8 @@ func (ps *poolStep) next() map[int][]poolMove {
 	return moved
 }
 
-func (ps *poolStep) record(pool int, waits int64) {
-	m := poolMove{gid: goroutineID(), waits: waits}
+func (ps *poolStep) record(pool int, m poolMove) {
+	m.gid = goroutineID()
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	if ps.moved == nil {
@@ -196,12 +199,11 @@ func (r *run) poolUnsound() *violation {
 		if waiting == nil {
 			waiting = poolWaitingGoroutines()
 		}
-		own, seen := int64(0), map[string]bool{}
-		for _, m := range moved[id] {
-			if !seen[m.gid] && waiting[m.gid] == fmt.Sprintf("%p", db) {
+		own := int64(0)
+		for gid, explained := range poolOwnWaits(moved[id]) {
+			if explained && waiting[gid] == fmt.Sprintf("%p", db) {
 				own++
 			}
-			seen[m.gid] = true
 		}
 		if waits-base > own {
 			r.poolBreak.CompareAndSwap(nil, &violation{kind: "fatal", err: fmt.Errorf("detest: a process began to wait for a connection of a pool capped at %d (SetMaxOpenConns) after another gave one back or took a free one, before either reached a yield point, so which of them got it was the Go runtime's choice, which detest cannot choose or replay; raise the cap in the test so that no process waits for a connection of the pool", db.Stats().MaxOpenConnections)})
@@ -209,6 +211,30 @@ func (r *run) poolUnsound() *violation {
 		}
 	}
 	return nil
+}
+
+// poolOwnWaits tells, for each goroutine that moved a connection of a pool
+// in the step, whether a wait of its own for the pool decides nothing at
+// random: it still holds a connection it took in the step, as processes
+// that hold connections and ask for more do, or its last move gave a
+// connection back to the single process waiting. A goroutine that took a
+// connection and gave it back, such as for a Ping, and then lost a race for
+// another holds nothing and handed nothing.
+func poolOwnWaits(moves []poolMove) map[string]bool {
+	held, handed := map[string]int{}, map[string]bool{}
+	for _, m := range moves {
+		if m.take {
+			held[m.gid]++
+		} else {
+			held[m.gid]--
+		}
+		handed[m.gid] = !m.take && m.handed
+	}
+	own := map[string]bool{}
+	for gid, n := range held {
+		own[gid] = n > 0 || handed[gid]
+	}
+	return own
 }
 
 // poolWaitingGoroutines maps the id of each goroutine that waits in
@@ -670,15 +696,20 @@ func (c *sqlConn) taintPool() {
 }
 
 // poolRun returns the run under way when the connection's pool is capped,
-// for recording what the connection does on the pool, and nil otherwise.
-// A seed runs alone, and a goroutine of an ended run moves nothing the run
-// under way decides.
+// or has made a process wait, for recording what the connection does on
+// the pool, and nil otherwise. A pool uncapped by SetMaxOpenConns(0) keeps
+// the processes already waiting, which a connection given back still goes
+// to at random. A seed runs alone, and a goroutine of an ended run moves
+// nothing the run under way decides.
 func (c *sqlConn) poolRun() *run {
 	if c.pool == nil {
 		return nil
 	}
 	r := c.db.s.live.Load()
-	if r == nil || !r.began.Load() || r.over() || c.pool.Stats().MaxOpenConnections == 0 {
+	if r == nil || !r.began.Load() || r.over() {
+		return nil
+	}
+	if st := c.pool.Stats(); st.MaxOpenConnections == 0 && st.WaitCount == 0 {
 		return nil
 	}
 	return r
@@ -697,7 +728,7 @@ func (c *sqlConn) givenBack() {
 	if n > 1 {
 		r.poolBreak.CompareAndSwap(nil, &violation{kind: "fatal", err: fmt.Errorf("detest: a connection was given back to a pool capped at %d (SetMaxOpenConns) while %d processes waited for one, and database/sql hands it to a random one of them, which detest cannot choose or replay; raise the cap in the test so that no process waits for a connection of the pool", c.pool.Stats().MaxOpenConnections, n)})
 	}
-	r.poolStep.record(c.poolID, waits)
+	r.poolStep.record(c.poolID, poolMove{waits: waits, handed: n == 1})
 }
 
 // taken records that a goroutine took the connection, free or as the waiter
@@ -711,7 +742,7 @@ func (c *sqlConn) givenBack() {
 func (c *sqlConn) taken() {
 	if r := c.poolRun(); r != nil {
 		waits, n := poolCounts(c.pool)
-		r.poolStep.record(c.poolID, waits-int64(n))
+		r.poolStep.record(c.poolID, poolMove{waits: waits - int64(n), take: true})
 	}
 }
 
