@@ -98,9 +98,8 @@ type sqlConn struct {
 	poolID int
 	// cp is the pool's model, and born and returned when the session was
 	// opened and last given back, for its limits (see sqlPool).
-	cp   *sqlPool
-	seq  int64
-	ends bool // taken with a context that can end (see holdersEnd)
+	cp  *sqlPool
+	seq int64
 	// lazy marks a connection whose take its first statement makes (see
 	// sqlPool.deferTake).
 	lazy           bool

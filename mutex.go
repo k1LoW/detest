@@ -379,16 +379,7 @@ func (r *run) reaches(w, target *Proc, memo map[*Proc]bool) bool {
 	}
 	memo[w] = false
 	got := false
-	if sp, ok := w.waitLock.(*sqlPool); ok && w.state == stateBlockedLock {
-		hs := sp.holders(w)
-		got = !w.waitEnds && !sp.holdersEnd() && len(hs) > 0 && len(hs) == sp.heldCount()
-		for _, h := range hs {
-			if !got {
-				break
-			}
-			got = r.reaches(h, target, memo)
-		}
-	} else {
+	if _, pool := w.waitLock.(*sqlPool); !pool || w.state != stateBlockedLock {
 		for _, b := range w.blockers() {
 			if r.reaches(b, target, memo) {
 				got = true

@@ -53,13 +53,17 @@ Replaying the same choices produced different operations. Look for:
 
 A process changed the limits of a `database/sql` pool (`SetMaxOpenConns`, `SetMaxIdleConns`) while the run was under way. detest enforces a pool's cap itself, so that which waiting process gets a connection is a scheduler choice, and a limit changed mid-run would leave the waits to database/sql, which picks the waiter at random. Set the limits in the declaration function or in a seed.
 
+## `goroutines detest did not know took connections of a capped pool at once outside a statement`
+
+Goroutines that a process started took connections of a capped pool with `db.Conn` or `Ping` as their first call into detest, in the same step. Such a take tells them apart only by the order the Go runtime ran them in, so detest cannot name them in a way a replay repeats. Let each goroutine run a statement on the pool first, such as one that differs by its arguments, or start the workers from processes of their own (`s.Manual`, `p.Spawn`).
+
 ## `waits for ... held by its own open transaction`
 
 A process opened a transaction and then, while it is open, used the pool (`db` rather than `tx`) or called another service that touches the same rows. In production this hangs until a lock timeout. It is usually a real finding; report it as one.
 
-## `closing a cycle of waits ...`, `blocked forever on a lock`
+## `closing a cycle of waits ...`, `blocked forever on a lock`, `blocked forever waiting for a connection`
 
-These are progress violations, deadlocks the database cannot detect (through mutexes, or a process blocked by a lock nobody will release). Real findings unless the harness created the mutex wrongly.
+These are progress violations, deadlocks the database cannot detect (through mutexes, a process blocked by a lock nobody will release, or processes holding every connection of a capped pool while they wait for one more). Real findings unless the harness created the mutex wrongly.
 
 ## `took N steps without changing committed state while nothing else could run`, `gave way to ... N times with no change to committed state`
 

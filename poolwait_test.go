@@ -463,8 +463,9 @@ func TestPoolKeepsAWaiterOfAReplacedConnection(t *testing.T) {
 }
 
 // Two goroutines each take one of the pool's two connections and ask for
-// another before any statement, which is the pool's deadlock with no
-// connection ever given back, so it is reported as one.
+// another, which is the pool's deadlock with no connection ever given back,
+// so it is reported as one. Each runs a statement of its own first, which
+// tells them apart (see TestPoolRefusesGoroutinesPingingAtOnce).
 func TestPoolReportsHoldersWaitingForEachOtherAsAProgressViolation(t *testing.T) {
 	t.Parallel()
 	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
@@ -475,8 +476,12 @@ func TestPoolReportsHoldersWaitingForEachOtherAsAProgressViolation(t *testing.T)
 		s.Manual("worker", 1, func(p *Proc) error {
 			var held, done sync.WaitGroup
 			held.Add(2)
-			for range 2 {
+			for i := range 2 {
 				done.Go(func() {
+					if _, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + $1 WHERE id = 1`, i); err != nil {
+						held.Done()
+						return
+					}
 					conn, err := db.Conn(p.Context())
 					if err != nil {
 						held.Done()
@@ -830,8 +835,8 @@ func TestPoolLeavesAWaitAHolderContextEndsToTheClock(t *testing.T) {
 			switch {
 			case res.Fatal != nil:
 				t.Fatalf("got %v", res.Fatal)
-			case tc.cycle && (!res.Violated || !strings.Contains(res.Err.Error(), "closing a cycle")):
-				t.Fatalf("got %s, want the cycle reported", poolOutcome(res))
+			case tc.cycle && (!res.Violated || !strings.Contains(res.Err.Error(), "blocked forever waiting for a connection")):
+				t.Fatalf("got %s, want the wait reported", poolOutcome(res))
 			case !tc.cycle && (res.Violated || !res.Complete):
 				t.Fatalf("got %s", poolOutcome(res))
 			}
@@ -949,7 +954,7 @@ func TestPoolRefusesSessionLimitsSetWhileProcessesRun(t *testing.T) {
 
 // Two goroutines each take a connection of a pool of three and ask for the
 // third, and both then wait for one more with a deadline, which ends the
-// waits.
+// waits. Each runs a statement of its own first, which tells them apart.
 func TestPoolExploresHoldersWhoseWaitsEnd(t *testing.T) {
 	t.Parallel()
 	wantSameExploration(t, func(t *testing.T, s *Sim) {
@@ -960,8 +965,12 @@ func TestPoolExploresHoldersWhoseWaitsEnd(t *testing.T) {
 		s.Manual("worker", 1, func(p *Proc) error {
 			var held, done sync.WaitGroup
 			held.Add(2)
-			for range 2 {
+			for i := range 2 {
 				done.Go(func() {
+					if _, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + $1 WHERE id = 1`, i); err != nil {
+						held.Done()
+						return
+					}
 					first, err := db.Conn(p.Context())
 					held.Done()
 					if err != nil {
@@ -1837,11 +1846,12 @@ func TestPoolNamesWorkersOfHelpersByTheirStatements(t *testing.T) {
 	}
 }
 
-// Goroutines of one process each ping a pool of one connection, which they
-// take one after the other in the order the scheduler runs them.
-func TestPoolExploresGoroutinesPinging(t *testing.T) {
+// Goroutines of one process each ping a pool of one connection. Their takes
+// tell them apart by nothing but the order the runtime ran them in, so the
+// run is refused rather than named by that order.
+func TestPoolRefusesGoroutinesPingingAtOnce(t *testing.T) {
 	t.Parallel()
-	wantSameExploration(t, func(t *testing.T, s *Sim) {
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -1855,7 +1865,10 @@ func TestPoolExploresGoroutinesPinging(t *testing.T) {
 			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
 			return err
 		})
-	}, []Option{EagerStart(false)})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "outside a statement") {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
 }
 
 // The waiter gets the connection given back, with its session: MySQL's

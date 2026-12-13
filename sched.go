@@ -353,11 +353,6 @@ type Proc struct {
 	waitRow    *rowWait // the row lock we wait for
 	waitLock   waitable // Mutex or RWMutex we wait for
 	waitAt     int64
-	// waitEnds tells the scheduler that a wait for a pool's connection ends
-	// with its context too. It is written with state, before the process
-	// reports the block, where stmtDone is restored by the process as it
-	// unwinds a canceled wait, alongside the scheduler.
-	waitEnds bool
 	// stall is how long the process sleeps on the bubble's clock when it is
 	// next resumed, set by the scheduler before it resumes the process.
 	// stalling is the scheduler's own record of it, which the process does
@@ -799,6 +794,9 @@ func (r *run) execute() (v *violation) {
 		}
 	}
 	for _, p := range r.procs {
+		if sp, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock {
+			return &violation{kind: "progress", err: fmt.Errorf("process %s blocked forever waiting for %s", p.name, sp.waitingFor())}
+		}
 		if p.state == stateBlockedLock {
 			return &violation{kind: "progress", err: fmt.Errorf("process %s blocked forever on a lock", p.name)}
 		}
@@ -1548,10 +1546,10 @@ func (r *run) waitOutside() bool {
 		if p.state == stateBlockedOutside {
 			waiting = append(waiting, p)
 		}
-		if sp, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock && (p.waitEnds || sp.holdersEnd()) {
-			// A wait for a connection ends with its context too, which
-			// the clock may end, and so does a holder's Tx or Rows,
-			// which database/sql ends with theirs (see sqlPool.block).
+		if _, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock {
+			// A wait for a connection may end on the clock: its context, a
+			// holder's Tx or Rows that database/sql ends with theirs, or a
+			// goroutine detest does not know giving a session back.
 			deadline = true
 		}
 	}
