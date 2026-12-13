@@ -2221,7 +2221,12 @@ func (r *run) takeCancels() bool {
 					p.state, p.waitLock = stateBlockedOutside, nil
 				}
 				r.note(p, "stops waiting for a connection of %s: its context ended", c.pool.name)
-				continue
+				// A connection given back for it may be left to the others,
+				// which were not woken for it if they began to wait after
+				// the wake, so they look again too.
+				if !c.pool.available() {
+					continue
+				}
 			}
 			for _, w := range r.procs {
 				if w.state == stateBlockedLock && w.waitLock == c.pool {

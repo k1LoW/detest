@@ -617,6 +617,37 @@ func TestPoolStartsTheSessionsKeptFromEarlierRunsAsNew(t *testing.T) {
 	}
 }
 
+// A waiter woken for a connection given back crashes before it takes it,
+// while another began to wait after the wake, which then gets it.
+func TestPoolWakesAWaiterLeftAConnectionByACrashedOne(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			return conn.Close()
+		})
+		for _, name := range []string{"a", "b"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false), MaxCrashes(1)})
+	if res.Fatal != nil || res.Violated || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
 // The lifetimes detest applies to the sessions it keeps are read at the
 // start of a run, so changing them while the processes run is refused too.
 func TestPoolRefusesSessionLimitsSetWhileProcessesRun(t *testing.T) {

@@ -467,6 +467,14 @@ func (sp *sqlPool) release(c *sqlConn) {
 	}
 }
 
+// available reports whether a waiter looking now may find a session: one
+// given back or closed for the waiters, one idle, or room under the cap.
+func (sp *sqlPool) available() bool {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return len(sp.handed) > 0 || sp.reserved > 0 || len(sp.idle) > 0 || len(sp.open)+sp.reserved < sp.max
+}
+
 // heldCount counts the sessions held, by processes or outside them.
 func (sp *sqlPool) heldCount() int {
 	sp.mu.Lock()
@@ -519,6 +527,9 @@ func (sp *sqlPool) crash(p *Proc) bool {
 	}
 	if sp.waiters[p] {
 		sp.leaveLocked(p)
+		// What was kept for the waiters may be left to the others, which
+		// look again as for a connection given back.
+		freed = freed || len(sp.handed) > 0 || sp.reserved > 0
 	}
 	return freed
 }
