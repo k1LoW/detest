@@ -573,6 +573,50 @@ func TestPoolRefusesLimitsSetWhileProcessesRun(t *testing.T) {
 	}
 }
 
+// A session kept from an earlier run starts each run as new, so whether it
+// outlives SetConnMaxLifetime does not depend on how long the earlier runs
+// took. The writer gives its session back before the lifetime ends in
+// every run, and the reader then reads its LAST_INSERT_ID().
+func TestPoolStartsTheSessionsKeptFromEarlierRunsAsNew(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	seen := map[int64]bool{}
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysql.New())
+		db.SetMaxOpenConns(1)
+		db.SetConnMaxLifetime(1500 * time.Microsecond)
+		mustExec(t, db, `CREATE TABLE c (id int AUTO_INCREMENT PRIMARY KEY, n int)`)
+		s.Manual("writer", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `INSERT INTO c (n) VALUES (1)`); err != nil {
+				return err
+			}
+			time.Sleep(time.Millisecond)
+			return conn.Close()
+		})
+		s.Manual("reader", 1, func(p *Proc) error {
+			time.Sleep(1200 * time.Microsecond)
+			var id int64
+			if err := db.QueryRowContext(p.Context(), `SELECT LAST_INSERT_ID()`).Scan(&id); err != nil {
+				return err
+			}
+			mu.Lock()
+			seen[id] = true
+			mu.Unlock()
+			return nil
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || !res.Complete || res.Runs < 2 {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+	if len(seen) != 1 || !seen[1] {
+		t.Fatalf("the reader saw LAST_INSERT_ID() %v, want 1 in every run", seen)
+	}
+}
+
 // The lifetimes detest applies to the sessions it keeps are read at the
 // start of a run, so changing them while the processes run is refused too.
 func TestPoolRefusesSessionLimitsSetWhileProcessesRun(t *testing.T) {

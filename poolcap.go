@@ -106,6 +106,13 @@ func (sp *sqlPool) enforce() {
 	maxOpen, maxIdleCount, lifetime, idleTime := poolSettings(sp.db)
 	sp.mu.Lock()
 	enforced := sp.max > 0
+	// The sessions kept from earlier runs start this one as new, as the
+	// first run's do, or the time those runs took on the bubble's clock
+	// would decide which of them expire.
+	now := time.Now()
+	for c := range sp.open {
+		c.born, c.returned = now, now
+	}
 	sp.mu.Unlock()
 	switch maxOpen {
 	case poolUncapped:
