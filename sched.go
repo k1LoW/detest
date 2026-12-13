@@ -353,6 +353,11 @@ type Proc struct {
 	waitRow    *rowWait // the row lock we wait for
 	waitLock   waitable // Mutex or RWMutex we wait for
 	waitAt     int64
+	// waitEnds tells the scheduler that a wait for a pool's connection ends
+	// with its context too. It is written with state, before the process
+	// reports the block, where stmtDone is restored by the process as it
+	// unwinds a canceled wait, alongside the scheduler.
+	waitEnds bool
 	// stall is how long the process sleeps on the bubble's clock when it is
 	// next resumed, set by the scheduler before it resumes the process.
 	// stalling is the scheduler's own record of it, which the process does
@@ -1543,7 +1548,7 @@ func (r *run) waitOutside() bool {
 		if p.state == stateBlockedOutside {
 			waiting = append(waiting, p)
 		}
-		if _, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock && p.stmtDone != nil {
+		if _, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock && p.waitEnds {
 			// A wait for a connection ends with its context too, which
 			// the clock may end (see sqlPool.block).
 			deadline = true

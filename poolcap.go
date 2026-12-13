@@ -406,6 +406,7 @@ func (sp *sqlPool) block(p *Proc, ctx context.Context, holders string) (canceled
 	}
 	p.state = stateBlockedLock
 	p.waitLock = sp
+	p.waitEnds = ctx.Done() != nil
 	r.note(p, "waits for %s", what)
 	p.send(procEvent{kind: evBlocked})
 	p.wait()
