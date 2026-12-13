@@ -427,8 +427,19 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		return handOut(c), nil
 	}
 	sp.mu.Unlock()
-	if sp.deferTake() {
+	switch sp.deferTake() {
+	case takeAtStatement:
 		return &sqlConn{db: sp.sdb, pool: sp.db, poolID: sp.id, cp: sp, lazy: true}, nil
+	case takeToPrepare:
+		// database/sql would make the goroutine wait here while the pool is
+		// full, as an ORM holds a lock of its own, where a take left to the
+		// statement would wait only at the statement. The goroutine is taken
+		// in first, so that the refusal does not depend on the runtime.
+		p := sp.s.currentAs(func() string { return "prepare on " + sp.name })
+		if p != nil && !p.stale() && p.r.pending == nil {
+			p.r.pending = &violation{kind: "fatal", err: fmt.Errorf("detest: a goroutine detest did not know prepared a statement on a pool of %s capped at %d (SetMaxOpenConns) before any other call into detest, such as GORM with PrepareStmt in a goroutine a process started, which detest cannot take in where database/sql would make it wait for a connection: run a statement on the pool from the goroutine first, prepare the statement in the process, or leave PrepareStmt off", sp.name, sp.max)}
+		}
+		return nil, errRunOver
 	}
 	return sp.take(ctx, sp.s.currentAs(func() string { return poolTakePrefix + sp.name }), nil)
 }
@@ -437,36 +448,40 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 // (see refuseTiedTakes).
 const poolTakePrefix = "connect to "
 
-// deferTake reports whether a take is left to the statement database/sql
-// runs right after it: one by a goroutine detest does not know yet, inside
-// database/sql's ExecContext, QueryContext or BeginTx of a DB, or ExecContext
-// or QueryContext of a prepared Stmt, which prepares it on the connection
-// first. A DB's PrepareContext only prepares on the connection, which reads
-// no session, and its Stmt takes a connection again for each statement, so
-// its take is left to none: its connection is never bound. The goroutine
-// would wait for the connection there while the pool is full, and waits at
-// the statement instead, as ORMs such as GORM prepare right before they run
-// a statement. Such a goroutine is taken in as a process at its first call into
+const (
+	takeNow = iota
+	// takeAtStatement leaves the take to the statement database/sql runs
+	// right after it.
+	takeAtStatement
+	// takeToPrepare is a DB's PrepareContext, which is refused.
+	takeToPrepare
+)
+
+// deferTake tells how a take by a goroutine detest does not know yet is
+// made. One inside database/sql's ExecContext, QueryContext or BeginTx of a
+// DB, or ExecContext or QueryContext of a prepared Stmt, which prepares it
+// on the connection first, is left to the statement database/sql runs right
+// after it. One inside a DB's PrepareContext is refused. Such a goroutine is taken in as a process at its first call into
 // detest, and goroutines taken in together are ordered by what that call
 // does. The take says only which pool it is of, while the statement says
 // which statement with which arguments, as it did before detest enforced the
 // cap and an idle connection was reused without a Connect. Any other take,
 // such as db.Conn's, whose goroutine may go on or hand the connection away
 // without a statement, is made at once.
-func (sp *sqlPool) deferTake() bool {
+func (sp *sqlPool) deferTake() int {
 	r := sp.s.live.Load()
 	if r == nil || !r.began.Load() || r.over() {
-		return false
+		return takeNow
 	}
 	if onProc, sure := onProcGoroutine(); onProc || !sure {
-		return false
+		return takeNow
 	}
 	gid := goroutineID()
 	r.gidMu.Lock()
 	_, known := r.byGid[gid]
 	r.gidMu.Unlock()
 	if known || gid == sp.s.schedGid || sp.s.retired(gid) != nil {
-		return false
+		return takeNow
 	}
 	var pcs [64]uintptr
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
@@ -474,11 +489,13 @@ func (sp *sqlPool) deferTake() bool {
 		f, more := frames.Next()
 		switch f.Function {
 		case "database/sql.(*DB).ExecContext", "database/sql.(*DB).QueryContext", "database/sql.(*DB).BeginTx",
-			"database/sql.(*Stmt).ExecContext", "database/sql.(*Stmt).QueryContext", "database/sql.(*DB).PrepareContext":
-			return true
+			"database/sql.(*Stmt).ExecContext", "database/sql.(*Stmt).QueryContext":
+			return takeAtStatement
+		case "database/sql.(*DB).PrepareContext":
+			return takeToPrepare
 		}
 		if !more {
-			return false
+			return takeNow
 		}
 	}
 }

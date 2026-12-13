@@ -57,6 +57,10 @@ A process changed the limits of a `database/sql` pool (`SetMaxOpenConns`, `SetMa
 
 Goroutines that a process started took connections of a capped pool with `db.Conn` or `Ping` as their first call into detest, in the same step. Such a take tells them apart only by the order the Go runtime ran them in, so detest cannot name them in a way a replay repeats. Let each goroutine run a statement on the pool first, such as one that differs by its arguments, or start the workers from processes of their own (`s.Manual`, `p.Spawn`).
 
+## `a goroutine detest did not know prepared a statement on a pool`
+
+A goroutine that a process started prepared a statement on a capped pool as its first call into detest, as GORM with `PrepareStmt: true` does in a worker. database/sql would make it wait for a connection there, while GORM holds a lock of its own, and detest cannot take the goroutine in at that point. Run a statement on the pool from the goroutine first, prepare the statement in the process, start the workers from processes of their own, or leave `PrepareStmt` off in the test.
+
 ## `waits for ... held by its own open transaction`
 
 A process opened a transaction and then, while it is open, used the pool (`db` rather than `tx`) or called another service that touches the same rows. In production this hangs until a lock timeout. It is usually a real finding; report it as one.

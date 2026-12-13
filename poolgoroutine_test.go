@@ -11,6 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/k1LoW/detest/db/seam/gormpool"
+	gormpostgres "gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	glogger "gorm.io/gorm/logger"
+
 	"github.com/k1LoW/detest/db/mysql"
 	"github.com/k1LoW/detest/db/postgres"
 )
@@ -890,5 +895,37 @@ func TestPoolReplaysWorkersOfHelpersWithPreparedStatements(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// GORM with PrepareStmt on a capped pool, each request fanning out to
+// nested workers. The workers' first call into detest is GORM's prepare,
+// where database/sql would make them wait for a connection while GORM holds
+// a lock of its own, so the run is refused rather than waited elsewhere.
+func TestPoolRefusesAPrepareByAGoroutineItDoesNotKnow(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		sqlDB, store := s.DB("app", postgres.New())
+		sqlDB.SetMaxOpenConns(2)
+		mustExec(t, sqlDB, `CREATE TABLE counters (id varchar(16) PRIMARY KEY, n int NOT NULL)`)
+		gdb, err := gorm.Open(gormpostgres.New(gormpostgres.Config{Conn: gormpool.New(sqlDB)}), &gorm.Config{DisableAutomaticPing: true, PrepareStmt: true, Logger: glogger.Discard})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Seed(func() { store.SeedRow("counters", Row{"id": "c", "n": int64(0)}) })
+		s.Manual("a", 1, func(p *Proc) error {
+			var helpers sync.WaitGroup
+			errs := make([]error, 2)
+			for i := range 2 {
+				helpers.Go(func() {
+					errs[i] = gdb.WithContext(p.Context()).Exec(`UPDATE counters SET n = ? WHERE id = 'c'`, i+1).Error
+				})
+			}
+			helpers.Wait()
+			return errors.Join(errs...)
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "prepared a statement on a pool") {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
