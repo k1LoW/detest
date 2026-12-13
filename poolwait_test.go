@@ -666,6 +666,110 @@ func TestPoolHandsAConnectionToTheWaitersOfItsReturn(t *testing.T) {
 	}
 }
 
+// A process holds the only connection in a transaction or rows whose
+// context has a deadline, and pings with no deadline. database/sql gives
+// the connection back once the deadline ends the transaction or the rows,
+// so the ping gets it, as it does when a waiter holding a mutex the holder
+// asks for waits on the same pool. With no context that can end, the
+// process waits for itself, which is reported.
+func TestPoolLeavesAWaitAHolderContextEndsToTheClock(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T, s *Sim) *sql.DB {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		return db
+	}
+	for _, tc := range []struct {
+		name  string
+		model func(t *testing.T, s *Sim)
+		cycle bool
+	}{
+		{"a transaction", func(t *testing.T, s *Sim) {
+			db := setup(t, s)
+			s.Manual("a", 1, func(p *Proc) error {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				defer cancel()
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				if err := db.Ping(); err != nil {
+					t.Errorf("the ping ended with %v", err)
+				}
+				return nil
+			})
+		}, false},
+		{"rows", func(t *testing.T, s *Sim) {
+			db := setup(t, s)
+			s.Manual("a", 1, func(p *Proc) error {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+				defer cancel()
+				rows, err := db.QueryContext(ctx, `SELECT id FROM c`)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = rows.Close() }()
+				if err := db.Ping(); err != nil {
+					t.Errorf("the ping ended with %v", err)
+				}
+				return nil
+			})
+		}, false},
+		{"a waiter holding a mutex", func(t *testing.T, s *Sim) {
+			db := setup(t, s)
+			mu := s.Mutex("m")
+			s.Manual("holder", 1, func(p *Proc) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+				defer cancel()
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				time.Sleep(time.Millisecond)
+				mu.Lock()
+				defer mu.Unlock()
+				return nil
+			})
+			s.Manual("w", 1, func(p *Proc) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if err := db.Ping(); err != nil {
+					t.Errorf("the ping ended with %v", err)
+				}
+				return nil
+			})
+		}, false},
+		{"no context that can end", func(t *testing.T, s *Sim) {
+			db := setup(t, s)
+			s.Manual("a", 1, func(p *Proc) error {
+				tx, err := db.BeginTx(context.Background(), nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				return db.Ping()
+			})
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, _ := exploreBubble(t, tc.model, []Option{EagerStart(false)}, nil, 0)
+			switch {
+			case res.Fatal != nil:
+				t.Fatalf("got %v", res.Fatal)
+			case tc.cycle && (!res.Violated || !strings.Contains(res.Err.Error(), "closing a cycle")):
+				t.Fatalf("got %s, want the cycle reported", poolOutcome(res))
+			case !tc.cycle && (res.Violated || !res.Complete):
+				t.Fatalf("got %s", poolOutcome(res))
+			}
+		})
+	}
+}
+
 // A waiter woken for a connection given back crashes before it takes it,
 // while another began to wait after the wake, which then gets it.
 func TestPoolWakesAWaiterLeftAConnectionByACrashedOne(t *testing.T) {

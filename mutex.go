@@ -366,7 +366,8 @@ func (r *run) waitsFor(from, target *Proc) bool {
 // reaches is waitsFor with the answers found so far. A process waiting for
 // a lock waits for each of its holders, but one waiting for a pool's
 // connection waits for all of them, since any one giving its connection
-// back ends the wait, and so does a context that can end. A process still
+// back ends the wait, and so does a context that can end, the waiter's or
+// one a holder took its session with (see holdersEnd). A process still
 // being looked at counts as not waiting for target, which may miss a cycle
 // but never reports one that is not there.
 func (r *run) reaches(w, target *Proc, memo map[*Proc]bool) bool {
@@ -380,7 +381,7 @@ func (r *run) reaches(w, target *Proc, memo map[*Proc]bool) bool {
 	got := false
 	if sp, ok := w.waitLock.(*sqlPool); ok && w.state == stateBlockedLock {
 		hs := sp.holders(w)
-		got = !w.waitEnds && len(hs) > 0 && len(hs) == sp.heldCount()
+		got = !w.waitEnds && !sp.holdersEnd() && len(hs) > 0 && len(hs) == sp.heldCount()
 		for _, h := range hs {
 			if !got {
 				break

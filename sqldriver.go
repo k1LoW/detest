@@ -100,6 +100,7 @@ type sqlConn struct {
 	// opened and last given back, for its limits (see sqlPool).
 	cp             *sqlPool
 	seq            int64
+	ends           bool // taken with a context that can end (see holdersEnd)
 	born, returned time.Time
 	tx             *Tx
 	// lastInsertID is MySQL's LAST_INSERT_ID() of the connection: the first

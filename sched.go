@@ -1548,9 +1548,10 @@ func (r *run) waitOutside() bool {
 		if p.state == stateBlockedOutside {
 			waiting = append(waiting, p)
 		}
-		if _, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock && p.waitEnds {
+		if sp, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock && (p.waitEnds || sp.holdersEnd()) {
 			// A wait for a connection ends with its context too, which
-			// the clock may end (see sqlPool.block).
+			// the clock may end, and so does a holder's Tx or Rows,
+			// which database/sql ends with theirs (see sqlPool.block).
 			deadline = true
 		}
 	}

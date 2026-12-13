@@ -310,6 +310,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 			return nil, fmt.Errorf("detest: a connection of a pool of %s capped at %d (SetMaxOpenConns) was asked for outside any process while all of them were in use, which waits forever", sp.name, sp.max)
 		}
 		sp.held[c] = nil
+		c.ends = ctx.Done() != nil
 		sp.stampLocked(c)
 		return handOut(c), nil
 	}
@@ -354,6 +355,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		sp.mu.Lock()
 		if c, ok := sp.takeLocked(p); ok {
 			sp.held[c] = p
+			c.ends = ctx.Done() != nil
 			sp.stampLocked(c)
 			sp.mu.Unlock()
 			if waited {
@@ -484,8 +486,9 @@ func (sp *sqlPool) block(p *Proc, ctx context.Context, holders string) (canceled
 	r.depRecord("waits", true)
 	// A pool's deadlock is a cycle through every holder, as any one of them
 	// giving its connection back ends the wait. A context that can end
-	// breaks it as well, so such a wait is left to the progress check.
-	if ctx.Done() == nil {
+	// breaks it as well, the waiter's or one a holder took its session
+	// with, so such a wait is left to the progress check.
+	if ctx.Done() == nil && !sp.holdersEnd() {
 		hs := sp.holders(p)
 		cycle := len(hs) > 0 && len(hs) == sp.heldCount()
 		for _, h := range hs {
@@ -610,6 +613,22 @@ func (sp *sqlPool) applyLocked(back []*sqlConn) {
 	for _, c := range back {
 		sp.giveBackLocked(c)
 	}
+}
+
+// holdersEnd reports whether a session held may be given back when a
+// context ends, as database/sql's Tx and Rows give their connection back
+// once theirs ends, which is the context database/sql takes the session
+// with. Any take with a context that can end counts, such as one with a
+// process's context, which only leaves more waits to the progress check.
+func (sp *sqlPool) holdersEnd() bool {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	for c := range sp.held {
+		if c.ends {
+			return true
+		}
+	}
+	return false
 }
 
 // heldCount counts the sessions held, by processes or outside them.
