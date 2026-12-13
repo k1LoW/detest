@@ -512,7 +512,10 @@ func (db *DB) Open() *sql.DB {
 	conn := &sqlConnector{db: db, id: len(db.s.sqlDBs)}
 	sqlDB := sql.OpenDB(conn)
 	conn.pool = sqlDB
+	conn.cp = newSQLPool(db, sqlDB, conn.id)
 	db.s.sqlDBs = append(db.s.sqlDBs, sqlDB)
+	db.s.sqlPools = append(db.s.sqlPools, conn.cp)
+	db.s.locks = append(db.s.locks, conn.cp)
 	return sqlDB
 }
 

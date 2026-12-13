@@ -471,6 +471,7 @@ type Sim struct {
 	sometimes []sometimes
 	atQuiesce []func(st *State) error
 	sqlDBs    []*sql.DB
+	sqlPools  []*sqlPool
 	expect    *string // ExpectViolation
 	// exploreAfter is the state ExploreAfter explores from.
 	exploreAfter func(st *State) bool

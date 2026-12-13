@@ -1,0 +1,509 @@
+package detest
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+// poolUncapped is the cap database/sql is left with while detest enforces
+// the one SetMaxOpenConns set. database/sql hands a connection given back
+// to a random one of its waiters, and the Go runtime decides which of the
+// goroutines asking at once waits, both before any call reaches the
+// driver, so detest keeps database/sql from ever waiting and makes the
+// waits itself. It is a value no test sets, so that a SetMaxOpenConns
+// while the processes run shows.
+const poolUncapped = 1 << 30
+
+// sqlPool is detest's model of a pool capped with SetMaxOpenConns. While
+// it enforces the cap, database/sql keeps no connection idle, so that every
+// take of a connection reaches the driver as a Connect, and detest keeps
+// the idle sessions itself and hands one out again from Connect. A take is
+// then a yield point of the process, so that the scheduler rather than the
+// runtime orders the processes asking for a connection, and a process that
+// finds all of them in use waits inside detest, where the scheduler chooses
+// which waiter gets the one given back next and sees the pool's deadlocks.
+//
+// db.Stats() tells this apart, since database/sql opens and closes a
+// connection for each take and reports poolUncapped as the cap. An
+// application reads its pool's statistics for its metrics rather than to
+// decide what it does, so they are left as they come.
+type sqlPool struct {
+	s    *Sim
+	sdb  *DB
+	db   *sql.DB
+	id   int
+	name string
+
+	mu sync.Mutex
+	// max is the cap detest enforces, 0 while the pool is uncapped, and
+	// maxIdle, lifetime and idleTime the limits database/sql applied to
+	// its idle connections, which detest applies to its idle sessions.
+	max                int
+	maxIdle            int
+	lifetime, idleTime time.Duration
+	// open holds the sessions alive, held those taken, by the process
+	// holding each, nil for one held outside any process, such as a
+	// *sql.Conn the declaration took. idle are the sessions to hand out
+	// again, the one given back last at the end, as database/sql reuses
+	// it first. handed are sessions given back while processes waited,
+	// which go to the waiters alone, as database/sql hands them over
+	// directly, and reserved counts the sessions closed while processes
+	// waited, which database/sql would have opened again for them.
+	open     map[*sqlConn]bool
+	held     map[*sqlConn]*Proc
+	idle     []*sqlConn
+	handed   []*sqlConn
+	reserved int
+	// waiters are the processes waiting for a session, and waits counts
+	// every wait, for EagerStart.
+	waiters map[*Proc]bool
+	waits   int64
+}
+
+func newSQLPool(db *DB, sqlDB *sql.DB, id int) *sqlPool {
+	return &sqlPool{s: db.s, sdb: db, db: sqlDB, id: id, name: db.name, open: map[*sqlConn]bool{}, held: map[*sqlConn]*Proc{}, waiters: map[*Proc]bool{}}
+}
+
+// poolSettings reads what database/sql keeps of the pool's limits, under
+// its lock, as no method returns the idle limits.
+func poolSettings(db *sql.DB) (maxOpen int, maxIdleCount int, lifetime, idleTime time.Duration) {
+	v := reflect.ValueOf(db).Elem()
+	mu, open, idle, life, idleT := v.FieldByName("mu"), v.FieldByName("maxOpen"), v.FieldByName("maxIdleCount"), v.FieldByName("maxLifetime"), v.FieldByName("maxIdleTime")
+	if !mu.IsValid() || mu.Type() != reflect.TypeFor[sync.Mutex]() || open.Kind() != reflect.Int || idle.Kind() != reflect.Int || life.Kind() != reflect.Int64 || idleT.Kind() != reflect.Int64 {
+		panic("detest: database/sql no longer keeps its pool's limits in DB.maxOpen, maxIdleCount, maxLifetime and maxIdleTime under DB.mu")
+	}
+	lock := (*sync.Mutex)(unsafe.Pointer(mu.UnsafeAddr()))
+	lock.Lock()
+	defer lock.Unlock()
+	return int(open.Int()), int(idle.Int()), time.Duration(life.Int()), time.Duration(idleT.Int())
+}
+
+// idleLimit is the number of idle connections database/sql keeps for its
+// maxIdleCount (see DB.maxIdleConnsLocked).
+func idleLimit(maxIdleCount int) int {
+	switch {
+	case maxIdleCount == 0:
+		return 2 // database/sql's defaultMaxIdleConns
+	case maxIdleCount < 0:
+		return 0
+	}
+	return maxIdleCount
+}
+
+// enforce takes the cap over from database/sql, or gives the idle limit
+// back once a seed lifted the cap. It runs while no process does, at the
+// start of a run after the seeds, so that what the declaration and the
+// seeds set holds for the run.
+func (sp *sqlPool) enforce() {
+	maxOpen, maxIdleCount, lifetime, idleTime := poolSettings(sp.db)
+	sp.mu.Lock()
+	enforced := sp.max > 0
+	sp.mu.Unlock()
+	switch maxOpen {
+	case poolUncapped:
+		if maxIdleCount != -1 {
+			// A seed set the idle limit again.
+			sp.mu.Lock()
+			sp.maxIdle = min(idleLimit(maxIdleCount), sp.max)
+			sp.mu.Unlock()
+			sp.db.SetMaxIdleConns(0)
+		}
+		sp.mu.Lock()
+		sp.lifetime, sp.idleTime = lifetime, idleTime
+		sp.mu.Unlock()
+		return
+	case 0:
+		if enforced {
+			sp.mu.Lock()
+			idle := sp.maxIdle
+			sp.max = 0
+			clear(sp.held)
+			sp.mu.Unlock()
+			sp.db.SetMaxIdleConns(idle)
+		}
+		return
+	}
+	sp.mu.Lock()
+	if !enforced {
+		// The connections open now are in use, or idle in database/sql,
+		// which closes those as it keeps none idle below, and they come
+		// back to detest as idle sessions then.
+		for c := range sp.open {
+			if !slices.Contains(sp.idle, c) {
+				sp.held[c] = nil
+			}
+		}
+		sp.maxIdle = idleLimit(maxIdleCount)
+	}
+	// SetMaxOpenConns lowers the idle limit to the cap, as database/sql
+	// does.
+	sp.max, sp.maxIdle, sp.lifetime, sp.idleTime = maxOpen, min(sp.maxIdle, maxOpen), lifetime, idleTime
+	sp.mu.Unlock()
+	sp.db.SetMaxOpenConns(poolUncapped)
+	sp.db.SetMaxIdleConns(0)
+}
+
+// changed reports a limit of the pool set while the processes run, which
+// database/sql then applies itself, deciding at random again.
+func (sp *sqlPool) changed() string {
+	maxOpen, maxIdleCount, _, _ := poolSettings(sp.db)
+	sp.mu.Lock()
+	enforced := sp.max > 0
+	sp.mu.Unlock()
+	switch {
+	case enforced && maxOpen != poolUncapped:
+		return "SetMaxOpenConns"
+	case enforced && maxIdleCount != -1:
+		return "SetMaxIdleConns"
+	case !enforced && maxOpen > 0:
+		return "SetMaxOpenConns"
+	}
+	return ""
+}
+
+// poolChanged refuses a run in which a process set the limits of a pool,
+// as database/sql would then make the waits detest makes, at random.
+func (r *run) poolChanged() *violation {
+	for _, sp := range r.s.sqlPools {
+		if what := sp.changed(); what != "" {
+			return &violation{kind: "fatal", err: fmt.Errorf("detest: %s was called on a pool of %s while the processes ran, which detest does not model: set the pool's limits in the declaration or a seed", what, sp.name)}
+		}
+	}
+	return nil
+}
+
+func (sp *sqlPool) dep() string { return fmt.Sprintf("pool:%d", sp.id) }
+
+// expired reports whether the session is past the pool's lifetime, or idle
+// past its idle time, which database/sql closes it for.
+func (sp *sqlPool) expired(c *sqlConn, now time.Time, idle bool) bool {
+	if sp.lifetime > 0 && !c.born.Add(sp.lifetime).After(now) {
+		return true
+	}
+	return idle && sp.idleTime > 0 && !c.returned.Add(sp.idleTime).After(now)
+}
+
+// takeLocked returns a session for a take: one handed over to the waiters,
+// when the taker waited, one idle, or a new one while the cap allows. A
+// taker that did not wait takes none handed over or reserved, as
+// database/sql gives those to the waiters it had.
+func (sp *sqlPool) takeLocked(waited bool) (*sqlConn, bool) {
+	if waited && len(sp.handed) > 0 {
+		c := sp.handed[len(sp.handed)-1]
+		sp.handed = sp.handed[:len(sp.handed)-1]
+		return c, true
+	}
+	if waited && sp.reserved > 0 {
+		sp.reserved--
+		return sp.newSessionLocked(), true
+	}
+	now := time.Now()
+	for len(sp.idle) > 0 {
+		c := sp.idle[len(sp.idle)-1]
+		sp.idle = sp.idle[:len(sp.idle)-1]
+		if sp.expired(c, now, true) {
+			delete(sp.open, c)
+			continue
+		}
+		return c, true
+	}
+	if len(sp.open)+sp.reserved < sp.max {
+		return sp.newSessionLocked(), true
+	}
+	return nil, false
+}
+
+func (sp *sqlPool) newSessionLocked() *sqlConn {
+	c := &sqlConn{db: sp.sdb, pool: sp.db, poolID: sp.id, cp: sp, born: time.Now()}
+	sp.open[c] = true
+	return c
+}
+
+// handOut prepares a session taken again, as database/sql's ResetSession
+// would before it hands out a connection it reuses.
+func handOut(c *sqlConn) *sqlConn {
+	if c.lostNow() {
+		c.resetSession()
+	}
+	c.lost = nil
+	return c
+}
+
+// connect is the driver's Connect: a take of a connection.
+func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
+	sp.mu.Lock()
+	enforced := sp.max > 0
+	if !enforced {
+		var c *sqlConn
+		if n := len(sp.idle); n > 0 {
+			// Sessions kept while the cap held, which database/sql would
+			// still have idle.
+			c = sp.idle[n-1]
+			sp.idle = sp.idle[:n-1]
+		} else {
+			c = sp.newSessionLocked()
+		}
+		sp.mu.Unlock()
+		return handOut(c), nil
+	}
+	sp.mu.Unlock()
+	p := sp.s.currentAs(func() string { return "connect to " + sp.name })
+	if p == nil {
+		// A seed, or the declaration, runs alone, so a take finding every
+		// session in use would wait forever.
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		c, ok := sp.takeLocked(false)
+		if !ok {
+			return nil, fmt.Errorf("detest: a connection of a pool of %s capped at %d (SetMaxOpenConns) was asked for outside any process while all of them were in use, which waits forever", sp.name, sp.max)
+		}
+		sp.held[c] = nil
+		return handOut(c), nil
+	}
+	if p.stale() {
+		return nil, errRunOver
+	}
+	waited := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(abortSentinel); !ok {
+				panic(rec)
+			}
+			// database/sql counted the connection as open before it asked
+			// the driver, and takes it back only from an error.
+			err = errRunOver
+		}
+		if waited {
+			sp.mu.Lock()
+			sp.leaveLocked(p)
+			sp.mu.Unlock()
+		}
+	}()
+	// A take is part of the step the process is in, which runs alone, so
+	// the order of the takes is the order the scheduler runs the steps in.
+	// A process woken outside detest runs on in the order the runtime woke
+	// it, so its take waits for the scheduler. A take of every step would
+	// do as well, but it multiplies the schedules of every test on a capped
+	// pool.
+	if p.syncing {
+		defer sp.s.leave()
+		p.yieldf("connect to %s", sp.name)
+	}
+	r := p.r
+	if r.over() {
+		return nil, errRunOver
+	}
+	r.depRecord(sp.dep(), true)
+	for {
+		sp.mu.Lock()
+		if c, ok := sp.takeLocked(waited); ok {
+			sp.held[c] = p
+			sp.mu.Unlock()
+			if waited {
+				r.note(p, "takes a connection of %s", sp.name)
+			}
+			return handOut(c), nil
+		}
+		if !waited {
+			waited = true
+			sp.waiters[p] = true
+			sp.waits++
+		}
+		holders := sp.holderNames()
+		sp.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if sp.block(p, ctx, holders) {
+			return nil, ctx.Err()
+		}
+		if r.over() {
+			return nil, errRunOver
+		}
+	}
+}
+
+// leaveLocked ends p's wait, and gives what was kept for the waiters back
+// to the pool when fewer of them are left.
+func (sp *sqlPool) leaveLocked(p *Proc) {
+	delete(sp.waiters, p)
+	for len(sp.handed) > len(sp.waiters) {
+		c := sp.handed[len(sp.handed)-1]
+		sp.handed = sp.handed[:len(sp.handed)-1]
+		sp.idleLocked(c, time.Now())
+	}
+	sp.reserved = min(sp.reserved, len(sp.waiters)-len(sp.handed))
+}
+
+// idleLocked keeps a session given back as idle, or closes it as
+// database/sql would with its idle connections full.
+func (sp *sqlPool) idleLocked(c *sqlConn, now time.Time) {
+	if len(sp.idle) < sp.maxIdle {
+		c.returned = now
+		sp.idle = append(sp.idle, c)
+		return
+	}
+	delete(sp.open, c)
+}
+
+func (sp *sqlPool) holderNames() string {
+	var names []string
+	for _, h := range sp.held {
+		names = append(names, procName(h))
+	}
+	slices.Sort(names) // the map's order would change the trace from run to run
+	return strings.Join(names, ", ")
+}
+
+// block waits for a session given back or closed, or for the context of
+// the take to end, which it reports. A context ending leaves the process
+// outside detest, as a canceled statement does, until it reports back.
+func (sp *sqlPool) block(p *Proc, ctx context.Context, holders string) (canceled bool) {
+	prev := p.stmtDone
+	p.stmtDone = ctx.Done()
+	defer func() {
+		p.stmtDone = prev
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		if _, ok := rec.(stmtCanceled); !ok {
+			panic(rec)
+		}
+		canceled = true
+		p.away.Store(awayOutside)
+		if !p.adopted {
+			p.r.outside.Add(1) // as parkOutside
+		}
+		p.r.postCancel(txCancel{p: p, pool: sp})
+	}()
+	what := fmt.Sprintf("a connection of %s, capped at %d (SetMaxOpenConns) and held by %s", sp.name, sp.max, holders)
+	r := p.r
+	r.depRecord("waits", true)
+	// A pool's deadlock is a cycle through every holder, as any one of them
+	// giving its connection back ends the wait. A context that can end
+	// breaks it as well, so such a wait is left to the progress check.
+	if ctx.Done() == nil {
+		hs := sp.holders(p)
+		cycle := len(hs) > 0 && len(hs) == sp.heldCount()
+		for _, h := range hs {
+			if h != p && !r.waitsFor(h, p) {
+				cycle = false
+				break
+			}
+		}
+		if cycle {
+			r.pending = &violation{kind: "progress", err: fmt.Errorf("process %s waits for %s, closing a cycle of waits that nothing can break", p.name, what)}
+		}
+	}
+	p.state = stateBlockedLock
+	p.waitLock = sp
+	r.note(p, "waits for %s", what)
+	p.send(procEvent{kind: evBlocked})
+	p.wait()
+	return false
+}
+
+// release is the driver's Close of a session taken: database/sql closes
+// every connection given back while detest enforces the cap.
+func (sp *sqlPool) release(c *sqlConn) {
+	sp.mu.Lock()
+	if _, held := sp.held[c]; !held || sp.max == 0 {
+		if sp.max == 0 {
+			delete(sp.open, c)
+		}
+		sp.mu.Unlock()
+		return
+	}
+	delete(sp.held, c)
+	now := time.Now()
+	switch {
+	case c.bad || sp.expired(c, now, false) || len(sp.open) > sp.max || (c.lostNow() && len(sp.idle) > 0):
+		// database/sql closes it rather than reuse it (see IsValid), and
+		// opens another for a process waiting.
+		delete(sp.open, c)
+		if len(sp.waiters) > len(sp.handed)+sp.reserved && len(sp.open)+sp.reserved < sp.max {
+			sp.reserved++
+		}
+	case len(sp.waiters) > len(sp.handed)+sp.reserved:
+		sp.handed = append(sp.handed, c)
+	default:
+		sp.idleLocked(c, now)
+	}
+	wake := len(sp.waiters) > 0
+	sp.mu.Unlock()
+	r := sp.s.live.Load()
+	if r == nil || r.over() {
+		return
+	}
+	r.depRecord(sp.dep(), true)
+	if wake {
+		// The scheduler wakes the waiters, as the goroutine giving the
+		// connection back may run alongside the process it runs.
+		r.postCancel(txCancel{pool: sp})
+	}
+}
+
+// heldCount counts the sessions held, by processes or outside them.
+func (sp *sqlPool) heldCount() int {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return len(sp.held)
+}
+
+func (sp *sqlPool) holders(*Proc) []*Proc {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	var out []*Proc
+	for _, h := range sp.held {
+		if h != nil {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// reset drops the waits of the ended run. Its processes unwound and gave
+// their sessions back, so a session still held is held by a *sql.Conn or a
+// transaction the code kept, as code outside any process holds one.
+func (sp *sqlPool) reset() {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	clear(sp.waiters)
+	sp.reserved = 0
+	now := time.Now()
+	for _, c := range sp.handed {
+		sp.idleLocked(c, now)
+	}
+	sp.handed = nil
+	for c := range sp.held {
+		sp.held[c] = nil
+	}
+}
+
+// crash closes the sessions p held, as the connections of a pod that dies
+// close, and ends its wait.
+func (sp *sqlPool) crash(p *Proc) bool {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	freed := false
+	for c, h := range sp.held {
+		if h == p {
+			delete(sp.held, c)
+			delete(sp.open, c)
+			freed = true
+		}
+	}
+	if sp.waiters[p] {
+		sp.leaveLocked(p)
+	}
+	return freed
+}

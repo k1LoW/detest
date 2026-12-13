@@ -2,12 +2,16 @@ package detest
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/k1LoW/detest/db/mysql"
 	"github.com/k1LoW/detest/db/postgres"
 )
 
@@ -39,12 +43,46 @@ func incrementersModel(n, limit int, choose bool) func(t *testing.T, s *Sim) {
 	}
 }
 
-const poolWaitersRefusal = "which detest cannot choose or replay"
+// poolOutcome is what an exploration of a model ended in, for comparing
+// explorations of the same model.
+func poolOutcome(res *result) string {
+	switch {
+	case res.Fatal != nil:
+		return "fatal: " + res.Fatal.Error()
+	case res.Violated:
+		return fmt.Sprintf("%s violation after %d runs at %q: %v", res.Kind, res.Runs, res.Schedule, res.Err)
+	}
+	return fmt.Sprintf("complete=%v after %d runs", res.Complete, res.Runs)
+}
 
-// database/sql hands a returned connection to a random one of the processes
-// waiting for it, so two waiting at once is refused rather than explored as
-// whichever order the runtime drew.
-func TestPoolRefusesASecondWaiter(t *testing.T) {
+// wantSameExploration explores the model several times and wants each to
+// end alike, with nothing refused. The runtime orders the goroutines of a
+// step differently from one exploration to the next, and none of that may
+// show.
+func wantSameExploration(t *testing.T, model func(t *testing.T, s *Sim), opts []Option) *result {
+	t.Helper()
+	var first *result
+	for range 10 {
+		res, _ := exploreBubble(t, model, opts, nil, 0)
+		if res.Fatal != nil {
+			t.Fatalf("got %s", poolOutcome(res))
+		}
+		if first == nil {
+			first = res
+			continue
+		}
+		if poolOutcome(res) != poolOutcome(first) {
+			t.Fatalf("one exploration got %s, another %s", poolOutcome(first), poolOutcome(res))
+		}
+	}
+	return first
+}
+
+// database/sql hands a connection given back to a random one of its
+// waiters. detest makes the waits itself, so which waiter gets it is a
+// choice the scheduler explores and a replay repeats, and a data choice
+// after the wait finds the same operations before it each time.
+func TestPoolChoosesWhichWaiterGetsAConnection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
@@ -57,16 +95,16 @@ func TestPoolRefusesASecondWaiter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			res, _ := exploreBubble(t, incrementersModel(3, 1, tc.choose), tc.opts, nil, 0)
-			if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-				t.Fatalf("got %v, %s", res.Fatal, res.report())
+			res := wantSameExploration(t, incrementersModel(3, 1, tc.choose), tc.opts)
+			if !res.Complete || res.Violated {
+				t.Fatalf("got %s", res.report())
 			}
 		})
 	}
 }
 
 // With at most one process waiting at a time, the pool hands the connection
-// to that one, and the exploration goes on.
+// to that one.
 func TestPoolKeepsASingleWaiter(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -87,12 +125,11 @@ func TestPoolKeepsASingleWaiter(t *testing.T) {
 }
 
 // A *sql.Conn given back after a sleep reaches the pool without a yield
-// point, while two processes that woke at earlier instants wait for it, so
-// the refusal is taken when the connection goes back rather than when the
-// scheduler next looks.
-func TestPoolRefusesAGiveBackWithoutAYieldPoint(t *testing.T) {
+// point while two processes that woke at earlier instants wait for it, and
+// the scheduler chooses which of them gets it.
+func TestPoolExploresAGiveBackWithoutAYieldPoint(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -115,18 +152,15 @@ func TestPoolRefusesAGiveBackWithoutAYieldPoint(t *testing.T) {
 				return err
 			})
 		}
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
-// Goroutines a process starts in one step ask for a connection in the order
-// the runtime runs them, so the one that takes the connection the rows gave
-// back and the one left waiting are the runtime's choice.
-func TestPoolRefusesGoroutinesRacingForAConnection(t *testing.T) {
+// Goroutines a process starts in one step take their connections when the
+// scheduler runs them, so which of them gets the connection the rows gave
+// back is explored rather than left to the runtime.
+func TestPoolExploresGoroutinesRacingForAConnection(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE jobs (id int PRIMARY KEY, done int)`)
@@ -150,15 +184,12 @@ func TestPoolRefusesGoroutinesRacingForAConnection(t *testing.T) {
 			wg.Wait()
 			return nil
 		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
 // Processes that each hold a connection and ask the pool for another wait
-// at once, but no connection is ever given back, so nothing is drawn at
-// random and the deadlock is reported.
+// at once, and no connection is ever given back, so the deadlock is
+// reported.
 func TestPoolReportsExhaustionAsAProgressViolation(t *testing.T) {
 	t.Parallel()
 	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
@@ -189,8 +220,7 @@ func TestPoolReportsExhaustionAsAProgressViolation(t *testing.T) {
 }
 
 // A process that began to wait at an earlier instant than the one at which
-// the connection is given back is its only waiter, so the hand-out is no
-// choice of the runtime and the exploration goes on.
+// the connection is given back gets it.
 func TestPoolKeepsAWaiterOfAnEarlierInstant(t *testing.T) {
 	t.Parallel()
 	res, _ := explore(t, func(t *testing.T, s *Sim) {
@@ -225,12 +255,12 @@ func TestPoolKeepsAWaiterOfAnEarlierInstant(t *testing.T) {
 	}
 }
 
-// Two processes that timers wake together race for the pool's free
-// connection, and the one that took it may reach the driver only after the
-// other began to wait.
-func TestPoolRefusesProcessesWokenTogether(t *testing.T) {
+// Two processes that timers wake together reach the pool in the order the
+// runtime woke them, so each takes its connection at a yield point, where
+// the scheduler orders them.
+func TestPoolExploresProcessesWokenTogether(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -242,18 +272,14 @@ func TestPoolRefusesProcessesWokenTogether(t *testing.T) {
 				return err
 			})
 		}
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
-// The process that won the race for the connection holds it across a
-// sleep before its first statement, so the scheduler looks again only at a
-// later instant, which tells nothing about when the other began to wait.
-func TestPoolRefusesAWinnerThatSleepsBeforeItsStatement(t *testing.T) {
+// The process that took the connection holds it across a sleep before its
+// first statement while the other waits.
+func TestPoolExploresAWinnerThatSleepsBeforeItsStatement(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -271,18 +297,14 @@ func TestPoolRefusesAWinnerThatSleepsBeforeItsStatement(t *testing.T) {
 				return err
 			})
 		}
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
-// The process that won the race for pool a's connection then waits for
-// pool b, which a holder gives back later, so it is no deadlock of pool a
-// and the race for a is refused.
-func TestPoolRefusesARaceWhoseWinnerWaitsForAnotherPool(t *testing.T) {
+// The process that took pool a's connection then waits for pool b, which a
+// holder gives back later.
+func TestPoolExploresARaceWhoseWinnerWaitsForAnotherPool(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		dbA, _ := s.DB("a", postgres.New())
 		dbB, _ := s.DB("b", postgres.New())
 		dbA.SetMaxOpenConns(1)
@@ -316,16 +338,13 @@ func TestPoolRefusesARaceWhoseWinnerWaitsForAnotherPool(t *testing.T) {
 				return err
 			})
 		}
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
-// Under EagerStart a refused race still starts the exploration over
-// without it first, since an eager start can make a process wait that a
-// lazy one would not.
-func TestPoolRefusalStartsOverWithoutEagerStart(t *testing.T) {
+// Under EagerStart a wait for a connection starts the exploration over
+// without it, since an eager start can make a process wait that a lazy one
+// would not.
+func TestPoolWaitStartsOverWithoutEagerStart(t *testing.T) {
 	t.Parallel()
 	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
@@ -346,12 +365,11 @@ func TestPoolRefusalStartsOverWithoutEagerStart(t *testing.T) {
 	}
 }
 
-// The process that won the race asks the same pool for a second connection
-// with a deadline, so its wait ends and it goes on with the connection it
-// won. Its wait is its own, but the other's wait after the take is not.
-func TestPoolRefusesARaceWhoseWinnerWaitsForItsOwnPool(t *testing.T) {
+// The process that took the connection asks the same pool for a second one
+// with a deadline, so its wait ends and it goes on with the one it took.
+func TestPoolExploresARaceWhoseWinnerWaitsForItsOwnPool(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -371,15 +389,11 @@ func TestPoolRefusesARaceWhoseWinnerWaitsForItsOwnPool(t *testing.T) {
 				return err
 			})
 		}
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
 // A process that gives its connection back to the one waiting and then
-// asks the pool for another waits after the move of its own, which decides
-// nothing at random, so the exploration goes on.
+// asks the pool for another waits behind that one.
 func TestPoolKeepsAGiverThatWaitsAgain(t *testing.T) {
 	t.Parallel()
 	res, _ := explore(t, func(t *testing.T, s *Sim) {
@@ -410,9 +424,8 @@ func TestPoolKeepsAGiverThatWaitsAgain(t *testing.T) {
 	}
 }
 
-// A connection given back past SetConnMaxLifetime is closed, and
-// database/sql's own goroutine opens the one it hands to the single
-// waiter, which is no race either.
+// A connection given back past SetConnMaxLifetime is closed, and the
+// waiter gets a new one in its place, as database/sql opens one for it.
 func TestPoolKeepsAWaiterOfAReplacedConnection(t *testing.T) {
 	t.Parallel()
 	res, _ := explore(t, func(t *testing.T, s *Sim) {
@@ -484,11 +497,11 @@ func TestPoolReportsHoldersWaitingForEachOtherAsAProgressViolation(t *testing.T)
 }
 
 // Two connections come back at one instant while one process waits, so one
-// of them goes idle. Two processes that a timer wakes later race for it,
-// and the one that took it is recorded although a giver counted a waiter.
-func TestPoolRefusesARaceForAConnectionLeftIdleByTwoGivers(t *testing.T) {
+// of them goes idle, and two processes that a timer wakes later both ask
+// for it.
+func TestPoolExploresARaceForAConnectionLeftIdleByTwoGivers(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(2)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -523,54 +536,12 @@ func TestPoolRefusesARaceForAConnectionLeftIdleByTwoGivers(t *testing.T) {
 				return err
 			})
 		}
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
-// Two goroutines each ping the pool, one after the other, and then race for
-// its connection. The one that lost took and gave back a connection in the
-// step, but holds none and handed none to a waiter, so its wait is the
-// race's.
-func TestPoolRefusesARaceAfterPings(t *testing.T) {
-	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
-		db, _ := s.DB("app", postgres.New())
-		db.SetMaxOpenConns(1)
-		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
-		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
-		s.Manual("worker", 1, func(p *Proc) error {
-			var mu sync.Mutex
-			var pinged, done sync.WaitGroup
-			pinged.Add(2)
-			for range 2 {
-				done.Go(func() {
-					mu.Lock()
-					_ = db.PingContext(p.Context())
-					mu.Unlock()
-					pinged.Done()
-					pinged.Wait()
-					conn, err := db.Conn(p.Context())
-					if err != nil {
-						return
-					}
-					defer func() { _ = conn.Close() }()
-					_, _ = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
-				})
-			}
-			done.Wait()
-			return nil
-		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
-}
-
-// SetMaxOpenConns(0) lifts the cap but keeps the processes already
-// waiting, and the connection given back next still goes to a random one.
-func TestPoolRefusesAGiveBackAfterTheCapIsLifted(t *testing.T) {
+// A cap set or lifted while the processes run would leave the waits to
+// database/sql again, so the run is refused.
+func TestPoolRefusesLimitsSetWhileProcessesRun(t *testing.T) {
 	t.Parallel()
 	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
@@ -597,18 +568,17 @@ func TestPoolRefusesAGiveBackAfterTheCapIsLifted(t *testing.T) {
 			})
 		}
 	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "while the processes ran") {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
 	}
 }
 
-// Two goroutines each take a connection of a pool of three and race for
-// the third, and both then wait for one more with a deadline. Their waits
-// are let stand as a deadlock, but when the deadlines end them the winner
-// of the race goes on, so the race is refused then.
-func TestPoolRefusesARaceOfHoldersOnceTheirWaitsEnd(t *testing.T) {
+// Two goroutines each take a connection of a pool of three and ask for the
+// third, and both then wait for one more with a deadline, which ends the
+// waits.
+func TestPoolExploresHoldersWhoseWaitsEnd(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(3)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -640,10 +610,7 @@ func TestPoolRefusesARaceOfHoldersOnceTheirWaitsEnd(t *testing.T) {
 			done.Wait()
 			return nil
 		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
 // A process gives back a connection it took in an earlier step, takes one
@@ -680,8 +647,8 @@ func TestPoolReportsAHolderAcrossStepsAsAProgressViolation(t *testing.T) {
 }
 
 // A process that holds the pool's connection and asks for another with a
-// deadline raced nobody, so it goes on with the connection it holds once
-// the deadline ends its wait.
+// deadline goes on with the connection it holds once the deadline ends its
+// wait.
 func TestPoolKeepsAHolderWhoseWaitEndsOnADeadline(t *testing.T) {
 	t.Parallel()
 	res, _ := explore(t, func(t *testing.T, s *Sim) {
@@ -708,12 +675,10 @@ func TestPoolKeepsAHolderWhoseWaitEndsOnADeadline(t *testing.T) {
 }
 
 // A process hands its connection to the one waiting, which gives it back
-// idle once done. The hand-out ended there, so when the giver later races
-// another process for the idle connection and waits, its wait is the
-// race's.
-func TestPoolRefusesARaceAfterAHandOutEnded(t *testing.T) {
+// idle once done, and the giver later asks for it with another process.
+func TestPoolExploresAGiverAfterItsHandOutEnded(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -745,19 +710,15 @@ func TestPoolRefusesARaceAfterAHandOutEnded(t *testing.T) {
 			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
 			return err
 		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
 // A process gives one connection back to the one waiting and another back
-// idle, and then races a process a timer woke with it for the idle one.
-// Its later move ends the hand-out it expected, so a take of the first
-// connection after that does not let its wait stand.
-func TestPoolRefusesARaceAfterTheGiverMovedAgain(t *testing.T) {
+// idle, and then asks for the idle one with a process a timer woke with
+// it.
+func TestPoolExploresAGiverThatMovedAgain(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(2)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -790,16 +751,12 @@ func TestPoolRefusesARaceAfterTheGiverMovedAgain(t *testing.T) {
 			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
 			return err
 		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
-// database/sql's own goroutine opens the connection that replaces one past
-// SetConnMaxLifetime and hands it to the single waiter, which then asks the
-// pool for another while it holds it. That is the pool's deadlock, so it is
-// reported as one, although no ResetSession told who took the connection.
+// The waiter gets a new connection in place of one past
+// SetConnMaxLifetime, and asks the pool for another while it holds it.
+// That is the pool's deadlock, so it is reported as one.
 func TestPoolReportsAHolderOfAReplacedConnectionAsAProgressViolation(t *testing.T) {
 	t.Parallel()
 	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
@@ -836,10 +793,8 @@ func TestPoolReportsAHolderOfAReplacedConnectionAsAProgressViolation(t *testing.
 }
 
 // A process gives back a connection past SetConnMaxLifetime while another
-// waits, which database/sql closes and replaces for the waiter, and once
-// the waiter has it asks for another. The waiter got the replacement in place of the one
-// given back, so the giver waits behind it alone and the exploration goes
-// on.
+// waits, which is closed and replaced for the waiter, and then asks for
+// another, which it waits for behind the waiter.
 func TestPoolKeepsAGiverThatWaitsAgainAfterAReplacement(t *testing.T) {
 	t.Parallel()
 	res, _ := explore(t, func(t *testing.T, s *Sim) {
@@ -880,12 +835,11 @@ func TestPoolKeepsAGiverThatWaitsAgainAfterAReplacement(t *testing.T) {
 }
 
 // A process hands one connection to the one waiting, which keeps it, and
-// later waits behind another process that took the pool's other connection
-// free. Its wait is behind that take, not behind its hand-out, so it is
-// refused as a wait after another took a free connection.
-func TestPoolRefusesAGiverWaitingBehindAnotherTake(t *testing.T) {
+// later waits behind another process that took the pool's other
+// connection.
+func TestPoolExploresAGiverWaitingBehindAnotherTake(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(2)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -931,20 +885,15 @@ func TestPoolRefusesAGiverWaitingBehindAnotherTake(t *testing.T) {
 			_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
 			return err
 		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
 // A process hands one connection to the one waiting, which keeps it, while
 // another gives the pool's other connection back idle and sleeps, and the
-// giver and a third process woken with it race for that connection. The
-// giver's wait may be behind the third's take rather than its hand-out, so
-// the run is refused once the wait ends.
-func TestPoolRefusesAGiverRacingInTheStepOfItsHandOut(t *testing.T) {
+// giver and a third process woken with it ask for that connection.
+func TestPoolExploresAGiverAskingInTheStepOfItsHandOut(t *testing.T) {
 	t.Parallel()
-	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
 		db.SetMaxOpenConns(2)
 		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
@@ -998,16 +947,11 @@ func TestPoolRefusesAGiverRacingInTheStepOfItsHandOut(t *testing.T) {
 			_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
 			return err
 		})
-	}, []Option{EagerStart(false)}, nil, 0)
-	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), poolWaitersRefusal) {
-		t.Fatalf("got %v, %s", res.Fatal, res.report())
-	}
+	}, []Option{EagerStart(false)})
 }
 
 // A process waits for the pool's connection, is handed it, gives it back
-// idle after a Ping and takes it again for its statement, all at the
-// instant of the hand-out. It waited before the give-back and its later
-// take is free with none waiting, so the exploration goes on.
+// idle after a Ping and takes it again for its statement.
 func TestPoolKeepsAWaiterThatPingsAfterItsHandOut(t *testing.T) {
 	t.Parallel()
 	res, _ := explore(t, func(t *testing.T, s *Sim) {
@@ -1037,5 +981,450 @@ func TestPoolKeepsAWaiterThatPingsAfterItsHandOut(t *testing.T) {
 	}, []Option{EagerStart(false)})
 	if res.Fatal != nil || !res.Complete {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A process holds the only connection and a goroutine it starts asks the
+// pool for another: the pool's deadlock, whether or not a statement ran on
+// the held connection first, and whether the process took the connection
+// itself or a goroutine took it and handed it over.
+func TestPoolReportsAHolderAndItsGoroutineAsAProgressViolation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		body func(db *sql.DB, p *Proc) error
+	}{
+		{"a statement first", func(db *sql.DB, p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			var wg sync.WaitGroup
+			wg.Go(func() { _, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`) })
+			wg.Wait()
+			return nil
+		}},
+		{"the goroutine in the step of the take", func(db *sql.DB, p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			var wg sync.WaitGroup
+			wg.Go(func() { _, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`) })
+			wg.Wait()
+			return nil
+		}},
+		{"taken by a goroutine", func(db *sql.DB, p *Proc) error {
+			ch := make(chan *sql.Conn, 1)
+			go func() {
+				conn, _ := db.Conn(p.Context())
+				ch <- conn
+			}()
+			if conn := <-ch; conn != nil {
+				defer func() { _ = conn.Close() }()
+			}
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := wantSameExploration(t, func(t *testing.T, s *Sim) {
+				db, _ := s.DB("app", postgres.New())
+				db.SetMaxOpenConns(1)
+				mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+				s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+				s.Manual("a", 1, func(p *Proc) error { return tc.body(db, p) })
+			}, []Option{EagerStart(false)})
+			if !res.Violated || res.Kind != "progress" {
+				t.Fatalf("got %s", poolOutcome(res))
+			}
+		})
+	}
+}
+
+// A process holds one connection of a pool of two, and it and a goroutine
+// it starts each take another and then ask for a third. Whichever got the
+// second, both end up waiting with nothing given back.
+func TestPoolReportsARaceOfHoldersAsAProgressViolation(t *testing.T) {
+	t.Parallel()
+	res := wantSameExploration(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("a", 1, func(p *Proc) error {
+			first, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = first.Close() }()
+			if _, err := first.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				if conn, err := db.Conn(p.Context()); err == nil {
+					defer func() { _ = conn.Close() }()
+				}
+				_, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			})
+			runtime.Gosched()
+			if conn, err := db.Conn(p.Context()); err == nil {
+				defer func() { _ = conn.Close() }()
+			}
+			_, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			wg.Wait()
+			return nil
+		})
+	}, []Option{EagerStart(false)})
+	if !res.Violated || res.Kind != "progress" {
+		t.Fatalf("got %s", poolOutcome(res))
+	}
+}
+
+// A process gives its connection back to the one waiting in a Ping, which
+// gives it back at once, and asks for it again. A health check next to a
+// worker is the same shape.
+func TestPoolExploresAGiverWhoseWaiterPings(t *testing.T) {
+	t.Parallel()
+	for _, gosched := range []bool{false, true} {
+		wantSameExploration(t, func(t *testing.T, s *Sim) {
+			db, _ := s.DB("app", postgres.New())
+			db.SetMaxOpenConns(1)
+			mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+			s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+			s.Manual("g", 1, func(p *Proc) error {
+				for range 2 {
+					tx, err := db.BeginTx(p.Context(), nil)
+					if err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+						_ = tx.Rollback()
+						return err
+					}
+					if err := tx.Commit(); err != nil {
+						return err
+					}
+					if gosched {
+						runtime.Gosched()
+					}
+				}
+				return nil
+			})
+			s.Manual("w", 1, func(p *Proc) error { return db.PingContext(p.Context()) })
+		}, []Option{EagerStart(false)})
+	}
+}
+
+// Taking a connection of another pool between a hand-out and the next ask
+// changes nothing about the first pool.
+func TestPoolExploresAGiverThatTouchesAnotherPool(t *testing.T) {
+	t.Parallel()
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
+		adb, _ := s.DB("app", postgres.New())
+		adb.SetMaxOpenConns(1)
+		bdb, _ := s.DB("audit", postgres.New())
+		bdb.SetMaxOpenConns(10)
+		mustExec(t, adb, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, adb, `INSERT INTO c VALUES (1, 0)`) })
+		for _, name := range []string{"a", "b"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				if _, err := adb.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+					return err
+				}
+				if err := bdb.PingContext(p.Context()); err != nil {
+					return err
+				}
+				_, err := adb.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}
+	}, []Option{EagerStart(false)})
+}
+
+// A process holding a transaction's connection reads and writes through
+// the pool beside it, on a pool of two, while another runs one statement.
+func TestPoolExploresAHolderUsingThePoolBesideIt(t *testing.T) {
+	t.Parallel()
+	res := wantSameExploration(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0), (2, 0), (3, 0)`) })
+		s.Manual("h", 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			var n int
+			if err := db.QueryRowContext(p.Context(), `SELECT n FROM c WHERE id = 2`).Scan(&n); err != nil {
+				return err
+			}
+			if _, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 2`); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 3`)
+			return err
+		})
+	}, []Option{EagerStart(false)})
+	if !res.Complete || res.Violated {
+		t.Fatalf("got %s", poolOutcome(res))
+	}
+}
+
+// A wait for a connection ends with its context, as database/sql's does:
+// a process alone that holds the connection and pings with a deadline
+// after a sleep, a waiter that gives up before the connection comes back,
+// and processes that each hold one and ask for another with the deadline
+// of a request handler.
+func TestPoolEndsAWaitWithItsContext(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T, s *Sim, limit int) *sql.DB {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(limit)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (0, 0), (1, 0)`) })
+		return db
+	}
+	for _, tc := range []struct {
+		name  string
+		model func(t *testing.T, s *Sim)
+	}{
+		{"a holder after a sleep", func(t *testing.T, s *Sim) {
+			db := setup(t, s, 1)
+			s.Manual("a", 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				conn, err := db.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				defer func() { _ = conn.Close() }()
+				ctx, cancel := context.WithTimeout(p.Context(), time.Millisecond)
+				defer cancel()
+				if err := db.PingContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					return fmt.Errorf("the ping ended with %w", err)
+				}
+				_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+				return err
+			})
+		}},
+		{"a waiter that gives up", func(t *testing.T, s *Sim) {
+			db := setup(t, s, 1)
+			s.Manual("holder", 1, func(p *Proc) error {
+				conn, err := db.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+					return err
+				}
+				time.Sleep(3 * time.Millisecond)
+				_ = conn.Close()
+				var wg sync.WaitGroup
+				wg.Go(func() { _, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`) })
+				wg.Wait()
+				return nil
+			})
+			s.Manual("x", 1, func(p *Proc) error {
+				time.Sleep(time.Millisecond)
+				ctx, cancel := context.WithTimeout(p.Context(), time.Millisecond)
+				defer cancel()
+				_, _ = db.ExecContext(ctx, `UPDATE c SET n = n + 1 WHERE id = 1`)
+				time.Sleep(10 * time.Millisecond)
+				return nil
+			})
+		}},
+		{"handlers holding one and asking for another", func(t *testing.T, s *Sim) {
+			db := setup(t, s, 2)
+			for i, name := range []string{"a", "b"} {
+				s.Manual(name, 1, func(p *Proc) error {
+					ctx, cancel := context.WithTimeout(p.Context(), 5*time.Second)
+					defer cancel()
+					tx, err := db.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback() }()
+					if _, err := tx.ExecContext(ctx, `UPDATE c SET n = n + 1 WHERE id = $1`, i); err != nil {
+						return err
+					}
+					if _, err := db.ExecContext(ctx, `UPDATE c SET n = n + 1 WHERE id = $1`, 1-i); err != nil {
+						return nil // the handler answers 503
+					}
+					return tx.Commit()
+				})
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := wantSameExploration(t, tc.model, []Option{EagerStart(false)})
+			if !res.Complete || res.Violated {
+				t.Fatalf("got %s", poolOutcome(res))
+			}
+		})
+	}
+}
+
+// A process reads rows, starts a goroutine that writes through the pool,
+// lets the rows end, which gives the only connection back, and writes
+// itself. Which of the two writes last is explored, so the order that
+// breaks the invariant is found in every exploration.
+func TestPoolFindsTheOrderOfAGiverAndItsGoroutine(t *testing.T) {
+	t.Parallel()
+	for _, yields := range []int{0, 100} {
+		res := wantSameExploration(t, func(t *testing.T, s *Sim) {
+			db, st := s.DB("app", postgres.New())
+			db.SetMaxOpenConns(1)
+			mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+			s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+			s.Manual("worker", 1, func(p *Proc) error {
+				rows, err := db.QueryContext(p.Context(), `SELECT id FROM c ORDER BY id`)
+				if err != nil {
+					return err
+				}
+				var wg sync.WaitGroup
+				wg.Go(func() { _, _ = db.ExecContext(p.Context(), `UPDATE c SET n = 1 WHERE id = 1`) })
+				for range yields {
+					runtime.Gosched()
+				}
+				for rows.Next() {
+				}
+				_ = rows.Close()
+				_, err = db.ExecContext(p.Context(), `UPDATE c SET n = 2 WHERE id = 1`)
+				wg.Wait()
+				return err
+			})
+			s.AtQuiescence(func(state *State) error {
+				row, _ := state.Row(st, "c", 1)
+				if n := row.Int64("n"); n != 2 {
+					return fmt.Errorf("the goroutine wrote last: n = %d", n)
+				}
+				return nil
+			})
+		}, []Option{EagerStart(false)})
+		if !res.Violated {
+			t.Fatalf("yields=%d: got %s", yields, poolOutcome(res))
+		}
+	}
+}
+
+// Two processes a timer wakes together: one gives its connection back and
+// writes, the other writes. The violation found is replayed alike, which
+// the runtime's order of waking them does not change.
+func TestPoolReplaysTheOrderOfProcessesWokenTogether(t *testing.T) {
+	t.Parallel()
+	model := func(t *testing.T, s *Sim) {
+		db, st := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("holder", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(p.Context(), `UPDATE c SET n = 5 WHERE id = 1`); err != nil {
+				return err
+			}
+			time.Sleep(time.Millisecond)
+			_ = conn.Close()
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = 2 WHERE id = 1`)
+			return err
+		})
+		s.Manual("x", 1, func(p *Proc) error {
+			time.Sleep(time.Millisecond)
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = 1 WHERE id = 1`)
+			return err
+		})
+		s.AtQuiescence(func(state *State) error {
+			row, _ := state.Row(st, "c", 1)
+			if n := row.Int64("n"); n == 2 {
+				return fmt.Errorf("the holder wrote last: n = %d", n)
+			}
+			return nil
+		})
+	}
+	found := wantSameExploration(t, model, []Option{EagerStart(false)})
+	if !found.Violated {
+		t.Fatalf("got %s", poolOutcome(found))
+	}
+	for range 20 {
+		res, _ := exploreBubble(t, model, []Option{EagerStart(false), Replay(found.Schedule)}, nil, 0)
+		if !res.Violated || res.Err.Error() != found.Err.Error() {
+			t.Fatalf("the replay of %q got %s", found.Schedule, poolOutcome(res))
+		}
+	}
+}
+
+// Goroutines of one process each ping a pool of one connection, which they
+// take one after the other in the order the scheduler runs them.
+func TestPoolExploresGoroutinesPinging(t *testing.T) {
+	t.Parallel()
+	wantSameExploration(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		s.Manual("a", 1, func(p *Proc) error {
+			var wg sync.WaitGroup
+			for range 2 {
+				wg.Go(func() { _ = db.PingContext(p.Context()) })
+			}
+			wg.Wait()
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)})
+}
+
+// The waiter gets the connection given back, with its session: MySQL's
+// LAST_INSERT_ID() reads what the process before it inserted.
+func TestPoolHandsTheWaiterTheSessionGivenBack(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	seen := map[int64]bool{}
+	res := wantSameExploration(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysql.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int AUTO_INCREMENT PRIMARY KEY, n int)`)
+		s.Manual("writer", 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(p.Context(), `INSERT INTO c (n) VALUES (1)`); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
+		s.Manual("reader", 1, func(p *Proc) error {
+			var id int64
+			if err := db.QueryRowContext(p.Context(), `SELECT LAST_INSERT_ID()`).Scan(&id); err != nil {
+				return err
+			}
+			mu.Lock()
+			seen[id] = true
+			mu.Unlock()
+			return nil
+		})
+	}, []Option{EagerStart(false)})
+	if !res.Complete || res.Violated || !seen[1] {
+		t.Fatalf("got %s, LAST_INSERT_ID() read %v", poolOutcome(res), seen)
 	}
 }

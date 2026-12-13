@@ -49,9 +49,9 @@ Replaying the same choices produced different operations. Look for:
 - goroutines the code starts that sleep before their first call into detest and outlive the run that started them;
 - Go state shared across workers (with `Workers(n)`, the declaration function runs once per worker; avoid package-level state).
 
-## `... a pool capped at N (SetMaxOpenConns) ... which detest cannot choose or replay`
+## `SetMaxOpenConns was called on a pool of ... while the processes ran`
 
-The Go runtime rather than detest decided which process got a connection of a pool capped with `SetMaxOpenConns`. Either a connection went back to the pool while two processes waited for it, and database/sql hands it to a random one of them, or a process began to wait after another gave a connection back or took a free one, before either reached a yield point, such as goroutines a process starts for the rows it read, or processes that timers wake together. The message also names a process that waited after goroutines running alongside it raced for a connection, when a process holding a connection, or one that just handed its connection to the process waiting, waited for another while other goroutines moved, and its wait ended, or a process that stopped waiting before database/sql handed it the connection it opened for it. The cap is usually copied from production. Raise it in the test until no process waits for a connection of the pool. Processes that each hold a connection and wait for another, with none ever given back, are not this error but a progress violation, the pool's deadlock, which raising the cap only hides.
+A process changed the limits of a `database/sql` pool (`SetMaxOpenConns`, `SetMaxIdleConns`) while the run was under way. detest enforces a pool's cap itself, so that which waiting process gets a connection is a scheduler choice, and a limit changed mid-run would leave the waits to database/sql, which picks the waiter at random. Set the limits in the declaration function or in a seed.
 
 ## `waits for ... held by its own open transaction`
 
