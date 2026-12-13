@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -570,6 +571,74 @@ func TestPoolRefusesLimitsSetWhileProcessesRun(t *testing.T) {
 	}, []Option{EagerStart(false)}, nil, 0)
 	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "while the processes ran") {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// SetMaxIdleConns(0) stores the same limit for every value of zero or
+// less, so a process setting it while the processes run is refused as well.
+func TestPoolRefusesNoIdleSetWhileProcessesRun(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Manual("worker", 1, func(p *Proc) error {
+			db.SetMaxIdleConns(0)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO c VALUES (1, 0)`)
+			return err
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "SetMaxIdleConns was called") {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// A capped pool reuses a session when database/sql would: its lifetime
+// ends only once it is past, and its idle time only when the pool's cleaner
+// runs, at least a second after the session went idle. LAST_INSERT_ID() of
+// the second statement tells whether it ran on the first one's session, on
+// a pool left to database/sql and on one detest enforces the cap of, which
+// the process never reaches.
+func TestPoolReusesASessionAsDatabaseSQLDoes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		set   func(db *sql.DB)
+		sleep time.Duration
+		want  int64
+	}{
+		{"idle past its idle time before the cleaner runs", func(db *sql.DB) { db.SetConnMaxIdleTime(time.Millisecond) }, 5 * time.Millisecond, 1},
+		{"idle past its idle time when the cleaner ran", func(db *sql.DB) { db.SetConnMaxIdleTime(time.Millisecond) }, 2 * time.Second, 0},
+		{"at the end of its lifetime", func(db *sql.DB) { db.SetConnMaxLifetime(time.Hour) }, time.Hour, 1},
+		{"past its lifetime", func(db *sql.DB) { db.SetConnMaxLifetime(time.Hour) }, time.Hour + time.Nanosecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, limit := range []int{0, 1} {
+				var got []int64
+				res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+					db, _ := s.DB("app", mysql.New())
+					db.SetMaxOpenConns(limit)
+					tc.set(db)
+					mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY AUTO_INCREMENT, n int)`)
+					s.Manual("a", 1, func(p *Proc) error {
+						if _, err := db.ExecContext(p.Context(), `INSERT INTO c (n) VALUES (1)`); err != nil {
+							return err
+						}
+						time.Sleep(tc.sleep)
+						var id int64
+						if err := db.QueryRowContext(p.Context(), `SELECT LAST_INSERT_ID()`).Scan(&id); err != nil {
+							return err
+						}
+						got = append(got, id)
+						return nil
+					})
+				}, []Option{EagerStart(false)}, nil, 0)
+				if res.Fatal != nil || res.Violated || !slices.Equal(got, []int64{tc.want}) {
+					t.Fatalf("capped at %d: got %v, want [%d]: %s", limit, got, tc.want, res.report())
+				}
+			}
+		})
 	}
 }
 

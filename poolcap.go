@@ -75,6 +75,11 @@ type sqlPool struct {
 	// the takes of the run, which number the sessions it applies them by.
 	back  []*sqlConn
 	takes int64
+	// cleaning and cleanAt are database/sql's connectionCleaner, which closes
+	// the idle connections past their idle time or lifetime on a timer of
+	// its own, and when it next runs (see cleanLocked).
+	cleaning bool
+	cleanAt  time.Time
 }
 
 // handoff is a session given back while processes waited. It goes to one
@@ -87,6 +92,23 @@ type handoff struct {
 
 func newSQLPool(db *DB, sqlDB *sql.DB, id int) *sqlPool {
 	return &sqlPool{s: db.s, sdb: db, db: sqlDB, id: id, name: db.name, open: map[*sqlConn]bool{}, held: map[*sqlConn]*Proc{}, waiters: map[*Proc]int64{}}
+}
+
+// poolNoIdle is the idle limit detest leaves database/sql with. Any value
+// below zero keeps no connection idle, and SetMaxIdleConns stores -1 for
+// every limit of zero or less, so a process setting one is told apart.
+const poolNoIdle = -2
+
+// keepNoIdle makes database/sql close every connection given back, so that
+// each take reaches the driver.
+func keepNoIdle(db *sql.DB) {
+	db.SetMaxIdleConns(0) // closes the connections idle now
+	v := reflect.ValueOf(db).Elem()
+	mu, idle := v.FieldByName("mu"), v.FieldByName("maxIdleCount")
+	lock := (*sync.Mutex)(unsafe.Pointer(mu.UnsafeAddr()))
+	lock.Lock()
+	defer lock.Unlock()
+	*(*int)(unsafe.Pointer(idle.UnsafeAddr())) = poolNoIdle
 }
 
 // poolSettings reads what database/sql keeps of the pool's limits, under
@@ -134,15 +156,16 @@ func (sp *sqlPool) enforce() {
 	sp.mu.Unlock()
 	switch maxOpen {
 	case poolUncapped:
-		if maxIdleCount != -1 {
+		if maxIdleCount != poolNoIdle {
 			// A seed set the idle limit again.
 			sp.mu.Lock()
 			sp.maxIdle = min(idleLimit(maxIdleCount), sp.max)
 			sp.mu.Unlock()
-			sp.db.SetMaxIdleConns(0)
+			keepNoIdle(sp.db)
 		}
 		sp.mu.Lock()
 		sp.lifetime, sp.idleTime = lifetime, idleTime
+		sp.restartCleanerLocked(now)
 		sp.mu.Unlock()
 		return
 	case 0:
@@ -171,9 +194,10 @@ func (sp *sqlPool) enforce() {
 	// SetMaxOpenConns lowers the idle limit to the cap, as database/sql
 	// does.
 	sp.max, sp.maxIdle, sp.lifetime, sp.idleTime = maxOpen, min(sp.maxIdle, maxOpen), lifetime, idleTime
+	sp.restartCleanerLocked(now)
 	sp.mu.Unlock()
 	sp.db.SetMaxOpenConns(poolUncapped)
-	sp.db.SetMaxIdleConns(0)
+	keepNoIdle(sp.db)
 }
 
 // changed reports a limit of the pool set while the processes run, which
@@ -187,7 +211,7 @@ func (sp *sqlPool) changed() string {
 	switch {
 	case enforced && maxOpen != poolUncapped:
 		return "SetMaxOpenConns"
-	case enforced && maxIdleCount != -1:
+	case enforced && maxIdleCount != poolNoIdle:
 		return "SetMaxIdleConns"
 	case enforced && lifetimeChanged:
 		// detest applies the limits it read at the start of the run to the
@@ -214,13 +238,86 @@ func (r *run) poolChanged() *violation {
 
 func (sp *sqlPool) dep() string { return fmt.Sprintf("pool:%d", sp.id) }
 
-// expired reports whether the session is past the pool's lifetime, or idle
-// past its idle time, which database/sql closes it for.
-func (sp *sqlPool) expired(c *sqlConn, now time.Time, idle bool) bool {
-	if sp.lifetime > 0 && !c.born.Add(sp.lifetime).After(now) {
-		return true
+// expired reports whether the session is past the pool's lifetime, which
+// database/sql checks as it reuses a connection or takes one back
+// (driverConn.expired). The idle time it leaves to its cleaner.
+func (sp *sqlPool) expired(c *sqlConn, now time.Time) bool {
+	return sp.lifetime > 0 && c.born.Add(sp.lifetime).Before(now)
+}
+
+// shortestLocked is database/sql's shortestIdleTimeLocked.
+func (sp *sqlPool) shortestLocked() time.Duration {
+	switch {
+	case sp.idleTime <= 0:
+		return sp.lifetime
+	case sp.lifetime <= 0:
+		return sp.idleTime
 	}
-	return idle && sp.idleTime > 0 && !c.returned.Add(sp.idleTime).After(now)
+	return min(sp.idleTime, sp.lifetime)
+}
+
+// restartCleanerLocked starts the cleaner of a run with its sessions, which
+// start the run as new.
+func (sp *sqlPool) restartCleanerLocked(now time.Time) {
+	sp.cleaning = false
+	if len(sp.idle) > 0 {
+		sp.startCleanerLocked(now)
+	}
+}
+
+// poolCleanInterval is the connectionCleaner's minInterval.
+const poolCleanInterval = time.Second
+
+// startCleanerLocked starts the cleaner, as database/sql does once it keeps
+// a connection idle (startCleanerLocked).
+func (sp *sqlPool) startCleanerLocked(now time.Time) {
+	if (sp.lifetime > 0 || sp.idleTime > 0) && len(sp.open) > 0 && !sp.cleaning {
+		sp.cleaning, sp.cleanAt = true, now.Add(max(sp.shortestLocked(), poolCleanInterval))
+	}
+}
+
+// cleanLocked runs the cleaner's passes due by now, as connectionCleaner
+// and connectionCleanerRunLocked would have run them at their own times.
+// The cleaner only changes the idle sessions, which no one sees until a
+// take or a give-back, so its passes are run then, before what they see.
+// A pass due at the instant of a take runs first, where database/sql leaves
+// the order of its timer and the take to the runtime.
+func (sp *sqlPool) cleanLocked(now time.Time) {
+	for sp.cleaning && !sp.cleanAt.After(now) {
+		t := sp.cleanAt
+		d := sp.shortestLocked()
+		if len(sp.open) == 0 || d <= 0 {
+			sp.cleaning = false
+			return
+		}
+		if sp.idleTime > 0 {
+			// The idle sessions are in the order they were given back.
+			since := t.Add(-sp.idleTime)
+			n := 0
+			for n < len(sp.idle) && sp.idle[n].returned.Before(since) {
+				n++
+			}
+			for _, c := range sp.idle[:n] {
+				delete(sp.open, c)
+			}
+			sp.idle = slices.Delete(sp.idle, 0, n)
+			if len(sp.idle) > 0 {
+				d = min(d, sp.idle[0].returned.Sub(since))
+			}
+		}
+		if sp.lifetime > 0 {
+			since := t.Add(-sp.lifetime)
+			sp.idle = slices.DeleteFunc(sp.idle, func(c *sqlConn) bool {
+				if c.born.Before(since) {
+					delete(sp.open, c)
+					return true
+				}
+				d = min(d, c.born.Sub(since))
+				return false
+			})
+		}
+		sp.cleanAt = t.Add(max(d, poolCleanInterval))
+	}
 }
 
 // takeLocked returns a session for p's take: one handed over to the
@@ -231,6 +328,8 @@ func (sp *sqlPool) expired(c *sqlConn, now time.Time, idle bool) bool {
 // One that began to wait after a session was opened again may take it, as
 // database/sql opens it from its own goroutine, which a waiter may beat.
 func (sp *sqlPool) takeLocked(p *Proc) (*sqlConn, bool) {
+	now := time.Now()
+	sp.cleanLocked(now)
 	at, waited := sp.waiters[p]
 	for i, h := range sp.handed {
 		if waited && at <= h.upTo {
@@ -242,11 +341,12 @@ func (sp *sqlPool) takeLocked(p *Proc) (*sqlConn, bool) {
 		sp.reserved--
 		return sp.newSessionLocked(), true
 	}
-	now := time.Now()
-	for len(sp.idle) > 0 {
+	// database/sql retries a take that found its idle connection expired
+	// twice (maxBadConnRetries) and then opens a new one.
+	for tries := 0; tries < 2 && len(sp.idle) > 0; tries++ {
 		c := sp.idle[len(sp.idle)-1]
 		sp.idle = sp.idle[:len(sp.idle)-1]
-		if sp.expired(c, now, true) {
+		if sp.expired(c, now) {
 			delete(sp.open, c)
 			continue
 		}
@@ -511,9 +611,11 @@ func (sp *sqlPool) canTake(p *Proc) bool {
 // idleLocked keeps a session given back as idle, or closes it as
 // database/sql would with its idle connections full.
 func (sp *sqlPool) idleLocked(c *sqlConn, now time.Time) {
+	sp.cleanLocked(now)
 	if len(sp.idle) < sp.maxIdle {
 		c.returned = now
 		sp.idle = append(sp.idle, c)
+		sp.startCleanerLocked(now)
 		return
 	}
 	delete(sp.open, c)
@@ -645,8 +747,9 @@ func (sp *sqlPool) giveBackLocked(c *sqlConn) bool {
 	}
 	delete(sp.held, c)
 	now := time.Now()
+	sp.cleanLocked(now)
 	switch {
-	case c.bad || sp.expired(c, now, false) || len(sp.open) > sp.max || (c.lostNow() && len(sp.idle) > 0):
+	case c.bad || sp.expired(c, now) || len(sp.open) > sp.max || (c.lostNow() && len(sp.idle) > 0):
 		// database/sql closes it rather than reuse it (see IsValid), and
 		// opens another for a process waiting.
 		delete(sp.open, c)
@@ -745,6 +848,7 @@ func (sp *sqlPool) reset() {
 func (sp *sqlPool) crash(p *Proc) bool {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+	sp.cleanLocked(time.Now())
 	freed := false
 	for c, h := range sp.held {
 		if h == p {
