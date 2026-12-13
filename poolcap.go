@@ -7,6 +7,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -299,7 +300,73 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		return handOut(c), nil
 	}
 	sp.mu.Unlock()
-	p := sp.s.currentAs(func() string { return "connect to " + sp.name })
+	if sp.deferTake() {
+		return &sqlConn{db: sp.sdb, pool: sp.db, poolID: sp.id, cp: sp, lazy: true}, nil
+	}
+	return sp.take(ctx, sp.s.currentAs(func() string { return "connect to " + sp.name }), nil)
+}
+
+// deferTake reports whether a take is left to the statement database/sql
+// runs right after it: one by a goroutine detest does not know yet, inside
+// database/sql's ExecContext, QueryContext or BeginTx. Such a goroutine is
+// taken in as a process at its first call into detest, and goroutines
+// taken in together are ordered by what that call does. The take says
+// only which pool it is of, while the statement says which statement with
+// which arguments, as it did before detest enforced the cap and an idle
+// connection was reused without a Connect. Any other take, such as
+// db.Conn's, whose goroutine may hand the connection away without a
+// statement, is made at once.
+func (sp *sqlPool) deferTake() bool {
+	r := sp.s.live.Load()
+	if r == nil || !r.began.Load() || r.over() {
+		return false
+	}
+	if onProc, sure := onProcGoroutine(); onProc || !sure {
+		return false
+	}
+	gid := goroutineID()
+	r.gidMu.Lock()
+	_, known := r.byGid[gid]
+	r.gidMu.Unlock()
+	if known || gid == sp.s.schedGid || sp.s.retired(gid) != nil {
+		return false
+	}
+	var pcs [64]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	for {
+		f, more := frames.Next()
+		switch f.Function {
+		case "database/sql.(*DB).ExecContext", "database/sql.(*DB).QueryContext", "database/sql.(*DB).BeginTx":
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// bind makes the take deferTake left to the statement, as p.
+func (sp *sqlPool) bind(ctx context.Context, p *Proc, c *sqlConn) error {
+	c.lazy = false
+	_, err := sp.take(ctx, p, c)
+	return err
+}
+
+// intoLocked moves the session taken into the connection database/sql
+// already holds for a take bind made, which stands for it from then on.
+func (sp *sqlPool) intoLocked(c, into *sqlConn) *sqlConn {
+	if into == nil {
+		return c
+	}
+	*into = *c
+	delete(sp.open, c)
+	sp.open[into] = true
+	return into
+}
+
+// take takes a session for p, into the connection given for a take bind
+// makes.
+func (sp *sqlPool) take(ctx context.Context, p *Proc, into *sqlConn) (_ driver.Conn, err error) {
 	if p == nil {
 		// A seed, or the declaration, runs alone, so a take finding every
 		// session in use would wait forever.
@@ -309,6 +376,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		if !ok {
 			return nil, fmt.Errorf("detest: a connection of a pool of %s capped at %d (SetMaxOpenConns) was asked for outside any process while all of them were in use, which waits forever", sp.name, sp.max)
 		}
+		c = sp.intoLocked(c, into)
 		sp.held[c] = nil
 		c.ends = ctx.Done() != nil
 		sp.stampLocked(c)
@@ -354,6 +422,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 	for {
 		sp.mu.Lock()
 		if c, ok := sp.takeLocked(p); ok {
+			c = sp.intoLocked(c, into)
 			sp.held[c] = p
 			c.ends = ctx.Done() != nil
 			sp.stampLocked(c)

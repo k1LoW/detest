@@ -98,9 +98,12 @@ type sqlConn struct {
 	poolID int
 	// cp is the pool's model, and born and returned when the session was
 	// opened and last given back, for its limits (see sqlPool).
-	cp             *sqlPool
-	seq            int64
-	ends           bool // taken with a context that can end (see holdersEnd)
+	cp   *sqlPool
+	seq  int64
+	ends bool // taken with a context that can end (see holdersEnd)
+	// lazy marks a connection whose take its first statement makes (see
+	// sqlPool.deferTake).
+	lazy           bool
 	born, returned time.Time
 	tx             *Tx
 	// lastInsertID is MySQL's LAST_INSERT_ID() of the connection: the first
@@ -212,6 +215,11 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.
 	p := c.db.s.currentAs(func() string { return canonical(c.db.name, "begin", opts.Isolation, opts.ReadOnly) })
 	if p.stale() {
 		return nil, errRunOver
+	}
+	if c.lazy {
+		if err := c.cp.bind(ctx, p, c); err != nil {
+			return nil, err
+		}
 	}
 	defer c.db.s.enter(p)()
 	if c.lostNow() {
@@ -609,6 +617,14 @@ func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.Nam
 		return nil, 0, err
 	}
 	p := c.db.s.currentAs(func() string { return canonical(c.db.name, query, args) })
+	if c.lazy {
+		if p.stale() {
+			return nil, 0, errRunOver
+		}
+		if err := c.cp.bind(ctx, p, c); err != nil {
+			return nil, 0, err
+		}
+	}
 	if p != nil {
 		if p.stale() {
 			return nil, 0, errRunOver

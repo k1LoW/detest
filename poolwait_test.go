@@ -1721,6 +1721,53 @@ func TestPoolReplaysWhichSessionHoldersWokenTogetherGaveBack(t *testing.T) {
 	}
 }
 
+// Helper goroutines detest never sees each start a worker that writes
+// through a capped pool that never fills. The workers are taken in as
+// processes together, at their first call into detest, and named in the
+// order of what that call does. The take of the pool says only which pool
+// it is of, so the statement names them, and each name runs the same
+// statement in every exploration, as on a pool with no cap.
+func TestPoolNamesWorkersOfHelpersByTheirStatements(t *testing.T) {
+	t.Parallel()
+	seen := map[string]int{}
+	for range 200 {
+		res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+			db, _ := s.DB("app", postgres.New())
+			db.SetMaxOpenConns(2)
+			mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+			s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0), (2, 0)`) })
+			s.Manual("a", 1, func(p *Proc) error {
+				var helpers sync.WaitGroup
+				for i := range 2 {
+					helpers.Go(func() {
+						var worker sync.WaitGroup
+						worker.Go(func() {
+							_, _ = db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = $1`, i+1)
+						})
+						worker.Wait()
+					})
+				}
+				helpers.Wait()
+				return nil
+			})
+			s.AtQuiescence(func(*State) error { return errors.New("stop at the first run") })
+		}, []Option{EagerStart(false)}, nil, 0)
+		if res.Fatal != nil {
+			t.Fatalf("got %v", res.Fatal)
+		}
+		var writes []string
+		for l := range strings.SplitSeq(res.Trace, "\n") {
+			if strings.Contains(l, "update c") {
+				writes = append(writes, strings.Join(strings.Fields(l), " "))
+			}
+		}
+		seen[strings.Join(writes, " | ")]++
+	}
+	if len(seen) != 1 {
+		t.Fatalf("the workers' names ran other statements across explorations: %v", seen)
+	}
+}
+
 // Goroutines of one process each ping a pool of one connection, which they
 // take one after the other in the order the scheduler runs them.
 func TestPoolExploresGoroutinesPinging(t *testing.T) {
