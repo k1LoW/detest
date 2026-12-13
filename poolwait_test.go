@@ -1523,6 +1523,50 @@ func TestPoolReplaysTheOrderOfProcessesWokenTogether(t *testing.T) {
 	}
 }
 
+// Two holders a timer wakes at the same instant give their sessions back,
+// whose LAST_INSERT_ID() differ. The reader then gets the one given back
+// last, which a replay of the schedule gives it again, though the runtime
+// may run the holders in either order.
+func TestPoolReplaysWhichSessionHoldersWokenTogetherGaveBack(t *testing.T) {
+	t.Parallel()
+	model := func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysql.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int AUTO_INCREMENT PRIMARY KEY, n int)`)
+		var got int64
+		for _, name := range []string{"h1", "h2"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				conn, err := db.Conn(p.Context())
+				if err != nil {
+					return err
+				}
+				if _, err := conn.ExecContext(p.Context(), `INSERT INTO c (n) VALUES (1)`); err != nil {
+					return err
+				}
+				time.Sleep(time.Millisecond)
+				return conn.Close()
+			})
+		}
+		s.Manual("reader", 1, func(p *Proc) error {
+			time.Sleep(2 * time.Millisecond)
+			return db.QueryRowContext(p.Context(), `SELECT LAST_INSERT_ID()`).Scan(&got)
+		})
+		s.AtQuiescence(func(*State) error {
+			return fmt.Errorf("the reader read %d", got)
+		})
+	}
+	found, _ := exploreBubble(t, model, []Option{EagerStart(false)}, nil, 0)
+	if !found.Violated || found.Fatal != nil {
+		t.Fatalf("got %s", poolOutcome(found))
+	}
+	for range 20 {
+		res, _ := exploreBubble(t, model, []Option{EagerStart(false), Replay(found.Schedule)}, nil, 0)
+		if !res.Violated || res.Err.Error() != found.Err.Error() {
+			t.Fatalf("the replay of %q got %s, want %v", found.Schedule, poolOutcome(res), found.Err)
+		}
+	}
+}
+
 // Goroutines of one process each ping a pool of one connection, which they
 // take one after the other in the order the scheduler runs them.
 func TestPoolExploresGoroutinesPinging(t *testing.T) {

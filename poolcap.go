@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -66,6 +67,11 @@ type sqlPool struct {
 	// every wait, for EagerStart.
 	waiters map[*Proc]bool
 	waits   int64
+	// back holds the sessions given back by goroutines running alongside
+	// the scheduler, which applies them (see applyReturns), and takes counts
+	// the takes of the run, which number the sessions it applies them by.
+	back  []*sqlConn
+	takes int64
 }
 
 func newSQLPool(db *DB, sqlDB *sql.DB, id int) *sqlPool {
@@ -111,8 +117,9 @@ func (sp *sqlPool) enforce() {
 	// would decide which of them expire.
 	now := time.Now()
 	for c := range sp.open {
-		c.born, c.returned = now, now
+		c.born, c.returned, c.seq = now, now, 0
 	}
+	sp.takes = 0
 	sp.mu.Unlock()
 	switch maxOpen {
 	case poolUncapped:
@@ -235,6 +242,14 @@ func (sp *sqlPool) takeLocked(waited bool) (*sqlConn, bool) {
 	return nil, false
 }
 
+// stampLocked numbers a session taken by the order of the takes in the
+// run, which the scheduler orders. The sessions themselves would not do: which
+// one a take gets depends on what the earlier runs left idle.
+func (sp *sqlPool) stampLocked(c *sqlConn) {
+	sp.takes++
+	c.seq = sp.takes
+}
+
 func (sp *sqlPool) newSessionLocked() *sqlConn {
 	c := &sqlConn{db: sp.sdb, pool: sp.db, poolID: sp.id, cp: sp, born: time.Now()}
 	sp.open[c] = true
@@ -280,6 +295,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 			return nil, fmt.Errorf("detest: a connection of a pool of %s capped at %d (SetMaxOpenConns) was asked for outside any process while all of them were in use, which waits forever", sp.name, sp.max)
 		}
 		sp.held[c] = nil
+		sp.stampLocked(c)
 		return handOut(c), nil
 	}
 	if p.stale() {
@@ -320,6 +336,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		sp.mu.Lock()
 		if c, ok := sp.takeLocked(waited); ok {
 			sp.held[c] = p
+			sp.stampLocked(c)
 			sp.mu.Unlock()
 			if waited {
 				r.note(p, "takes a connection of %s", sp.name)
@@ -429,7 +446,15 @@ func (sp *sqlPool) block(p *Proc, ctx context.Context, holders string) (canceled
 
 // release is the driver's Close of a session taken: database/sql closes
 // every connection given back while detest enforces the cap.
+//
+// A session given back by its holder within its step is given back at
+// once. One given back by a goroutine running alongside the scheduler, such
+// as a holder a timer woke or database/sql's own goroutine rolling back a
+// transaction whose context ended, is left to the scheduler, as such
+// goroutines run in the order the runtime woke them, and that order would
+// decide which session goes to whom.
 func (sp *sqlPool) release(c *sqlConn) {
+	r := sp.s.live.Load()
 	sp.mu.Lock()
 	if _, held := sp.held[c]; !held || sp.max == 0 {
 		if sp.max == 0 {
@@ -437,6 +462,51 @@ func (sp *sqlPool) release(c *sqlConn) {
 		}
 		sp.mu.Unlock()
 		return
+	}
+	if r != nil && !r.over() && r.began.Load() && !r.callerInStep() {
+		sp.back = append(sp.back, c)
+		sp.mu.Unlock()
+		r.postCancel(txCancel{pool: sp})
+		return
+	}
+	wake := sp.giveBackLocked(c)
+	sp.mu.Unlock()
+	if r == nil || r.over() {
+		return
+	}
+	r.depRecord(sp.dep(), true)
+	if wake {
+		// The scheduler wakes the waiters, as it changes their states.
+		r.postCancel(txCancel{pool: sp})
+	}
+}
+
+// callerInStep reports whether the caller is a process running within the
+// scheduler's step, rather than alongside it, without taking the goroutine
+// in as Current would: database/sql's own goroutines give connections back
+// too, and the drivers' rollback is careful not to adopt them.
+func (r *run) callerInStep() bool {
+	onProc, _ := onProcGoroutine()
+	if onProc && r.outside.Load() == 0 && r.s.lingerN.Load() == 0 {
+		// Every process but the resumed one is parked in detest, as
+		// Current's fast path assumes.
+		return true
+	}
+	gid := goroutineID()
+	r.gidMu.Lock()
+	p, ok := r.byGid[gid]
+	r.gidMu.Unlock()
+	// A process not away is the one resumed, or one run on as part of the
+	// step (see runSync), as the others are parked in detest.
+	return ok && p.away.Load() == 0
+}
+
+// giveBackLocked gives a session back to the pool, and reports whether a
+// process waits for one. A session closed since, as a crash closes its
+// holder's, is skipped.
+func (sp *sqlPool) giveBackLocked(c *sqlConn) bool {
+	if _, held := sp.held[c]; !held {
+		return false
 	}
 	delete(sp.held, c)
 	now := time.Now()
@@ -453,17 +523,29 @@ func (sp *sqlPool) release(c *sqlConn) {
 	default:
 		sp.idleLocked(c, now)
 	}
-	wake := len(sp.waiters) > 0
+	return len(sp.waiters) > 0
+}
+
+// applyReturns gives back the sessions left to the scheduler, at its next
+// step. Those of one step are given back in the order they were taken in
+// rather than explored in every order, as the order changes only
+// which session a later take gets, and an order the runtime chose would
+// not replay.
+func (sp *sqlPool) applyReturns(r *run) {
+	sp.mu.Lock()
+	back := sp.back
+	sp.back = nil
+	sp.applyLocked(back)
 	sp.mu.Unlock()
-	r := sp.s.live.Load()
-	if r == nil || r.over() {
-		return
+	if len(back) > 0 {
+		r.depRecordAs(nil, sp.dep(), true)
 	}
-	r.depRecord(sp.dep(), true)
-	if wake {
-		// The scheduler wakes the waiters, as the goroutine giving the
-		// connection back may run alongside the process it runs.
-		r.postCancel(txCancel{pool: sp})
+}
+
+func (sp *sqlPool) applyLocked(back []*sqlConn) {
+	slices.SortStableFunc(back, func(a, b *sqlConn) int { return cmp.Compare(a.seq, b.seq) })
+	for _, c := range back {
+		sp.giveBackLocked(c)
 	}
 }
 
@@ -502,6 +584,9 @@ func (sp *sqlPool) reset() {
 	defer sp.mu.Unlock()
 	clear(sp.waiters)
 	sp.reserved = 0
+	// A session given back as the ended run stopped is still held.
+	sp.applyLocked(sp.back)
+	sp.back = nil
 	now := time.Now()
 	for _, c := range sp.handed {
 		sp.idleLocked(c, now)

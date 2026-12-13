@@ -99,6 +99,7 @@ type sqlConn struct {
 	// cp is the pool's model, and born and returned when the session was
 	// opened and last given back, for its limits (see sqlPool).
 	cp             *sqlPool
+	seq            int64
 	born, returned time.Time
 	tx             *Tx
 	// lastInsertID is MySQL's LAST_INSERT_ID() of the connection: the first

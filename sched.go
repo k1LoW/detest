@@ -2227,6 +2227,8 @@ func (r *run) takeCancels() bool {
 				if !c.pool.available() {
 					continue
 				}
+			} else {
+				c.pool.applyReturns(r)
 			}
 			for _, w := range r.procs {
 				if w.state == stateBlockedLock && w.waitLock == c.pool {
