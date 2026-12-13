@@ -648,6 +648,49 @@ func TestPoolWakesAWaiterLeftAConnectionByACrashedOne(t *testing.T) {
 	}
 }
 
+// A process waits for a pool of two holding a mutex that one of the
+// holders then asks for. The other holder still gives its connection back,
+// which ends the wait, so that is no cycle of waits.
+func TestPoolKeepsAWaitThatAnotherHolderEnds(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(2)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+		mu := s.Mutex("m")
+		s.Manual("a", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			time.Sleep(2 * time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			return nil
+		})
+		s.Manual("b", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			time.Sleep(3 * time.Millisecond)
+			return conn.Close()
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			mu.Lock()
+			defer mu.Unlock()
+			time.Sleep(time.Millisecond)
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
+			return err
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || res.Violated || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
 // The lifetimes detest applies to the sessions it keeps are read at the
 // start of a run, so changing them while the processes run is refused too.
 func TestPoolRefusesSessionLimitsSetWhileProcessesRun(t *testing.T) {

@@ -360,19 +360,41 @@ func (p *Proc) blockers() []*Proc {
 // waitsFor reports whether from is, directly or through other waiting
 // processes, waiting for target.
 func (r *run) waitsFor(from, target *Proc) bool {
-	seen := map[*Proc]bool{}
-	stack := []*Proc{from}
-	for len(stack) > 0 {
-		w := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if w == target {
-			return true
-		}
-		if seen[w] {
-			continue
-		}
-		seen[w] = true
-		stack = append(stack, w.blockers()...)
+	return r.reaches(from, target, map[*Proc]bool{})
+}
+
+// reaches is waitsFor with the answers found so far. A process waiting for
+// a lock waits for each of its holders, but one waiting for a pool's
+// connection waits for all of them, since any one giving its connection
+// back ends the wait, and so does a context that can end. A process still
+// being looked at counts as not waiting for target, which may miss a cycle
+// but never reports one that is not there.
+func (r *run) reaches(w, target *Proc, memo map[*Proc]bool) bool {
+	if w == target {
+		return true
 	}
-	return false
+	if done, ok := memo[w]; ok {
+		return done
+	}
+	memo[w] = false
+	got := false
+	if sp, ok := w.waitLock.(*sqlPool); ok && w.state == stateBlockedLock {
+		hs := sp.holders(w)
+		got = !w.waitEnds && len(hs) > 0 && len(hs) == sp.heldCount()
+		for _, h := range hs {
+			if !got {
+				break
+			}
+			got = r.reaches(h, target, memo)
+		}
+	} else {
+		for _, b := range w.blockers() {
+			if r.reaches(b, target, memo) {
+				got = true
+				break
+			}
+		}
+	}
+	memo[w] = got
+	return got
 }
