@@ -1417,7 +1417,8 @@ func TestPoolEndsAWaitWithItsContext(t *testing.T) {
 				ctx, cancel := context.WithTimeout(p.Context(), time.Millisecond)
 				defer cancel()
 				if err := db.PingContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
-					return fmt.Errorf("the ping ended with %w", err)
+					// An error a process returns only ends it in the trace.
+					t.Errorf("the ping ended with %v, want %v", err, context.DeadlineExceeded)
 				}
 				_, err = conn.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`)
 				return err
