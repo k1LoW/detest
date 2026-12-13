@@ -55,17 +55,19 @@ type sqlPool struct {
 	// *sql.Conn the declaration took. idle are the sessions to hand out
 	// again, the one given back last at the end, as database/sql reuses
 	// it first. handed are sessions given back while processes waited,
-	// which go to the waiters alone, as database/sql hands them over
-	// directly, and reserved counts the sessions closed while processes
-	// waited, which database/sql would have opened again for them.
+	// the oldest first, which go to those waiting then alone, as
+	// database/sql hands one over directly to a waiter it has, and reserved
+	// counts the sessions closed while processes waited, which
+	// database/sql would have opened again for them.
 	open     map[*sqlConn]bool
 	held     map[*sqlConn]*Proc
 	idle     []*sqlConn
-	handed   []*sqlConn
+	handed   []handoff
 	reserved int
-	// waiters are the processes waiting for a session, and waits counts
-	// every wait, for EagerStart.
-	waiters map[*Proc]bool
+	// waiters are the processes waiting for a session, each with the count
+	// of waits when it began, and waits counts every wait, for EagerStart
+	// too.
+	waiters map[*Proc]int64
 	waits   int64
 	// back holds the sessions given back by goroutines running alongside
 	// the scheduler, which applies them (see applyReturns), and takes counts
@@ -74,8 +76,16 @@ type sqlPool struct {
 	takes int64
 }
 
+// handoff is a session given back while processes waited. It goes to one
+// of those that began to wait by the upTo'th wait, which were the waiters
+// when it was given back, as those waiting since are not.
+type handoff struct {
+	c    *sqlConn
+	upTo int64
+}
+
 func newSQLPool(db *DB, sqlDB *sql.DB, id int) *sqlPool {
-	return &sqlPool{s: db.s, sdb: db, db: sqlDB, id: id, name: db.name, open: map[*sqlConn]bool{}, held: map[*sqlConn]*Proc{}, waiters: map[*Proc]bool{}}
+	return &sqlPool{s: db.s, sdb: db, db: sqlDB, id: id, name: db.name, open: map[*sqlConn]bool{}, held: map[*sqlConn]*Proc{}, waiters: map[*Proc]int64{}}
 }
 
 // poolSettings reads what database/sql keeps of the pool's limits, under
@@ -212,15 +222,20 @@ func (sp *sqlPool) expired(c *sqlConn, now time.Time, idle bool) bool {
 	return idle && sp.idleTime > 0 && !c.returned.Add(sp.idleTime).After(now)
 }
 
-// takeLocked returns a session for a take: one handed over to the waiters,
-// when the taker waited, one idle, or a new one while the cap allows. A
-// taker that did not wait takes none handed over or reserved, as
-// database/sql gives those to the waiters it had.
-func (sp *sqlPool) takeLocked(waited bool) (*sqlConn, bool) {
-	if waited && len(sp.handed) > 0 {
-		c := sp.handed[len(sp.handed)-1]
-		sp.handed = sp.handed[:len(sp.handed)-1]
-		return c, true
+// takeLocked returns a session for p's take: one handed over to the
+// waiters p was one of, the oldest, which leaves the newer ones to the
+// more waiters they have, one opened again for the waiters, one idle, or a
+// new one while the cap allows. A taker that did not wait takes none handed
+// over or reserved, as database/sql gives those to the waiters it had.
+// One that began to wait after a session was opened again may take it, as
+// database/sql opens it from its own goroutine, which a waiter may beat.
+func (sp *sqlPool) takeLocked(p *Proc) (*sqlConn, bool) {
+	at, waited := sp.waiters[p]
+	for i, h := range sp.handed {
+		if waited && at <= h.upTo {
+			sp.handed = slices.Delete(sp.handed, i, i+1)
+			return h.c, true
+		}
 	}
 	if waited && sp.reserved > 0 {
 		sp.reserved--
@@ -290,7 +305,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		// session in use would wait forever.
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
-		c, ok := sp.takeLocked(false)
+		c, ok := sp.takeLocked(nil)
 		if !ok {
 			return nil, fmt.Errorf("detest: a connection of a pool of %s capped at %d (SetMaxOpenConns) was asked for outside any process while all of them were in use, which waits forever", sp.name, sp.max)
 		}
@@ -313,8 +328,11 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		}
 		if waited {
 			sp.mu.Lock()
-			sp.leaveLocked(p)
+			wake := sp.leaveLocked(p)
 			sp.mu.Unlock()
+			if wake && !p.r.over() {
+				p.r.postCancel(txCancel{pool: sp})
+			}
 		}
 	}()
 	// A take is part of the step the process is in, which runs alone, so
@@ -334,7 +352,7 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 	r.depRecord(sp.dep(), true)
 	for {
 		sp.mu.Lock()
-		if c, ok := sp.takeLocked(waited); ok {
+		if c, ok := sp.takeLocked(p); ok {
 			sp.held[c] = p
 			sp.stampLocked(c)
 			sp.mu.Unlock()
@@ -345,8 +363,8 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 		}
 		if !waited {
 			waited = true
-			sp.waiters[p] = true
 			sp.waits++
+			sp.waiters[p] = sp.waits
 		}
 		holders := sp.holderNames()
 		sp.mu.Unlock()
@@ -362,16 +380,61 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 	}
 }
 
-// leaveLocked ends p's wait, and gives what was kept for the waiters back
-// to the pool when fewer of them are left.
-func (sp *sqlPool) leaveLocked(p *Proc) {
+// leaveLocked ends p's wait. A session handed over that its waiters left
+// can no longer all have is given back again, as database/sql puts back
+// one handed to a request that went away: to the waiters there are now, or
+// idle. It reports whether it gave one back, which waiters not woken for it
+// may take.
+func (sp *sqlPool) leaveLocked(p *Proc) bool {
+	if _, ok := sp.waiters[p]; !ok {
+		return false
+	}
 	delete(sp.waiters, p)
-	for len(sp.handed) > len(sp.waiters) {
-		c := sp.handed[len(sp.handed)-1]
-		sp.handed = sp.handed[:len(sp.handed)-1]
-		sp.idleLocked(c, time.Now())
+	// The waiters of an older handoff are among those of a newer one, so
+	// the waiters can all have one exactly when the k'th oldest has k.
+	var kept []handoff
+	var left []*sqlConn
+	for _, h := range sp.handed {
+		n := 0
+		for _, at := range sp.waiters {
+			if at <= h.upTo {
+				n++
+			}
+		}
+		if n > len(kept) {
+			kept = append(kept, h)
+		} else {
+			left = append(left, h.c)
+		}
+	}
+	sp.handed = kept
+	for _, c := range left {
+		if len(sp.waiters) > len(sp.handed)+sp.reserved {
+			sp.handed = append(sp.handed, handoff{c: c, upTo: sp.waits})
+		} else {
+			sp.idleLocked(c, time.Now())
+		}
 	}
 	sp.reserved = min(sp.reserved, len(sp.waiters)-len(sp.handed))
+	return len(left) > 0
+}
+
+// canTake reports whether p's take, were it to look now, may find a
+// session, as takeLocked would give it.
+func (sp *sqlPool) canTake(p *Proc) bool {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if at, waited := sp.waiters[p]; waited {
+		for _, h := range sp.handed {
+			if at <= h.upTo {
+				return true
+			}
+		}
+		if sp.reserved > 0 {
+			return true
+		}
+	}
+	return len(sp.idle) > 0 || len(sp.open)+sp.reserved < sp.max
 }
 
 // idleLocked keeps a session given back as idle, or closes it as
@@ -519,7 +582,7 @@ func (sp *sqlPool) giveBackLocked(c *sqlConn) bool {
 			sp.reserved++
 		}
 	case len(sp.waiters) > len(sp.handed)+sp.reserved:
-		sp.handed = append(sp.handed, c)
+		sp.handed = append(sp.handed, handoff{c: c, upTo: sp.waits})
 	default:
 		sp.idleLocked(c, now)
 	}
@@ -547,14 +610,6 @@ func (sp *sqlPool) applyLocked(back []*sqlConn) {
 	for _, c := range back {
 		sp.giveBackLocked(c)
 	}
-}
-
-// available reports whether a waiter looking now may find a session: one
-// given back or closed for the waiters, one idle, or room under the cap.
-func (sp *sqlPool) available() bool {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	return len(sp.handed) > 0 || sp.reserved > 0 || len(sp.idle) > 0 || len(sp.open)+sp.reserved < sp.max
 }
 
 // heldCount counts the sessions held, by processes or outside them.
@@ -588,8 +643,8 @@ func (sp *sqlPool) reset() {
 	sp.applyLocked(sp.back)
 	sp.back = nil
 	now := time.Now()
-	for _, c := range sp.handed {
-		sp.idleLocked(c, now)
+	for _, h := range sp.handed {
+		sp.idleLocked(h.c, now)
 	}
 	sp.handed = nil
 	for c := range sp.held {
@@ -610,11 +665,10 @@ func (sp *sqlPool) crash(p *Proc) bool {
 			freed = true
 		}
 	}
-	if sp.waiters[p] {
-		sp.leaveLocked(p)
+	if _, waiting := sp.waiters[p]; waiting {
 		// What was kept for the waiters may be left to the others, which
 		// look again as for a connection given back.
-		freed = freed || len(sp.handed) > 0 || sp.reserved > 0
+		freed = sp.leaveLocked(p) || freed || len(sp.handed) > 0 || sp.reserved > 0
 	}
 	return freed
 }

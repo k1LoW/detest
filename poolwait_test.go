@@ -617,6 +617,55 @@ func TestPoolStartsTheSessionsKeptFromEarlierRunsAsNew(t *testing.T) {
 	}
 }
 
+// A process gives its connection back while another waits, and asks for
+// one again within the same step. database/sql hands the connection to the
+// waiter, so the giver's second statement runs after the waiter's.
+func TestPoolHandsAConnectionToTheWaitersOfItsReturn(t *testing.T) {
+	t.Parallel()
+	res, _ := explore(t, func(t *testing.T, s *Sim) {
+		db, st := s.DB("app", postgres.New())
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+		var asked, waited bool
+		s.Seed(func() {
+			asked, waited = false, false
+			mustExec(t, db, `INSERT INTO c VALUES (1, 0)`)
+		})
+		s.Manual("g", 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE c SET n = 1 WHERE id = 1`); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			// Nothing ran since the commit gave the connection back, so w
+			// waits for it if it asked.
+			waited = asked
+			_, err = db.ExecContext(p.Context(), `UPDATE c SET n = 3 WHERE id = 1`)
+			return err
+		})
+		s.Manual("w", 1, func(p *Proc) error {
+			asked = true
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET n = 2 WHERE id = 1`)
+			return err
+		})
+		s.AtQuiescence(func(state *State) error {
+			row, _ := state.Row(st, "c", 1)
+			if n := row.Int64("n"); waited && n != 3 {
+				return fmt.Errorf("g took the connection it gave back to w: n = %d", n)
+			}
+			return nil
+		})
+	}, []Option{EagerStart(false)})
+	if res.Fatal != nil || res.Violated || !res.Complete {
+		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
 // A waiter woken for a connection given back crashes before it takes it,
 // while another began to wait after the wake, which then gets it.
 func TestPoolWakesAWaiterLeftAConnectionByACrashedOne(t *testing.T) {

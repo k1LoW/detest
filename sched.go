@@ -2221,17 +2221,15 @@ func (r *run) takeCancels() bool {
 					p.state, p.waitLock = stateBlockedOutside, nil
 				}
 				r.note(p, "stops waiting for a connection of %s: its context ended", c.pool.name)
-				// A connection given back for it may be left to the others,
-				// which were not woken for it if they began to wait after
-				// the wake, so they look again too.
-				if !c.pool.available() {
-					continue
-				}
 			} else {
 				c.pool.applyReturns(r)
 			}
+			// Only the waiters that may take a session look again, as one
+			// that began to wait after a connection was given back, or one
+			// whose wait ended left another, may not take it. Those that
+			// could not were not woken for it.
 			for _, w := range r.procs {
-				if w.state == stateBlockedLock && w.waitLock == c.pool {
+				if w.state == stateBlockedLock && w.waitLock == c.pool && c.pool.canTake(w) {
 					w.state, w.waitLock = stateReady, nil
 				}
 			}
