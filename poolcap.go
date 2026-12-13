@@ -154,15 +154,22 @@ func (sp *sqlPool) enforce() {
 // changed reports a limit of the pool set while the processes run, which
 // database/sql then applies itself, deciding at random again.
 func (sp *sqlPool) changed() string {
-	maxOpen, maxIdleCount, _, _ := poolSettings(sp.db)
+	maxOpen, maxIdleCount, lifetime, idleTime := poolSettings(sp.db)
 	sp.mu.Lock()
 	enforced := sp.max > 0
+	lifetimeChanged, idleTimeChanged := lifetime != sp.lifetime, idleTime != sp.idleTime
 	sp.mu.Unlock()
 	switch {
 	case enforced && maxOpen != poolUncapped:
 		return "SetMaxOpenConns"
 	case enforced && maxIdleCount != -1:
 		return "SetMaxIdleConns"
+	case enforced && lifetimeChanged:
+		// detest applies the limits it read at the start of the run to the
+		// sessions it keeps, which database/sql would apply at once.
+		return "SetConnMaxLifetime"
+	case enforced && idleTimeChanged:
+		return "SetConnMaxIdleTime"
 	case !enforced && maxOpen > 0:
 		return "SetMaxOpenConns"
 	}

@@ -573,6 +573,40 @@ func TestPoolRefusesLimitsSetWhileProcessesRun(t *testing.T) {
 	}
 }
 
+// The lifetimes detest applies to the sessions it keeps are read at the
+// start of a run, so changing them while the processes run is refused too.
+func TestPoolRefusesSessionLimitsSetWhileProcessesRun(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		set  func(*sql.DB)
+	}{
+		{"SetConnMaxLifetime", func(db *sql.DB) { db.SetConnMaxLifetime(0) }},
+		{"SetConnMaxIdleTime", func(db *sql.DB) { db.SetConnMaxIdleTime(time.Hour) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+				db, _ := s.DB("app", postgres.New())
+				db.SetMaxOpenConns(1)
+				db.SetConnMaxLifetime(time.Minute)
+				mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+				s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+				s.Manual("setter", 1, func(p *Proc) error {
+					if _, err := db.ExecContext(p.Context(), `UPDATE c SET n = n + 1 WHERE id = 1`); err != nil {
+						return err
+					}
+					tc.set(db)
+					return nil
+				})
+			}, []Option{EagerStart(false)}, nil, 0)
+			if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), tc.name+" was called") {
+				t.Fatalf("got %v, %s", res.Fatal, res.report())
+			}
+		})
+	}
+}
+
 // Two goroutines each take a connection of a pool of three and ask for the
 // third, and both then wait for one more with a deadline, which ends the
 // waits.
