@@ -959,17 +959,22 @@ func roughly(n float64) int {
 //
 // The two under IterativeBounding moved from 7 and 9 when the estimate of
 // the runs left in a pass came, which needs each subtree's weight and the
-// pass's runs. A checkpoint of 7 or 9 names the same tree and records, so
-// it is still resumed, without an estimate for the pass it was saved in,
-// until the tree changes and the four move again.
+// pass's runs. A checkpoint of 7 names the same tree, so it is still
+// resumed, without an estimate for the pass it was saved in, until the tree
+// changes and the four move again.
+//
+// The two under PartialOrder moved from 8 and 11 when a step that made a
+// data choice stopped sleeping. A record saved before holds such a step
+// with the accesses of its first branch only, so a resumed exploration
+// would leave it asleep where a later branch is dependent, and is refused
+// instead. 9 is refused for the same reason.
 const (
 	checkpointVersion                 = 6
 	iterativeCheckpointVersion        = 10
-	partialCheckpointVersion          = 8
-	partialIterativeCheckpointVersion = 11
+	partialCheckpointVersion          = 12
+	partialIterativeCheckpointVersion = 13
 
-	unweightedIterativeCheckpointVersion        = 7
-	unweightedPartialIterativeCheckpointVersion = 9
+	unweightedIterativeCheckpointVersion = 7
 )
 
 // checkpointVersionFor is the version an exploration saves and resumes.
@@ -1063,8 +1068,6 @@ func (f *frontier) load(path string) error {
 		partial = true
 	case partialIterativeCheckpointVersion:
 		iterative, partial = true, true
-	case unweightedPartialIterativeCheckpointVersion:
-		iterative, partial, unweighted = true, true, true
 	default:
 		return fmt.Errorf("detest: %s is not a checkpoint of this detest: version %d", path, ck.Version)
 	}
@@ -1163,9 +1166,6 @@ func (f *frontier) save(path string) error {
 		// shares of 0.
 		ck.Level, ck.Higher = f.level, f.higher
 		ck.Version = unweightedIterativeCheckpointVersion
-		if f.partial {
-			ck.Version = unweightedPartialIterativeCheckpointVersion
-		}
 	case f.iterative:
 		ck.Level, ck.Higher, ck.PassRuns = f.level, f.higher, f.passRuns
 	}

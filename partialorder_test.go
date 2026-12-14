@@ -823,6 +823,28 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 // its checkpoint, again and again, makes the runs of one exploration to the
 // end in the same order, and the checkpoint holds the records of the states
 // a run still goes through only.
+// A checkpoint saved under PartialOrder before a step that made a data
+// choice stopped sleeping is refused, as its records sleep that step with
+// the accesses of its first branch only.
+func TestPartialOrderCheckpointRefusesRecordsOfSleepingChoices(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		version   int
+		iterative bool
+	}{{8, false}, {9, true}, {11, true}} {
+		path := filepath.Join(t.TempDir(), "ckpt.json")
+		body := fmt.Sprintf(`{"version":%d,"runs":0,"subtrees":[[]],"level":0,"levels":[0]}`, c.version)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := newFrontier(1, 10)
+		f.partial, f.iterative = true, c.iterative
+		if err := f.load(path); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("is not a checkpoint of this detest: version %d", c.version)) {
+			t.Errorf("version %d: got %v, want a refusal", c.version, err)
+		}
+	}
+}
+
 func TestPartialOrderCheckpointResumes(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
