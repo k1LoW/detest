@@ -1907,3 +1907,50 @@ func TestPoolHandsTheWaiterTheSessionGivenBack(t *testing.T) {
 		t.Fatalf("got %s, LAST_INSERT_ID() read %v", poolOutcome(res), seen)
 	}
 }
+
+// A handler holds the only connection in a transaction and retries a
+// statement through the pool on a timeout, which ends each wait on the
+// clock and never gets the connection. The retries are bounded as one wait
+// of the scheduler's, so the run ends with a progress violation, also with
+// another process blocked outside detest for ever.
+func TestPoolReportsAWaitRetriedForEver(t *testing.T) {
+	t.Parallel()
+	for _, blocked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("another blocked %v", blocked), func(t *testing.T) {
+			t.Parallel()
+			res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+				db, _ := s.DB("app", postgres.New())
+				db.SetMaxOpenConns(1)
+				mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+				s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+				if blocked {
+					s.Manual("stuck", 1, func(p *Proc) error {
+						<-make(chan struct{})
+						return nil
+					})
+				}
+				s.Manual("handler", 1, func(p *Proc) error {
+					tx, err := db.BeginTx(p.Context(), nil)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback() }()
+					for {
+						ctx, cancel := context.WithTimeout(p.Context(), time.Hour)
+						_, err := db.ExecContext(ctx, `UPDATE c SET n = n + 1 WHERE id = 1`)
+						cancel()
+						if err == nil {
+							return tx.Commit()
+						}
+						if p.Context().Err() != nil {
+							return nil
+						}
+					}
+				})
+			}, []Option{EagerStart(false)}, nil, 0)
+			if res.Fatal != nil || !res.Violated || res.Kind != "progress" {
+				t.Fatalf("got %s", poolOutcome(res))
+			}
+		})
+	}
+}

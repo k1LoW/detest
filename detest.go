@@ -472,6 +472,9 @@ type Sim struct {
 	atQuiesce []func(st *State) error
 	sqlDBs    []*sql.DB
 	sqlPools  []*sqlPool
+	// poolGiven counts the sessions given back to capped pools, which ends
+	// a run's wait for pool waits on the clock (see run.poolStuck).
+	poolGiven atomic.Int64
 	expect    *string // ExpectViolation
 	// exploreAfter is the state ExploreAfter explores from.
 	exploreAfter func(st *State) bool

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -927,5 +928,172 @@ func TestPoolRefusesAPrepareByAGoroutineItDoesNotKnow(t *testing.T) {
 	}, []Option{EagerStart(false)}, nil, 0)
 	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "prepared a statement on a pool") {
 		t.Fatalf("got %v, %s", res.Fatal, res.report())
+	}
+}
+
+// Processes that sleep to one instant take the pool's idle sessions as they
+// wake, before their next yield point, in an order the scheduler fixes, so
+// which session each reads LAST_INSERT_ID() on is the same in every replay.
+func TestPoolTakesOfProcessesWokenAtOnceReplay(t *testing.T) {
+	t.Parallel()
+	model := func(reads map[string]string, cur *[]string) func(t *testing.T, s *Sim) {
+		return func(t *testing.T, s *Sim) {
+			db, _ := s.DB("app", mysql.New())
+			db.SetMaxOpenConns(poolWokenLimit)
+			mustExec(t, db, `CREATE TABLE a (id int AUTO_INCREMENT PRIMARY KEY, n int)`)
+			for i := range 3 {
+				s.Manual(fmt.Sprintf("p%d", i), 1, func(p *Proc) error {
+					ctx := p.Context()
+					if _, err := db.ExecContext(ctx, `INSERT INTO a (n) VALUES (?)`, i); err != nil {
+						return err
+					}
+					time.Sleep(time.Second)
+					var id int64
+					if err := db.QueryRowContext(ctx, `SELECT LAST_INSERT_ID()`).Scan(&id); err != nil {
+						return err
+					}
+					*cur = append(*cur, fmt.Sprintf("p%d=%d", i, id))
+					return nil
+				})
+			}
+		}
+	}
+	reads := map[string]string{}
+	var cur []string
+	explored, _ := exploreBubble(t, model(reads, &cur), []Option{EagerStart(false), ObserveRuns(func(ri RunInfo) {
+		slices.Sort(cur)
+		reads[ri.Schedule] = fmt.Sprint(cur)
+		cur = nil
+	})}, nil, 0)
+	if explored.Fatal != nil || !explored.Complete {
+		t.Fatalf("got %s", poolOutcome(explored))
+	}
+	for sched, want := range reads {
+		for range 10 {
+			cur = nil
+			res, _ := exploreBubble(t, model(nil, &cur), []Option{EagerStart(false), Replay(sched)}, nil, 0)
+			slices.Sort(cur)
+			if got := fmt.Sprint(cur); res.Fatal != nil || got != want {
+				t.Fatalf("schedule %q read %s in the exploration and %s (%v) in a replay", sched, want, got, res.Fatal)
+			}
+		}
+	}
+	t.Logf("%d runs replayed", len(reads))
+}
+
+var poolWokenLimit = 10
+
+// The declaration leaves one session idle, and each run holds a session
+// past its lifetime at its end, so the pool closes it. The next run starts
+// with a session as the first did rather than none, which would make its
+// read at 3.5s run on the session of its insert at 1s, born later.
+func TestPoolStartsARunWithTheIdleSessionsARunClosed(t *testing.T) {
+	t.Parallel()
+	var reads []int64
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysql.New())
+		db.SetMaxOpenConns(2)
+		db.SetConnMaxLifetime(3 * time.Second)
+		mustExec(t, db, `CREATE TABLE a (id int AUTO_INCREMENT PRIMARY KEY, n int)`)
+		s.Manual("worker", 1, func(p *Proc) error {
+			ctx := p.Context()
+			time.Sleep(time.Second)
+			c1, err := db.Conn(ctx)
+			if err != nil {
+				return err
+			}
+			if _, err := c1.ExecContext(ctx, `INSERT INTO a (n) VALUES (1)`); err != nil {
+				return err
+			}
+			time.Sleep(2500 * time.Millisecond)
+			_ = c1.Close()
+			c2, err := db.Conn(ctx)
+			if err != nil {
+				return err
+			}
+			var got int64
+			if err := c2.QueryRowContext(ctx, `SELECT LAST_INSERT_ID()`).Scan(&got); err != nil {
+				return err
+			}
+			reads = append(reads, got)
+			p.Choose("unused", 3)
+			time.Sleep(5 * time.Second)
+			return c2.Close()
+		})
+	}, []Option{EagerStart(false)}, nil, 0)
+	if res.Fatal != nil || res.Violated || !res.Complete {
+		t.Fatalf("got %s", poolOutcome(res))
+	}
+	if slices.ContainsFunc(reads, func(n int64) bool { return n != 0 }) {
+		t.Errorf("the reads at 3.5s per run were %v, want 0 in each, as in the first", reads)
+	}
+}
+
+// Processes that sleep, and goroutines a process starts, on a pool capped
+// at 10 that never fills, explore the runs an uncapped pool does.
+func TestPoolThatNeverFillsExploresWokenProcessesAsUncapped(t *testing.T) {
+	t.Parallel()
+	for _, shape := range []string{"sleep", "goroutine", "sleep then tx", "sleep then conn"} {
+		t.Run(shape, func(t *testing.T) {
+			t.Parallel()
+			var got []string
+			for _, limit := range []int{0, 10} {
+				res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+					db, _ := s.DB("app", postgres.New())
+					db.SetMaxOpenConns(limit)
+					mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, n int)`)
+					s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, 0)`) })
+					for i := range 2 {
+						s.Manual(fmt.Sprintf("p%d", i), 1, func(p *Proc) error {
+							ctx := p.Context()
+							run := func() error {
+								switch shape {
+								case "sleep then tx":
+									tx, err := db.BeginTx(ctx, nil)
+									if err != nil {
+										return err
+									}
+									defer func() { _ = tx.Rollback() }()
+									if _, err := tx.ExecContext(ctx, `UPDATE c SET n = n + $1 WHERE id = 1`, i+1); err != nil {
+										return err
+									}
+									return tx.Commit()
+								case "sleep then conn":
+									conn, err := db.Conn(ctx)
+									if err != nil {
+										return err
+									}
+									defer func() { _ = conn.Close() }()
+									_, err = conn.ExecContext(ctx, `UPDATE c SET n = n + $1 WHERE id = 1`, i+1)
+									return err
+								}
+								_, err := db.ExecContext(ctx, `UPDATE c SET n = n + $1 WHERE id = 1`, i+1)
+								return err
+							}
+							if shape == "goroutine" {
+								var wg sync.WaitGroup
+								var err error
+								wg.Go(func() { err = run() })
+								wg.Wait()
+								if err != nil {
+									return err
+								}
+							} else {
+								time.Sleep(time.Millisecond)
+								if err := run(); err != nil {
+									return err
+								}
+							}
+							_, err := db.ExecContext(ctx, `UPDATE c SET n = n * 2 WHERE id = 1`)
+							return err
+						})
+					}
+				}, []Option{EagerStart(false)}, nil, 0)
+				got = append(got, poolOutcome(res))
+			}
+			if got[0] != got[1] {
+				t.Errorf("uncapped: %s\ncapped at 10: %s", got[0], got[1])
+			}
+		})
 	}
 }

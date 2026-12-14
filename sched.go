@@ -211,6 +211,14 @@ type run struct {
 	prev       *State
 	version    int
 	idleAt     map[*procType]int
+	// poolStuck is when the scheduler began waiting on the clock for pool
+	// waits alone, with committed state at poolStuckVersion and poolGiven
+	// sessions given back. A wait that ends by its own context and is asked
+	// again restarts no wait of the scheduler's, so the bound is kept across
+	// them until something changes.
+	poolStuck        time.Time
+	poolStuckVersion int
+	poolStuckGiven   int64
 	// tick counts the steps taken, ExploreAfter's included, which order the
 	// calls and returns a SequentialModel records in hist.
 	tick atomic.Int64
@@ -1560,8 +1568,21 @@ func (r *run) waitOutside() bool {
 	for _, p := range waiting {
 		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(p.ev)})
 	}
+	limit := outsideWaitLimit
+	if deadline {
+		now, given := time.Now(), r.s.poolGiven.Load()
+		if r.poolStuck.IsZero() || r.poolStuckVersion != r.version || r.poolStuckGiven != given {
+			r.poolStuck, r.poolStuckVersion, r.poolStuckGiven = now, r.version, given
+		}
+		if limit -= now.Sub(r.poolStuck); limit <= 0 {
+			r.s.settled()
+			return false
+		}
+	} else {
+		r.poolStuck = time.Time{}
+	}
 	r.s.publish() // goroutines woken by a timer run while the select waits
-	timeout := time.NewTimer(outsideWaitLimit)
+	timeout := time.NewTimer(limit)
 	defer timeout.Stop()
 	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timeout.C)})
 	// A goroutine one of them started may call into detest first.
@@ -1577,15 +1598,43 @@ func (r *run) waitOutside() bool {
 		return false // nothing reported back in time: left to the quiescence check
 	case len(waiting) + 1, len(waiting) + 2:
 		r.s.settled() // the goroutines woken with it reach detest too
-		return true   // taken in by settle
+		// Processes woken outside detest at the same instant are taken now
+		// too, after the goroutine or the context, as when one of them is
+		// chosen first (see runSync), or which ran before the other would
+		// be the runtime's choice.
+		for _, p := range waiting {
+			select {
+			case e := <-p.ev:
+				r.takeOutside(p, e)
+			default:
+			}
+		}
+		return true
 	}
 	// The process ran alongside nothing detest schedules, but goroutines it
 	// started may still be on their way to detest. Taking them in only once
 	// they all got there keeps which ones are taken in this step independent
 	// of the runtime's timing.
 	r.s.settled()
+	// A process came back from outside detest.
+	r.poolStuck = time.Time{}
 	ev, _ := reflect.TypeAssert[procEvent](v) // p.ev carries only procEvent
-	r.takeOutside(waiting[chosen], ev)
+	// Processes woken at one instant are taken in the order of the
+	// processes, not the order their events arrived in, which the runtime
+	// decides. Each runs on alone as part of this step until its next yield
+	// point, and what it does before, such as a take of a pool's idle
+	// session, would otherwise differ between a run and its replay.
+	for i, p := range waiting {
+		if i == chosen {
+			r.takeOutside(p, ev)
+			continue
+		}
+		select {
+		case e := <-p.ev:
+			r.takeOutside(p, e)
+		default:
+		}
+	}
 	return true
 }
 

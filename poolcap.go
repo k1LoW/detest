@@ -288,6 +288,15 @@ func (sp *sqlPool) startRunLocked(now time.Time) {
 		}
 		sp.idle = slices.Delete(sp.idle, 0, n)
 	}
+	// A run that closed sessions, at a crash or past their lifetime, leaves
+	// fewer, and the next would open new ones at its takes, later than the
+	// first run's were born. New ones made now stand in for those the first
+	// run had, as long as the sessions held from before leave room.
+	for len(sp.idle) < sp.firstIdle && (sp.max == 0 || len(sp.open) < sp.max) {
+		c := sp.newSessionLocked()
+		c.returned = now
+		sp.idle = slices.Insert(sp.idle, 0, c)
+	}
 	sp.cleaning = false
 	sp.startCleanerLocked(now)
 }
@@ -444,6 +453,21 @@ func (sp *sqlPool) connect(ctx context.Context) (_ driver.Conn, err error) {
 	return sp.take(ctx, sp.s.currentAs(func() string { return poolTakePrefix + sp.name }), nil)
 }
 
+// contended reports whether a take by p could leave another process of
+// the run to wait, which the scheduler then orders.
+func (sp *sqlPool) contended(p *Proc) bool {
+	others := 0
+	for _, o := range p.r.procs {
+		if o != p && o.state != stateDone {
+			others++
+		}
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	free := len(sp.idle) + sp.max - len(sp.open) - len(sp.handed) - sp.reserved
+	return free-1 < others
+}
+
 // poolTakePrefix begins the description of a take that took in a goroutine
 // (see refuseTiedTakes).
 const poolTakePrefix = "connect to "
@@ -572,11 +596,13 @@ func (sp *sqlPool) take(ctx context.Context, p *Proc, into *sqlConn) (_ driver.C
 	}()
 	// A take is part of the step the process is in, which runs alone, so
 	// the order of the takes is the order the scheduler runs the steps in.
-	// A process woken outside detest runs on in the order the runtime woke
-	// it, so its take waits for the scheduler. A take of every step would
-	// do as well, but it multiplies the schedules of every test on a capped
-	// pool.
-	if p.syncing {
+	// A process woken outside detest runs on as part of the step that woke
+	// it, before its next yield point, so its take waits for the scheduler
+	// when the order of the takes can decide who waits: when fewer
+	// connections would be left free than there are other processes to ask.
+	// A take that leaves enough is made at once, as an uncapped pool makes
+	// it, so a pool that never fills explores the runs an uncapped one does.
+	if p.syncing && sp.contended(p) {
 		defer sp.s.leave()
 		p.yieldf("connect to %s", sp.name)
 	}
@@ -805,6 +831,7 @@ func (sp *sqlPool) giveBackLocked(c *sqlConn) bool {
 		return false
 	}
 	delete(sp.held, c)
+	sp.s.poolGiven.Add(1)
 	select {
 	case sp.gave <- struct{}{}:
 	default:
