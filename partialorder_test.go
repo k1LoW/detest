@@ -240,6 +240,42 @@ func checkReduction(t *testing.T, name string, model func(t *testing.T, s *Sim),
 	}
 }
 
+// chooseBranchesModel: a step whose data choice decides the table it
+// writes, so that the step reached by one branch touches what the other
+// branch's does not, and a sibling reading only the second branch's table
+// must wake it.
+func chooseBranchesModel(t *testing.T, s *Sim) {
+	db, store := s.DB("app", postgres.New())
+	for _, tbl := range []string{"r0", "r1", "r2"} {
+		mustExec(t, db, "CREATE TABLE "+tbl+" (id int PRIMARY KEY)")
+	}
+	ext := s.External("svc", Failures())
+	var seenR2, seenR1 int
+	s.Seed(func() { seenR2, seenR1 = 0, 0 })
+	s.Manual("p0", 1, func(p *Proc) error {
+		if _, err := db.ExecContext(p.Context(), `INSERT INTO r2 VALUES (1)`); err != nil {
+			return err
+		}
+		return ext.Call(p, store, "b", func(tx *Tx) error {
+			if p.Choose("b", 2) == 0 {
+				return tx.Insert("r0", Row{"id": 1})
+			}
+			return tx.Insert("r1", Row{"id": 1})
+		})
+	})
+	s.Manual("p1", 1, func(p *Proc) error {
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM r2 WHERE id = 1`).Scan(&seenR2)
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM r1 WHERE id = 1`).Scan(&seenR1)
+		return nil
+	})
+	s.AtQuiescence(func(st *State) error {
+		if seenR2 == 1 && seenR1 == 0 && len(st.Rows(store, "r1")) == 1 {
+			return errors.New("p1 saw r2=1, r1=0 before r1=1")
+		}
+		return nil
+	})
+}
+
 func droppedModel(t *testing.T, s *Sim) {
 	q := s.Queue("events", Losses(1))
 	s.Seed(func() {
@@ -699,6 +735,10 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"idle sweeper", idleSweeperModel, nil},
 		{"idle sweeper both under the rule", idleSweeperModel, []Option{idleByReads()}},
 		{"read-only idle sweeper both under the rule", readOnlyIdleSweeperModel, []Option{idleByReads()}},
+		{"choose branches", chooseBranchesModel, []Option{MaxPreemptions(2)}},
+		{"choose branches c=1", chooseBranchesModel, []Option{MaxPreemptions(1)}},
+		{"choose branches unbounded", chooseBranchesModel, nil},
+		{"choose branches iterative", chooseBranchesModel, []Option{MaxPreemptions(2), IterativeBounding()}},
 		{"spawning idle sweeper", effectSweeperModel(true), nil},
 		{"read-locking idle sweeper", effectSweeperModel(false), nil},
 	} {
@@ -727,6 +767,8 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 		{"duplicates", duplicatesModel, []Option{MaxRedeliveries(1)}, false},
 		{"crash tx", crashTxModel, []Option{MaxCrashes(1), MaxPreemptions(2)}, false},
 		{"idle sweeper", idleSweeperModel, nil, false},
+		{"choose branches", chooseBranchesModel, []Option{MaxPreemptions(2)}, false},
+		{"choose branches iterative", chooseBranchesModel, []Option{MaxPreemptions(2), IterativeBounding()}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -783,6 +825,8 @@ func TestPartialOrderCheckpointResumes(t *testing.T) {
 		{"duplicates", duplicatesModel, []Option{MaxRedeliveries(1)}, false},
 		{"crash tx", crashTxModel, []Option{MaxCrashes(1), MaxPreemptions(2), IterativeBounding()}, true},
 		{"idle sweeper", idleSweeperModel, nil, false},
+		{"choose branches", chooseBranchesModel, []Option{MaxPreemptions(2)}, false},
+		{"choose branches iterative", chooseBranchesModel, []Option{MaxPreemptions(2), IterativeBounding()}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()

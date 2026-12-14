@@ -49,7 +49,9 @@ type depEvent struct {
 	kind    string // resume, deliver, start, crash, stall, lose, clock, waitoutside, outside
 	op      uint64 // the operation a resume ran, for the trace hashing of tests
 	choices []int  // the data choices made within the step
-	acc     map[string]bool
+	// lastData is the index in the run's choices of the last of them.
+	lastData int
+	acc      map[string]bool
 	// ci is the index of the step choice in the run's choices, or -1 for a
 	// forced step, an eager start or a barrier. ident is the option taken,
 	// opts every option of the choice in order, ready the processes that
@@ -268,6 +270,7 @@ func (r *run) depChoice(label string, picked int) {
 	}
 	if e := r.dep().cur; e != nil {
 		e.choices = append(e.choices, picked)
+		e.lastData = len(r.choices)
 	}
 }
 

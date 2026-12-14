@@ -20,7 +20,10 @@ package detest
 // does one added as a backtrack point for the bound alone, as the paper on
 // bounded partial order reduction does.
 
-import "strings"
+import (
+	"maps"
+	"strings"
+)
 
 type sleeper struct {
 	ident string
@@ -117,7 +120,13 @@ func (f *frontier) record(r *run, prefix int) {
 	defer f.mu.Unlock()
 	me := f.pushed[prefixKey(r.choices[:prefix])]
 	for _, e := range r.dep().events {
-		if e.ci < 0 || e.ci < prefix-1 {
+		if e.ci < 0 {
+			continue
+		}
+		if e.ci < prefix-1 {
+			if len(e.choices) > 0 && e.lastData >= prefix-1 {
+				f.widen(r.choices[:e.ci], e)
+			}
 			continue
 		}
 		k := prefixKey(r.choices[:e.ci])
@@ -128,6 +137,32 @@ func (f *frontier) record(r *run, prefix int) {
 		_, bounded := r.bound()
 		awake := conservative || e.free || (bounded && e.preempt)
 		f.explored[k] = append(f.explored[k], explored{ident: e.ident, acc: e.acc, conservative: awake})
+	}
+}
+
+// widen adds to the transition e explored from the state prefix leads to
+// what it touched in this run, which took another branch of a data choice
+// made within it. A transition is one step whatever it chooses within, so
+// it sleeps in its siblings' subtrees with what every branch touched, as the
+// siblings run after its whole subtree, every branch of it included.
+// Keeping such a transition awake would be sound too, but would lose the
+// reduction for every external call with Failures, whose outcome is a data
+// choice. f.mu is held.
+func (f *frontier) widen(prefix []choice, e *depEvent) {
+	xs := f.explored[prefixKey(prefix)]
+	for i := len(xs) - 1; i >= 0; i-- {
+		if xs[i].ident != e.ident {
+			continue
+		}
+		acc := maps.Clone(xs[i].acc)
+		if acc == nil {
+			acc = map[string]bool{}
+		}
+		for res, w := range e.acc {
+			acc[res] = acc[res] || w
+		}
+		xs[i].acc = acc
+		return
 	}
 }
 
