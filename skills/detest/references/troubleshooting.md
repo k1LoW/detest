@@ -69,6 +69,8 @@ A process opened a transaction and then, while it is open, used the pool (`db` r
 
 These are progress violations, deadlocks the database cannot detect (through mutexes, a process blocked by a lock nobody will release, or processes holding every connection of a capped pool while they wait for one more). Real findings unless the harness created the mutex wrongly.
 
+A wait for a connection, like a wait on a channel, is reported only once the clock has run as far as detest waits for anything outside it (24 hours of the bubble's clock), as a goroutine detest does not see may give the connection back on a timer. A goroutine that ticks meanwhile, such as a heartbeat or a metrics loop, runs every tick of that time, so the report takes minutes. Stop such a goroutine in the test, or bound it with the process's context and a deadline.
+
 ## `took N steps without changing committed state while nothing else could run`, `gave way to ... N times with no change to committed state`
 
 A process kept stepping, through `p.Step`, a mutex or a query, without a commit or an enqueue, while every other process was done or blocked, or kept giving way to processes that changed nothing either until no other process could run. It is usually a busy-wait whose condition only a process that cannot run any more would make true, or two processes each waiting for the other, which spin for ever in production too. If the processes do that much real work without committing, such as a long transaction with the others waiting on its locks, raise `detest.MaxSpins`.
