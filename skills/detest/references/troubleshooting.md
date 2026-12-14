@@ -49,13 +49,27 @@ Replaying the same choices produced different operations. Look for:
 - goroutines the code starts that sleep before their first call into detest and outlive the run that started them;
 - Go state shared across workers (with `Workers(n)`, the declaration function runs once per worker; avoid package-level state).
 
+## `SetMaxOpenConns was called on a pool of ... while the processes ran`
+
+A process changed the limits of a `database/sql` pool (`SetMaxOpenConns`, `SetMaxIdleConns`) while the run was under way. detest enforces a pool's cap itself, so that which waiting process gets a connection is a scheduler choice, and a limit changed mid-run would leave the waits to database/sql, which picks the waiter at random. Set the limits in the declaration function or in a seed.
+
+## `goroutines detest did not know took connections of a capped pool at once outside a statement`
+
+Goroutines that a process started took connections of a capped pool with `db.Conn` or `Ping` as their first call into detest, in the same step. Such a take tells them apart only by the order the Go runtime ran them in, so detest cannot name them in a way a replay repeats. Let each goroutine run a statement on the pool first, such as one that differs by its arguments, or start the workers from processes of their own (`s.Manual`, `p.Spawn`).
+
+## `a goroutine detest did not know prepared a statement on a pool`
+
+A goroutine that a process started prepared a statement on a capped pool as its first call into detest, as GORM with `PrepareStmt: true` does in a worker. database/sql would make it wait for a connection there, while GORM holds a lock of its own, and detest cannot take the goroutine in at that point. Run a statement on the pool from the goroutine first, prepare the statement in the process, start the workers from processes of their own, or leave `PrepareStmt` off in the test.
+
 ## `waits for ... held by its own open transaction`
 
 A process opened a transaction and then, while it is open, used the pool (`db` rather than `tx`) or called another service that touches the same rows. In production this hangs until a lock timeout. It is usually a real finding; report it as one.
 
-## `closing a cycle of waits ...`, `blocked forever on a lock`
+## `closing a cycle of waits ...`, `blocked forever on a lock`, `blocked forever waiting for a connection`
 
-These are progress violations, deadlocks the database cannot detect (through mutexes, or a process blocked by a lock nobody will release). Real findings unless the harness created the mutex wrongly.
+These are progress violations, deadlocks the database cannot detect (through mutexes, a process blocked by a lock nobody will release, or processes holding every connection of a capped pool while they wait for one more). Real findings unless the harness created the mutex wrongly.
+
+A wait for a connection, like a wait on a channel, is reported only once the clock has run as far as detest waits for anything outside it (24 hours of the bubble's clock), as a goroutine detest does not see may give the connection back on a timer. A goroutine that ticks meanwhile, such as a heartbeat or a metrics loop, runs every tick of that time, so the report takes minutes. Stop such a goroutine in the test, or bound it with the process's context and a deadline.
 
 ## `took N steps without changing committed state while nothing else could run`, `gave way to ... N times with no change to committed state`
 

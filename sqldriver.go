@@ -76,10 +76,11 @@ type sqlConnector struct {
 	db   *DB
 	pool *sql.DB // the pool the connector serves, for PartialOrder
 	id   int     // the pool's number among the simulation's
+	cp   *sqlPool
 }
 
-func (c *sqlConnector) Connect(context.Context) (driver.Conn, error) {
-	return &sqlConn{db: c.db, pool: c.pool, poolID: c.id}, nil
+func (c *sqlConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	return c.cp.connect(ctx)
 }
 
 func (c *sqlConnector) Driver() driver.Driver { return sqlDriver{} }
@@ -95,7 +96,15 @@ type sqlConn struct {
 	db     *DB
 	pool   *sql.DB
 	poolID int
-	tx     *Tx
+	// cp is the pool's model, and born and returned when the session was
+	// opened and last given back, for its limits (see sqlPool).
+	cp  *sqlPool
+	seq int64
+	// lazy marks a connection whose take its first statement makes (see
+	// sqlPool.deferTake).
+	lazy           bool
+	born, returned time.Time
+	tx             *Tx
 	// lastInsertID is MySQL's LAST_INSERT_ID() of the connection: the first
 	// AUTO_INCREMENT value its latest insert that generated one generated.
 	lastInsertID int64
@@ -134,7 +143,9 @@ type sqlConn struct {
 // replacement from a goroutine of its own. A process waits for a
 // connection only while none is idle, so no process waits when it is
 // discarded. database/sql asks before it takes the pool's lock, which
-// Stats takes.
+// Stats takes. A capped pool keeps no connection idle in database/sql, so
+// it keeps every one here, and sqlPool.release makes the same choice
+// against its own idle sessions.
 func (c *sqlConn) IsValid() bool {
 	if c.bad {
 		return false
@@ -165,7 +176,10 @@ func (c *sqlConn) Prepare(query string) (driver.Stmt, error) {
 	}
 	return &sqlStmt{c: c, query: query}, nil
 }
-func (c *sqlConn) Close() error { return nil }
+func (c *sqlConn) Close() error {
+	c.cp.release(c)
+	return nil
+}
 func (c *sqlConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
@@ -200,6 +214,11 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (_ driver.
 	p := c.db.s.currentAs(func() string { return canonical(c.db.name, "begin", opts.Isolation, opts.ReadOnly) })
 	if p.stale() {
 		return nil, errRunOver
+	}
+	if c.lazy {
+		if err := c.cp.bind(ctx, p, c); err != nil {
+			return nil, err
+		}
 	}
 	defer c.db.s.enter(p)()
 	if c.lostNow() {
@@ -519,8 +538,7 @@ func (c *sqlConn) lostNow() bool {
 // server's settings and LAST_INSERT_ID() 0, and that is what the processes
 // see. The connection is not marked bad as a canceled statement's is,
 // because database/sql opens the replacement from its own goroutine, which
-// detest does not schedule, and hands it to a random one of the processes
-// waiting for a connection of a capped pool. The pool keeps one connection
+// detest does not schedule. The pool keeps one connection
 // open instead, which only db.Stats() tells apart. The state it drops was
 // set by a statement that already recorded the pool's connections as shared
 // (see taintPool), so dropping it needs no recording of its own.
@@ -598,6 +616,14 @@ func (c *sqlConn) runQuery(ctx context.Context, query string, named []driver.Nam
 		return nil, 0, err
 	}
 	p := c.db.s.currentAs(func() string { return canonical(c.db.name, query, args) })
+	if c.lazy {
+		if p.stale() {
+			return nil, 0, errRunOver
+		}
+		if err := c.cp.bind(ctx, p, c); err != nil {
+			return nil, 0, err
+		}
+	}
 	if p != nil {
 		if p.stale() {
 			return nil, 0, errRunOver

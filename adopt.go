@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"fmt"
 	"reflect"
 	"runtime"
 	"slices"
@@ -455,6 +456,7 @@ func (r *run) takeAdopted() bool {
 			bi, _ := strconv.ParseUint(b.gid, 10, 64)
 			return ai < bi
 		})
+		r.refuseTiedTakes(ready)
 		for _, np := range ready {
 			r.enlist(np)
 		}
@@ -825,4 +827,23 @@ func (p *Proc) isCaller() bool {
 		return r.current == p
 	}
 	return goroutineID() == p.gid
+}
+
+// refuseTiedTakes refuses a step that took in goroutines of one parent at
+// takes of a capped pool's connection outside a statement, such as
+// db.Conn's, that say no more than which pool they take from. Their names
+// would follow their goroutine ids, which the runtime decides, so a replay
+// could give a name to other code. A take inside a statement is described
+// by the statement (see sqlPool.deferTake).
+func (r *run) refuseTiedTakes(ready []*Proc) {
+	for i := 1; i < len(ready); i++ {
+		a, b := ready[i-1], ready[i]
+		if a.parent != b.parent || a.first != b.first || !strings.HasPrefix(a.first, poolTakePrefix) {
+			continue
+		}
+		if r.pending == nil {
+			r.pending = &violation{kind: "fatal", err: fmt.Errorf("detest: goroutines detest did not know took connections of a capped pool at once outside a statement, such as with db.Conn or Ping, which tells them apart by nothing but the order the runtime ran them in, so a replay would not reproduce which one did what. Let each run a statement on the pool first, or start them from processes of their own")}
+		}
+		return
+	}
 }

@@ -211,6 +211,14 @@ type run struct {
 	prev       *State
 	version    int
 	idleAt     map[*procType]int
+	// poolStuck is when the scheduler began waiting on the clock for pool
+	// waits alone, with committed state at poolStuckVersion and poolGiven
+	// sessions given back. A wait that ends by its own context and is asked
+	// again restarts no wait of the scheduler's, so the bound is kept across
+	// them until something changes.
+	poolStuck        time.Time
+	poolStuckVersion int
+	poolStuckGiven   int64
 	// tick counts the steps taken, ExploreAfter's included, which order the
 	// calls and returns a SequentialModel records in hist.
 	tick atomic.Int64
@@ -427,6 +435,10 @@ type Proc struct {
 	// stmtDone is the Done channel of the context of the statement the
 	// process runs in the driver, which ends its parks there (see wait).
 	stmtDone <-chan struct{}
+	// syncing is set while the scheduler runs the process on as part of
+	// the current step (see runSync), where processes woken together run
+	// in the order the runtime woke them.
+	syncing bool
 	// inSim marks that the process holds the Sim's engine mutex, which it
 	// gives up while parked (see enter).
 	inSim bool
@@ -645,6 +657,9 @@ func (r *run) execute() (v *violation) {
 			r.s.progress.steps.Add(1)
 		}
 		r.settle()
+		if v := r.poolChanged(); v != nil {
+			return v
+		}
 		if r.pending != nil {
 			return r.pending
 		}
@@ -787,6 +802,9 @@ func (r *run) execute() (v *violation) {
 		}
 	}
 	for _, p := range r.procs {
+		if sp, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock {
+			return &violation{kind: "progress", err: fmt.Errorf("process %s blocked forever waiting for %s", p.name, sp.waitingFor())}
+		}
 		if p.state == stateBlockedLock {
 			return &violation{kind: "progress", err: fmt.Errorf("process %s blocked forever on a lock", p.name)}
 		}
@@ -1138,10 +1156,9 @@ func (r *run) startEager() (bool, *violation) {
 		return true, &violation{kind: "fatal", err: &eagerStartError{proc: p.name, what: "called into detest without reaching a yield point"}}
 	}
 	for _, q := range r.procs[first:] {
-		// Blocked outside detest before its first yield point, such as on
-		// the connection of a database/sql pool another process holds, it
-		// goes on once that process lets go, which depends on where it
-		// started.
+		// Blocked before its first yield point, such as on a connection of
+		// a capped pool another process holds, it goes on once that process
+		// lets go, which depends on where it started.
 		// WaitUntil waits for an instant of the clock, which does not move
 		// while a start is left, so where the process started does not
 		// change when it wakes.
@@ -1189,8 +1206,10 @@ func (s *Sim) breakEager(p *Proc, what string) {
 // poolWaits sums the waits for a connection of the simulation's pools.
 func (s *Sim) poolWaits() int64 {
 	var n int64
-	for _, db := range s.sqlDBs {
-		n += db.Stats().WaitCount
+	for _, sp := range s.sqlPools {
+		sp.mu.Lock()
+		n += sp.waits
+		sp.mu.Unlock()
 	}
 	return n
 }
@@ -1488,8 +1507,10 @@ func (r *run) runSync(p *Proc) {
 	prev := r.current
 	p.state = stateReady
 	r.current = p
+	p.syncing = true
 	p.resume <- struct{}{}
 	ev, ok := r.awaitEvent(p)
+	p.syncing = false
 	r.current = prev
 	if !ok {
 		r.parkOutside(p)
@@ -1528,20 +1549,40 @@ func (r *run) leaveOutside(p *Proc) {
 // clock for a process sleeping on a timer.
 func (r *run) waitOutside() bool {
 	var waiting []*Proc
+	deadline := false
 	for _, p := range r.procs {
 		if p.state == stateBlockedOutside {
 			waiting = append(waiting, p)
 		}
+		if _, pool := p.waitLock.(*sqlPool); pool && p.state == stateBlockedLock {
+			// A wait for a connection may end on the clock: its context, a
+			// holder's Tx or Rows that database/sql ends with theirs, or a
+			// goroutine detest does not know giving a session back.
+			deadline = true
+		}
 	}
-	if len(waiting) == 0 {
+	if len(waiting) == 0 && !deadline {
 		return false
 	}
 	cases := make([]reflect.SelectCase, 0, len(waiting)+2)
 	for _, p := range waiting {
 		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(p.ev)})
 	}
+	limit := outsideWaitLimit
+	if deadline {
+		now, given := time.Now(), r.s.poolGiven.Load()
+		if r.poolStuck.IsZero() || r.poolStuckVersion != r.version || r.poolStuckGiven != given {
+			r.poolStuck, r.poolStuckVersion, r.poolStuckGiven = now, r.version, given
+		}
+		if limit -= now.Sub(r.poolStuck); limit <= 0 {
+			r.s.settled()
+			return false
+		}
+	} else {
+		r.poolStuck = time.Time{}
+	}
 	r.s.publish() // goroutines woken by a timer run while the select waits
-	timeout := time.NewTimer(outsideWaitLimit)
+	timeout := time.NewTimer(limit)
 	defer timeout.Stop()
 	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(timeout.C)})
 	// A goroutine one of them started may call into detest first.
@@ -1557,15 +1598,43 @@ func (r *run) waitOutside() bool {
 		return false // nothing reported back in time: left to the quiescence check
 	case len(waiting) + 1, len(waiting) + 2:
 		r.s.settled() // the goroutines woken with it reach detest too
-		return true   // taken in by settle
+		// Processes woken outside detest at the same instant are taken now
+		// too, after the goroutine or the context, as when one of them is
+		// chosen first (see runSync), or which ran before the other would
+		// be the runtime's choice.
+		for _, p := range waiting {
+			select {
+			case e := <-p.ev:
+				r.takeOutside(p, e)
+			default:
+			}
+		}
+		return true
 	}
 	// The process ran alongside nothing detest schedules, but goroutines it
 	// started may still be on their way to detest. Taking them in only once
 	// they all got there keeps which ones are taken in this step independent
 	// of the runtime's timing.
 	r.s.settled()
+	// A process came back from outside detest.
+	r.poolStuck = time.Time{}
 	ev, _ := reflect.TypeAssert[procEvent](v) // p.ev carries only procEvent
-	r.takeOutside(waiting[chosen], ev)
+	// Processes woken at one instant are taken in the order of the
+	// processes, not the order their events arrived in, which the runtime
+	// decides. Each runs on alone as part of this step until its next yield
+	// point, and what it does before, such as a take of a pool's idle
+	// session, would otherwise differ between a run and its replay.
+	for i, p := range waiting {
+		if i == chosen {
+			r.takeOutside(p, ev)
+			continue
+		}
+		select {
+		case e := <-p.ev:
+			r.takeOutside(p, e)
+		default:
+		}
+	}
 	return true
 }
 
@@ -2146,6 +2215,10 @@ type txCancel struct {
 	// conn is set when a goroutine gave back tx's connection outside a
 	// step (see seamTx), whose waiters the scheduler wakes.
 	conn bool
+	// pool is set when a goroutine gave back a connection of a capped pool,
+	// whose waiters the scheduler wakes, or, with p, when p's wait for one
+	// ended with its context.
+	pool *sqlPool
 	// why says in the trace why tx rolls back, when no statement of p was
 	// canceled.
 	why string
@@ -2188,6 +2261,26 @@ func (r *run) takeCancels() bool {
 		}
 		if c.conn {
 			c.tx.wakeConn()
+			continue
+		}
+		if c.pool != nil {
+			if p := c.p; p != nil {
+				if p.state != stateDone {
+					p.state, p.waitLock = stateBlockedOutside, nil
+				}
+				r.note(p, "stops waiting for a connection of %s: its context ended", c.pool.name)
+			} else {
+				c.pool.applyReturns(r)
+			}
+			// Only the waiters that may take a session look again, as one
+			// that began to wait after a connection was given back, or one
+			// whose wait ended left another, may not take it. Those that
+			// could not were not woken for it.
+			for _, w := range r.procs {
+				if w.state == stateBlockedLock && w.waitLock == c.pool && c.pool.canTake(w) {
+					w.state, w.waitLock = stateReady, nil
+				}
+			}
 			continue
 		}
 		if p := c.p; p != nil {
@@ -2460,6 +2553,9 @@ func (s *Sim) newRunMeasuring(prefix []choice, measuring bool) *run {
 	}
 	for _, fn := range s.seeds {
 		fn()
+	}
+	for _, sp := range s.sqlPools {
+		sp.enforce()
 	}
 	return r
 }
