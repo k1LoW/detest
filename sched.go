@@ -511,6 +511,14 @@ func (r *run) chooseAs(label string, n int, step bool) int {
 	if n <= 0 {
 		panic("detest: choose with n <= 0")
 	}
+	if r.over() {
+		// A process the run left parked unwinds with errRunOver, and code
+		// that compensates may choose. Recorded, the choice would be
+		// explored as a branch of a run that has ended, made at a point
+		// no replay of the run's choices reaches the same way.
+		r.want = -1
+		return 0
+	}
 	fp := r.fp
 	picked := 0
 	if r.pos < len(r.prefix) {

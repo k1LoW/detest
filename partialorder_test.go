@@ -285,6 +285,49 @@ func chooseBranchesModel(label string, late bool) func(t *testing.T, s *Sim) {
 	}
 }
 
+// compensatingModel: b compensates when its INSERT fails, which it never
+// does in a run that goes to its end. Under PartialOrder a run can end with
+// b parked at the INSERT, which then fails with errRunOver, and b chooses,
+// through p.Choose with choose or else an external call's outcome, after
+// the run has ended. pad choices of one option before it move that choice
+// past the run's last.
+func compensatingModel(choose bool, pad int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE ins (k int PRIMARY KEY)`)
+		svc := s.External("svc", Failures())
+		refund := s.External("refund")
+		s.Manual("a", 1, func(p *Proc) error {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES (1)`); err != nil {
+				return err
+			}
+			if p.Choose("also", 2) == 1 {
+				return svc.Call(p, store, "q", func(tx *Tx) error {
+					return tx.Insert("ins", Row{"k": 22 + p.Choose("q", 2)})
+				})
+			}
+			return nil
+		})
+		s.Manual("b", 1, func(p *Proc) error {
+			for range pad {
+				p.Choose("pad", 1)
+			}
+			if err := svc.Call(p, store, "e", func(tx *Tx) error { return tx.Insert("ins", Row{"k": 10}) }); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES (0)`)
+			if err != nil {
+				if choose {
+					p.Choose("c", 2)
+				} else {
+					_ = refund.Call(p, store, "refund", func(tx *Tx) error { return nil })
+				}
+			}
+			return err
+		})
+	}
+}
+
 func droppedModel(t *testing.T, s *Sim) {
 	q := s.Queue("events", Losses(1))
 	s.Seed(func() {
@@ -752,6 +795,10 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"choose branches late sibling", chooseBranchesModel("b", true), nil},
 		{"choose branches late sibling c=2", chooseBranchesModel("b", true), []Option{MaxPreemptions(2)}},
 		{"choose branches late sibling iterative", chooseBranchesModel("b", true), []Option{MaxPreemptions(2), IterativeBounding()}},
+		{"compensating with an outcome", compensatingModel(false, 0), nil},
+		{"compensating with an outcome past a choice", compensatingModel(false, 1), nil},
+		{"compensating with a choice", compensatingModel(true, 0), nil},
+		{"compensating with a choice past a choice", compensatingModel(true, 1), nil},
 		{"spawning idle sweeper", effectSweeperModel(true), nil},
 		{"read-locking idle sweeper", effectSweeperModel(false), nil},
 	} {
