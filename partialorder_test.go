@@ -1216,3 +1216,40 @@ func effectSweeperModel(spawn bool) func(t *testing.T, s *Sim) {
 		})
 	}
 }
+
+// Processes the run left parked unwind together, so their choices made
+// after the run ended must touch no state of the run. Run under -race.
+func TestChoicesAfterTheRunEndedTouchNoRunState(t *testing.T) {
+	t.Parallel()
+	model := func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE ins (k int PRIMARY KEY)`)
+		s.Manual("a", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES (0)`)
+			return err
+		})
+		for i, name := range []string{"b", "c", "d"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				_, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES ($1)`, i+1)
+				if err != nil {
+					for range 20 {
+						p.Choose("comp", 2)
+					}
+				}
+				return err
+			})
+		}
+		s.Always(func(st *State) error {
+			if len(st.Rows(store, "ins")) == 1 {
+				return errors.New("a row went in")
+			}
+			return nil
+		})
+	}
+	for _, opts := range [][]Option{nil, {PartialOrder()}} {
+		res, _ := exploreBubble(t, model, opts, nil, 0)
+		if !res.Violated || res.Fatal != nil {
+			t.Fatalf("violated=%v fatal=%v, want a violation", res.Violated, res.Fatal)
+		}
+	}
+}

@@ -515,8 +515,9 @@ func (r *run) chooseAs(label string, n int, step bool) int {
 		// A process the run left parked unwinds with errRunOver, and code
 		// that compensates may choose. Recorded, the choice would be
 		// explored as a branch of a run that has ended, made at a point
-		// no replay of the run's choices reaches the same way.
-		r.want = -1
+		// no replay of the run's choices reaches the same way. Such
+		// processes unwind together, so the choice touches nothing of the
+		// run, not even r.want.
 		return 0
 	}
 	fp := r.fp
