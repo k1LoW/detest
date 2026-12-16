@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.15.0](https://github.com/k1LoW/detest/compare/v0.14.0...v0.15.0) - 2026-12-16
+
+### New Features 🎉
+- feat: add MaxLostCommits to apply a commit and still fail it by @k1LoW in https://github.com/k1LoW/detest/pull/268
+### Fix bug 🐛
+- fix: enforce a capped pool's limit in detest so the scheduler picks its waiters by @k1LoW in https://github.com/k1LoW/detest/pull/271
+### Dependency Updates ⬆️
+- build(deps): bump github.com/klauspost/compress from 1.18.7 to 1.20.2 by @dependabot[bot] in https://github.com/k1LoW/detest/pull/272
+### Other Changes
+- fix: never sleep a step that chose within it under PartialOrder by @k1LoW in https://github.com/k1LoW/detest/pull/279
+
 ## [v0.14.0](https://github.com/k1LoW/detest/compare/v0.13.0...v0.14.0) - 2026-12-02
 
 ### New Features 🎉
