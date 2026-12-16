@@ -262,8 +262,8 @@ func (r *run) depRecordAs(p *Proc, res string, write bool) {
 }
 
 // depChoice records a data choice made within the step.
-func (r *run) depChoice(label string, picked int) {
-	if !r.depOn() || label == "step" {
+func (r *run) depChoice(picked int) {
+	if !r.depOn() {
 		return
 	}
 	if e := r.dep().cur; e != nil {

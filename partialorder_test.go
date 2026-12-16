@@ -240,6 +240,94 @@ func checkReduction(t *testing.T, name string, model func(t *testing.T, s *Sim),
 	}
 }
 
+// chooseBranchesModel: a step whose data choice, under label, decides the
+// table it writes, so that one branch touches what the other does not, and
+// a sibling reading only the second branch's table must wake it. With late,
+// the sibling first makes a choice of its own that only makes it read the
+// first branch's table, so that a run past both choices pushes the sibling
+// before the second branch has run.
+func chooseBranchesModel(label string, late bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		for _, tbl := range []string{"r0", "r1", "r2"} {
+			mustExec(t, db, "CREATE TABLE "+tbl+" (id int PRIMARY KEY)")
+		}
+		ext := s.External("svc", Failures())
+		var seenR2, seenR1, seenR0, c int
+		s.Seed(func() { seenR2, seenR1, seenR0, c = 0, 0, 0, 0 })
+		s.Manual("p0", 1, func(p *Proc) error {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO r2 VALUES (1)`); err != nil {
+				return err
+			}
+			return ext.Call(p, store, "b", func(tx *Tx) error {
+				if p.Choose(label, 2) == 0 {
+					return tx.Insert("r0", Row{"id": 1})
+				}
+				return tx.Insert("r1", Row{"id": 1})
+			})
+		})
+		s.Manual("p1", 1, func(p *Proc) error {
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM r2 WHERE id = 1`).Scan(&seenR2)
+			if late {
+				if c = p.Choose("c", 2); c == 1 {
+					_ = db.QueryRowContext(p.Context(), `SELECT id FROM r0 WHERE id = 1`).Scan(&seenR0)
+				}
+			}
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM r1 WHERE id = 1`).Scan(&seenR1)
+			return nil
+		})
+		s.AtQuiescence(func(st *State) error {
+			if seenR2 == 1 && c == 0 && seenR1 == 0 && len(st.Rows(store, "r1")) == 1 {
+				return errors.New("p1 saw r2=1, r1=0 before r1=1")
+			}
+			return nil
+		})
+	}
+}
+
+// compensatingModel: b compensates when its INSERT fails, which it never
+// does in a run that goes to its end. Under PartialOrder a run can end with
+// b parked at the INSERT, which then fails with errRunOver, and b chooses,
+// through p.Choose with choose or else an external call's outcome, after
+// the run has ended. pad choices of one option before it move that choice
+// past the run's last.
+func compensatingModel(choose bool, pad int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE ins (k int PRIMARY KEY)`)
+		svc := s.External("svc", Failures())
+		refund := s.External("refund")
+		s.Manual("a", 1, func(p *Proc) error {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES (1)`); err != nil {
+				return err
+			}
+			if p.Choose("also", 2) == 1 {
+				return svc.Call(p, store, "q", func(tx *Tx) error {
+					return tx.Insert("ins", Row{"k": 22 + p.Choose("q", 2)})
+				})
+			}
+			return nil
+		})
+		s.Manual("b", 1, func(p *Proc) error {
+			for range pad {
+				p.Choose("pad", 1)
+			}
+			if err := svc.Call(p, store, "e", func(tx *Tx) error { return tx.Insert("ins", Row{"k": 10}) }); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES (0)`)
+			if err != nil {
+				if choose {
+					p.Choose("c", 2)
+				} else {
+					_ = refund.Call(p, store, "refund", func(tx *Tx) error { return nil })
+				}
+			}
+			return err
+		})
+	}
+}
+
 func droppedModel(t *testing.T, s *Sim) {
 	q := s.Queue("events", Losses(1))
 	s.Seed(func() {
@@ -699,6 +787,18 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"idle sweeper", idleSweeperModel, nil},
 		{"idle sweeper both under the rule", idleSweeperModel, []Option{idleByReads()}},
 		{"read-only idle sweeper both under the rule", readOnlyIdleSweeperModel, []Option{idleByReads()}},
+		{"choose branches", chooseBranchesModel("b", false), []Option{MaxPreemptions(2)}},
+		{"choose branches c=1", chooseBranchesModel("b", false), []Option{MaxPreemptions(1)}},
+		{"choose branches unbounded", chooseBranchesModel("b", false), nil},
+		{"choose branches iterative", chooseBranchesModel("b", false), []Option{MaxPreemptions(2), IterativeBounding()}},
+		{"choose branches labeled step", chooseBranchesModel("step", false), []Option{MaxPreemptions(2)}},
+		{"choose branches late sibling", chooseBranchesModel("b", true), nil},
+		{"choose branches late sibling c=2", chooseBranchesModel("b", true), []Option{MaxPreemptions(2)}},
+		{"choose branches late sibling iterative", chooseBranchesModel("b", true), []Option{MaxPreemptions(2), IterativeBounding()}},
+		{"compensating with an outcome", compensatingModel(false, 0), nil},
+		{"compensating with an outcome past a choice", compensatingModel(false, 1), nil},
+		{"compensating with a choice", compensatingModel(true, 0), nil},
+		{"compensating with a choice past a choice", compensatingModel(true, 1), nil},
 		{"spawning idle sweeper", effectSweeperModel(true), nil},
 		{"read-locking idle sweeper", effectSweeperModel(false), nil},
 	} {
@@ -727,6 +827,8 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 		{"duplicates", duplicatesModel, []Option{MaxRedeliveries(1)}, false},
 		{"crash tx", crashTxModel, []Option{MaxCrashes(1), MaxPreemptions(2)}, false},
 		{"idle sweeper", idleSweeperModel, nil, false},
+		{"choose branches", chooseBranchesModel("b", true), []Option{MaxPreemptions(2)}, false},
+		{"choose branches iterative", chooseBranchesModel("b", true), []Option{MaxPreemptions(2), IterativeBounding()}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -768,6 +870,28 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 // its checkpoint, again and again, makes the runs of one exploration to the
 // end in the same order, and the checkpoint holds the records of the states
 // a run still goes through only.
+// A checkpoint saved under PartialOrder before a step that made a data
+// choice stopped sleeping is refused, as its records sleep that step with
+// the accesses of its first branch only.
+func TestPartialOrderCheckpointRefusesRecordsOfSleepingChoices(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		version   int
+		iterative bool
+	}{{8, false}, {9, true}, {11, true}} {
+		path := filepath.Join(t.TempDir(), "ckpt.json")
+		body := fmt.Sprintf(`{"version":%d,"runs":0,"subtrees":[[]],"level":0,"levels":[0]}`, c.version)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f := newFrontier(1, 10)
+		f.partial, f.iterative = true, c.iterative
+		if err := f.load(path); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("is not a checkpoint of this detest: version %d", c.version)) {
+			t.Errorf("version %d: got %v, want a refusal", c.version, err)
+		}
+	}
+}
+
 func TestPartialOrderCheckpointResumes(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -783,6 +907,8 @@ func TestPartialOrderCheckpointResumes(t *testing.T) {
 		{"duplicates", duplicatesModel, []Option{MaxRedeliveries(1)}, false},
 		{"crash tx", crashTxModel, []Option{MaxCrashes(1), MaxPreemptions(2), IterativeBounding()}, true},
 		{"idle sweeper", idleSweeperModel, nil, false},
+		{"choose branches", chooseBranchesModel("b", true), []Option{MaxPreemptions(2)}, false},
+		{"choose branches iterative", chooseBranchesModel("b", true), []Option{MaxPreemptions(2), IterativeBounding()}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1088,5 +1214,42 @@ func effectSweeperModel(spawn bool) func(t *testing.T, s *Sim) {
 			}
 			return ErrIdle
 		})
+	}
+}
+
+// Processes the run left parked unwind together, so their choices made
+// after the run ended must touch no state of the run. Run under -race.
+func TestChoicesAfterTheRunEndedTouchNoRunState(t *testing.T) {
+	t.Parallel()
+	model := func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE ins (k int PRIMARY KEY)`)
+		s.Manual("a", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES (0)`)
+			return err
+		})
+		for i, name := range []string{"b", "c", "d"} {
+			s.Manual(name, 1, func(p *Proc) error {
+				_, err := db.ExecContext(p.Context(), `INSERT INTO ins VALUES ($1)`, i+1)
+				if err != nil {
+					for range 20 {
+						p.Choose("comp", 2)
+					}
+				}
+				return err
+			})
+		}
+		s.Always(func(st *State) error {
+			if len(st.Rows(store, "ins")) == 1 {
+				return errors.New("a row went in")
+			}
+			return nil
+		})
+	}
+	for _, opts := range [][]Option{nil, {PartialOrder()}} {
+		res, _ := exploreBubble(t, model, opts, nil, 0)
+		if !res.Violated || res.Fatal != nil {
+			t.Fatalf("violated=%v fatal=%v, want a violation", res.Violated, res.Fatal)
+		}
 	}
 }

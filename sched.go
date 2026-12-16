@@ -501,8 +501,24 @@ func (s *Sim) currentAs(first func() string) *Proc {
 }
 
 func (r *run) choose(label string, n int) int {
+	return r.chooseAs(label, n, false)
+}
+
+// chooseAs makes a choice, which is the scheduler's choice of the next
+// step when step is set. The label alone does not tell it apart, as a
+// process may pass any label to Choose.
+func (r *run) chooseAs(label string, n int, step bool) int {
 	if n <= 0 {
 		panic("detest: choose with n <= 0")
+	}
+	if r.over() {
+		// A process the run left parked unwinds with errRunOver, and code
+		// that compensates may choose. Recorded, the choice would be
+		// explored as a branch of a run that has ended, made at a point
+		// no replay of the run's choices reaches the same way. Such
+		// processes unwind together, so the choice touches nothing of the
+		// run, not even r.want.
+		return 0
 	}
 	fp := r.fp
 	picked := 0
@@ -546,7 +562,7 @@ func (r *run) choose(label string, n int) int {
 			picked = r.rng.IntN(n)
 		}
 		r.path = hashInt(r.path, int64(picked))
-	} else if r.want >= 0 && label == "step" {
+	} else if r.want >= 0 && step {
 		picked = r.want // PartialOrder's default (see defaultPick), or IterativeBounding's
 	}
 	r.want = -1
@@ -555,11 +571,13 @@ func (r *run) choose(label string, n int) int {
 		// making its last choice wakes what it depends on.
 		r.sleep, r.sleepPending = r.sleepPending, nil
 	}
-	r.depChoice(label, picked)
+	if !step {
+		r.depChoice(picked)
+	}
 	free := 0
 	if r.s.passesByCost() {
 		c := stepCost{before: r.preempts}
-		if label == "step" {
+		if step {
 			c.preempt, r.stepPreempt = r.stepPreempt, nil
 			free = max(slices.Index(c.preempt, false), 0)
 		}
@@ -765,7 +783,7 @@ func (r *run) execute() (v *violation) {
 				r.want = i
 			}
 			r.mixOptions(opts)
-			i = r.choose("step", len(opts))
+			i = r.chooseAs("step", len(opts), true)
 		}
 		o := opts[i]
 		gaveWay, before := r.spinner(), r.version

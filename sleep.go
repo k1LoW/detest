@@ -126,7 +126,12 @@ func (f *frontier) record(r *run, prefix int) {
 		}
 		conservative := e.ci == prefix-1 && me != nil && me.conservative
 		_, bounded := r.bound()
-		awake := conservative || e.free || (bounded && e.preempt)
+		// A step that chose within it is a transition per branch, and a
+		// sibling may be taken while only the first branch has run, as a
+		// deeper run can push the sibling's backtrack point above the
+		// later branches. Widening its accesses as each branch runs comes
+		// too late for that sibling, so it never sleeps.
+		awake := conservative || e.free || (bounded && e.preempt) || len(e.choices) > 0
 		f.explored[k] = append(f.explored[k], explored{ident: e.ident, acc: e.acc, conservative: awake})
 	}
 }

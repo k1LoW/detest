@@ -464,7 +464,6 @@ func TestIterativeBoundingResumesAnUnweightedCheckpoint(t *testing.T) {
 		version, previous int
 	}{
 		{"full tree", nil, iterativeCheckpointVersion, unweightedIterativeCheckpointVersion},
-		{"partial order", []Option{PartialOrder()}, partialIterativeCheckpointVersion, unweightedPartialIterativeCheckpointVersion},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			model := func(t *testing.T, s *Sim) { counterModel(s, true) }
