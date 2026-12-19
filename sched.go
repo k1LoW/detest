@@ -803,6 +803,12 @@ func (r *run) execute() (v *violation) {
 		// Moving off a spinner is fairness, not a preemption: it could not
 		// have gone on, so the switch spends none of the budget.
 		r.apply(o, !r.lead && r.preempting(o))
+		if r.pending != nil {
+			// A step that ends the run disables every other option, even
+			// one, such as a start stopped at its first yield, that touched
+			// nothing it touched.
+			r.depRecord(depAll, true)
+		}
 		r.depEnd()
 		r.wake(stepEvent)
 		r.countSpin(o, before)

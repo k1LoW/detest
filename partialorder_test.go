@@ -827,6 +827,30 @@ func wokenRLockModel(t *testing.T, s *Sim) {
 	}, After(func(st *State) bool { return len(st.Rows(store, "held")) == 1 }))
 }
 
+// unrelatedStartModel: a process panics unlocking a mutex no one holds
+// unless another process locked it first, beside a process touching
+// nothing the two touch, so that with lazy starts the panic ends runs where
+// the unrelated process has started and runs where it has not.
+func unrelatedStartModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE t1 (id text PRIMARY KEY)`)
+	mu := s.Mutex("mu")
+	s.Manual("locker", 1, func(p *Proc) error {
+		mu.Lock()
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES ('locker')`)
+		return err
+	})
+	s.Manual("other", 1, func(p *Proc) error {
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES ('other')`)
+		return err
+	})
+	s.Manual("unlocker", 1, func(p *Proc) error {
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES ('unlocker')`)
+		mu.Unlock()
+		return err
+	})
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -891,6 +915,7 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"mutex wake", mutexWakeModel, nil},
 		{"rw writers", rwWritersModel, nil},
 		{"woken rlock", wokenRLockModel, nil},
+		{"unrelated start", unrelatedStartModel, []Option{EagerStart(false)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
