@@ -741,6 +741,24 @@ func contendedModel(t *testing.T, s *Sim) {
 	})
 }
 
+// crossRUnlockModel: one process read-locks and another releases that read
+// lock, as sync.RWMutex lets a goroutine release one it did not take, so
+// that the release panics when it runs first and the two must not commute.
+func crossRUnlockModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE t1 (id int PRIMARY KEY)`)
+	rw := s.RWMutex("rw")
+	s.Manual("locker", 1, func(p *Proc) error {
+		rw.RLock()
+		return nil
+	})
+	s.Manual("releaser", 1, func(p *Proc) error {
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES (1)`)
+		rw.RUnlock()
+		return err
+	})
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -801,6 +819,7 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"compensating with a choice past a choice", compensatingModel(true, 1), nil},
 		{"spawning idle sweeper", effectSweeperModel(true), nil},
 		{"read-locking idle sweeper", effectSweeperModel(false), nil},
+		{"cross runlock", crossRUnlockModel, []Option{MaxPreemptions(2)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -871,14 +890,15 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 // end in the same order, and the checkpoint holds the records of the states
 // a run still goes through only.
 // A checkpoint saved under PartialOrder before a step that made a data
-// choice stopped sleeping is refused, as its records sleep that step with
-// the accesses of its first branch only.
-func TestPartialOrderCheckpointRefusesRecordsOfSleepingChoices(t *testing.T) {
+// choice stopped sleeping (8, 9 and 11), or before an RUnlock of a read
+// lock the caller did not take became a write (12 and 13), is refused, as
+// its records sleep a step that a later branch depends on.
+func TestPartialOrderCheckpointRefusesOutdatedRecords(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		version   int
 		iterative bool
-	}{{8, false}, {9, true}, {11, true}} {
+	}{{8, false}, {9, true}, {11, true}, {12, false}, {13, true}} {
 		path := filepath.Join(t.TempDir(), "ckpt.json")
 		body := fmt.Sprintf(`{"version":%d,"runs":0,"subtrees":[[]],"level":0,"levels":[0]}`, c.version)
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {

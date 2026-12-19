@@ -968,11 +968,16 @@ func roughly(n float64) int {
 // with the accesses of its first branch only, so a resumed exploration
 // would leave it asleep where a later branch is dependent, and is refused
 // instead. 9 is refused for the same reason.
+//
+// They moved again from 12 and 13 when an RUnlock of a read lock the
+// caller did not take became a write. A record saved before holds it as a
+// read, so a resumed exploration would leave it asleep beside an RLock it
+// does not commute with, and is refused instead.
 const (
 	checkpointVersion                 = 6
 	iterativeCheckpointVersion        = 10
-	partialCheckpointVersion          = 12
-	partialIterativeCheckpointVersion = 13
+	partialCheckpointVersion          = 14
+	partialIterativeCheckpointVersion = 15
 
 	unweightedIterativeCheckpointVersion = 7
 )

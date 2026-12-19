@@ -200,7 +200,11 @@ func (rw *RWMutex) RUnlock() {
 		return // as Mutex.Unlock, the next run resets the read locks
 	}
 	if r := rw.s.run; r != nil {
-		r.depRecord("mutex:"+rw.name, false)
+		// Releasing a read lock the caller did not take depends on whether
+		// another process has taken one yet, and panics if none has, so it
+		// does not commute with an RLock. Releasing its own commutes with
+		// every other read.
+		r.depRecord("mutex:"+rw.name, p == nil || rw.readers[p] == 0)
 	}
 	// A read lock taken by another goroutine of the caller's pod, such as
 	// its parent's, is released before anyone else's, since an adopted
