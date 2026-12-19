@@ -759,6 +759,74 @@ func crossRUnlockModel(t *testing.T, s *Sim) {
 	})
 }
 
+// mutexWakeModel: three processes take one mutex in turn, so that each
+// one that waits takes it in the step its holder's unlock wakes it in.
+func mutexWakeModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, '')`) })
+	mu := s.Mutex("mu")
+	for _, n := range []string{"a", "b", "c"} {
+		s.Manual(n, 1, func(p *Proc) error {
+			mu.Lock()
+			defer mu.Unlock()
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET v = v || $1 WHERE id = 1`, n)
+			return err
+		})
+	}
+}
+
+// rwWritersModel: a reader and two writers take one RWMutex in turn, so
+// that a writer that waits takes it in the step a release wakes it in.
+func rwWritersModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, '')`) })
+	rw := s.RWMutex("rw")
+	s.Manual("reader", 1, func(p *Proc) error {
+		rw.RLock()
+		defer rw.RUnlock()
+		var v string
+		return db.QueryRowContext(p.Context(), `SELECT v FROM c WHERE id = 1`).Scan(&v)
+	})
+	for _, n := range []string{"a", "b"} {
+		s.Manual(n, 1, func(p *Proc) error {
+			rw.Lock()
+			defer rw.Unlock()
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET v = v || $1 WHERE id = 1`, n)
+			return err
+		})
+	}
+}
+
+// wokenRLockModel: a reader waits behind a writer, and a process the writer
+// spawns after unlocking releases a read lock it did not take, so that the
+// release panics unless the reader's woken step has taken the lock first.
+func wokenRLockModel(t *testing.T, s *Sim) {
+	db, store := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE held (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+	rw := s.RWMutex("rw")
+	s.Manual("writer", 1, func(p *Proc) error {
+		rw.Lock()
+		if _, err := db.ExecContext(p.Context(), `INSERT INTO held VALUES (1)`); err != nil {
+			return err
+		}
+		p.WaitUntil(p.Now() + 1)
+		rw.Unlock()
+		p.Spawn("releaser", func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			rw.RUnlock()
+			return err
+		})
+		return nil
+	})
+	s.Manual("reader", 1, func(p *Proc) error {
+		rw.RLock()
+		return nil
+	}, After(func(st *State) bool { return len(st.Rows(store, "held")) == 1 }))
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -820,6 +888,9 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"spawning idle sweeper", effectSweeperModel(true), nil},
 		{"read-locking idle sweeper", effectSweeperModel(false), nil},
 		{"cross runlock", crossRUnlockModel, []Option{MaxPreemptions(2)}},
+		{"mutex wake", mutexWakeModel, nil},
+		{"rw writers", rwWritersModel, nil},
+		{"woken rlock", wokenRLockModel, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -891,8 +962,9 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 // a run still goes through only.
 // A checkpoint saved under PartialOrder before a step that made a data
 // choice stopped sleeping (8, 9 and 11), or before an RUnlock of a read
-// lock the caller did not take became a write (12 and 13), is refused, as
-// its records sleep a step that a later branch depends on.
+// lock the caller did not take became a write and a lock taken after a
+// wait came to be recorded (12 and 13), is refused, as its records sleep a
+// step that a later branch depends on.
 func TestPartialOrderCheckpointRefusesOutdatedRecords(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {

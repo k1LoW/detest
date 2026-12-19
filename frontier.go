@@ -970,9 +970,11 @@ func roughly(n float64) int {
 // instead. 9 is refused for the same reason.
 //
 // They moved again from 12 and 13 when an RUnlock of a read lock the
-// caller did not take became a write. A record saved before holds it as a
-// read, so a resumed exploration would leave it asleep beside an RLock it
-// does not commute with, and is refused instead.
+// caller did not take became a write, and a step that takes a lock after
+// waiting for it came to touch the lock. A record saved before holds the
+// one as a read and the other as touching nothing, so a resumed
+// exploration would leave them asleep beside steps they do not commute
+// with, and is refused instead.
 const (
 	checkpointVersion                 = 6
 	iterativeCheckpointVersion        = 10
