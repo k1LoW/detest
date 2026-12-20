@@ -407,6 +407,13 @@ func (e *depEvent) depConflicts(f *depEvent, global bool) bool {
 	if global && e.writesState() && f.writesState() {
 		return true
 	}
+	// A write of everything, such as a step that ends the run, conflicts
+	// with a step that touched nothing too: the loop below finds no
+	// resource of such a step to overlap, yet the run ending first leaves
+	// the step out.
+	if e.acc[depAll] || f.acc[depAll] {
+		return true
+	}
 	for res, w := range e.acc {
 		for res2, w2 := range f.acc {
 			if (w || w2) && depSameRes(res, res2) {

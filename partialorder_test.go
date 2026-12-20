@@ -1006,6 +1006,51 @@ func rowRetryModel(t *testing.T, s *Sim) {
 	}
 }
 
+// emptyStepModel: a process takes a step that touches nothing, such as an
+// empty transaction, beside one that may panic, which ends the run and so
+// leaves the step out when it comes first. With kind 0 the step is an
+// empty transaction, with 1 a mutex taken inside one, with 2 a wait for the
+// clock.
+func emptyStepModel(kind int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE t0 (id int PRIMARY KEY, v text)`)
+		mu := s.Mutex("mu")
+		s.Manual("a", 1, func(p *Proc) error {
+			ctx := p.Context()
+			var v string
+			_ = db.QueryRowContext(ctx, `SELECT v FROM t0 WHERE id = 100`).Scan(&v)
+			switch kind {
+			case 0, 1:
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if kind == 1 {
+					mu.Lock()
+					mu.Unlock() //nolint:staticcheck // a step that touches nothing is the point
+				}
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+			case 2:
+				p.WaitUntil(p.Now() + 1)
+			}
+			_ = db.QueryRowContext(ctx, `SELECT v FROM t0 WHERE id = 102`).Scan(&v)
+			return nil
+		})
+		s.Manual("b", 1, func(p *Proc) error {
+			var v string
+			_ = db.QueryRowContext(p.Context(), `SELECT v FROM t0 WHERE id = 101`).Scan(&v)
+			_ = db.QueryRowContext(p.Context(), `SELECT v FROM t0 WHERE id = 103`).Scan(&v)
+			if p.Choose("fail", 2) == 1 {
+				panic("boom")
+			}
+			return nil
+		})
+	}
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -1079,6 +1124,9 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"crash wake twice", crashWakeModel, []Option{MaxCrashes(2), MaxPreemptions(1)}},
 		{"crash wake iterative", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1), IterativeBounding()}},
 		{"row retry", rowRetryModel, []Option{MaxPreemptions(2)}},
+		{"empty transaction", emptyStepModel(0), []Option{MaxPreemptions(1)}},
+		{"mutex in an empty transaction", emptyStepModel(1), []Option{MaxPreemptions(1)}},
+		{"clock wait", emptyStepModel(2), []Option{MaxPreemptions(1)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
