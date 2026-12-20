@@ -140,13 +140,16 @@ func outcomeOf(r *run, v *violation) outcome {
 		hashes[e.proc] = h
 	}
 	// What each process returned is part of its history too: a handler
-	// that failed and one that succeeded with the same steps differ.
+	// that failed and one that succeeded with the same steps differ. Only a
+	// process that returned within the run is asked: one the run left
+	// parked, or crashed, sets its error while it unwinds after the run,
+	// at a time the schedule does not decide.
 	for _, p := range r.procs {
 		h, ok := hashes[p.name]
 		if !ok {
 			h = fnvOffset
 		}
-		if p.err != nil {
+		if p.state == stateDone && !p.killed && p.err != nil {
 			h = hashString(h, procNumber.ReplaceAllString(p.err.Error(), "#"))
 		}
 		hashes[p.name] = h
