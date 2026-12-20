@@ -730,7 +730,12 @@ func (r *run) execute() (v *violation) {
 		// The fixed schedule before ExploreAfter's state takes no fault, so
 		// with only faults left it goes on as with nothing to run.
 		leadStuck := r.lead && onlyFaults(opts)
-		if len(opts) == 0 || leadStuck || (r.spinner() != nil || r.turnsSpent()) && onlyFaults(opts) {
+		spun := (r.spinner() != nil || r.turnsSpent()) && onlyFaults(opts)
+		// With only faults left, the run without one is explored too: a
+		// fault may strike, and need not, and the run where none does may
+		// end blocked for ever, which a fault taken every time would hide.
+		declined := !leadStuck && !spun && len(opts) > 0 && onlyFaults(opts) && r.chooseAs("fault", 2, false) == 0
+		if len(opts) == 0 || leadStuck || spun || declined {
 			if r.advanceClock() {
 				r.depBarrier("clock")
 				// A process the clock wakes counts as running, as before. The
@@ -763,7 +768,7 @@ func (r *run) execute() (v *violation) {
 			if p := r.spinner(); p != nil {
 				return &violation{kind: "progress", err: fmt.Errorf("process %s took %d steps without changing committed state while nothing else could run, so it would spin for ever; raise MaxSpins if it does that much work alone", p.name, p.spins)}
 			}
-			if len(opts) == 0 || leadStuck {
+			if len(opts) == 0 || leadStuck || declined {
 				if v := r.eagerUnsound(); v != nil {
 					return v
 				}

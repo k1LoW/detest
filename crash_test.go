@@ -135,3 +135,22 @@ func TestCrashAtCommitReleasesTheLocks(t *testing.T) {
 		})
 	}, MaxCrashes(1))
 }
+
+// A process that returns holding a mutex leaves the other waiting for ever,
+// which a budget of crashes must not hide: with only crashes left, the run
+// in which none strikes is explored too.
+func TestCrashBudgetKeepsTheRunWithoutACrash(t *testing.T) {
+	Explore(t, func(t *testing.T, s *Sim) {
+		mu := s.Mutex("mu")
+		s.Manual("holder", 1, func(p *Proc) error {
+			mu.Lock()
+			return nil
+		})
+		s.Manual("waiter", 1, func(p *Proc) error {
+			mu.Lock()
+			mu.Unlock() //nolint:staticcheck // waiting for the mutex is the point
+			return nil
+		})
+		s.ExpectViolation("blocked forever")
+	}, MaxCrashes(1))
+}

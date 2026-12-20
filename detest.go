@@ -85,7 +85,9 @@ func MaxRedeliveries(n int) Option { return func(s *Sim) { s.maxRedeliveries = n
 // and the message it was handling is redelivered, not having been acked. It
 // checks what durable execution promises: that work a process claimed is
 // recovered when the process dies halfway. A crash kills one process, as
-// detest does not know which processes share a pod.
+// detest does not know which processes share a pod. Where nothing but a
+// fault is left to take, the run in which none strikes is explored too, so
+// that a process left waiting for ever is reported with crashes allowed.
 func MaxCrashes(n int) Option { return func(s *Sim) { s.maxCrashes = n } }
 
 // MaxLostCommits bounds the commits per run whose acknowledgement is lost, 0
