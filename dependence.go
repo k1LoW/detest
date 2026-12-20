@@ -210,6 +210,35 @@ func (r *run) depEnd() {
 	d.cur = nil
 }
 
+// depEndsRun records that the step of e ended the run, such as in a
+// violation, a panic or a cut. Ending the run disables every other option,
+// even one, such as a start stopped at its first yield, that touched nothing
+// the step touched, so the step is made to depend on all of them. It is
+// recorded on the event rather than through depRecord, as what ends the run
+// may be found after the event is closed, such as by an Always invariant.
+func depEndsRun(e *depEvent) {
+	if e != nil {
+		e.acc[depAll] = true
+	}
+}
+
+// depEagerEndsRun is depEndsRun for an eager start. The reduction leaves
+// eager starts out of the steps it races (see reduce), so the step before
+// it, which let the start be taken, such as by ending the process the start
+// replaces, is what the end of the run is put on as well.
+func (r *run) depEagerEndsRun(e *depEvent) {
+	if e == nil {
+		return
+	}
+	depEndsRun(e)
+	for _, x := range slices.Backward(r.dep().events) {
+		if x != e && !x.eager && x.isStep() {
+			depEndsRun(x)
+			return
+		}
+	}
+}
+
 // depCur returns the event of the step being run, or nil between steps.
 func (r *run) depCur() *depEvent {
 	if !r.depOn() || r.depTrace == nil {

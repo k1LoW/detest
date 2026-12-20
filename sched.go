@@ -803,12 +803,6 @@ func (r *run) execute() (v *violation) {
 		// Moving off a spinner is fairness, not a preemption: it could not
 		// have gone on, so the switch spends none of the budget.
 		r.apply(o, !r.lead && r.preempting(o))
-		if r.pending != nil {
-			// A step that ends the run disables every other option, even
-			// one, such as a start stopped at its first yield, that touched
-			// nothing it touched.
-			r.depRecord(depAll, true)
-		}
 		r.depEnd()
 		r.wake(stepEvent)
 		r.countSpin(o, before)
@@ -816,12 +810,15 @@ func (r *run) execute() (v *violation) {
 			r.handoff(gaveWay, before)
 		}
 		if r.pending != nil {
+			depEndsRun(stepEvent)
 			return r.pending
 		}
 		if v := r.checkAlways(); v != nil {
+			depEndsRun(stepEvent)
 			return v
 		}
 		if r.cut {
+			depEndsRun(stepEvent)
 			return nil // only the checks at quiescence are skipped
 		}
 	}
@@ -1165,6 +1162,7 @@ func (r *run) startEager() (bool, *violation) {
 	r.current = cur
 	r.endSpin() // as a start that is picked ends a spin
 	if r.pending != nil {
+		r.depEagerEndsRun(eagerEvent)
 		return true, r.pending
 	}
 	// Explore starts over without EagerStart (see there) when the start did
@@ -1190,7 +1188,11 @@ func (r *run) startEager() (bool, *violation) {
 			return true, &violation{kind: "fatal", err: &eagerStartError{proc: q.name, what: "stopped short of its first yield point"}}
 		}
 	}
-	return true, r.checkAlways()
+	v := r.checkAlways()
+	if v != nil {
+		r.depEagerEndsRun(eagerEvent)
+	}
+	return true, v
 }
 
 // startEffects counts the changes the databases made to their counters of

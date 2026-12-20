@@ -851,6 +851,108 @@ func unrelatedStartModel(t *testing.T, s *Sim) {
 	})
 }
 
+// alwaysEndModel: an Always invariant breaks once "bad" writes before
+// "guard" does, beside a process reading a table neither touches, so that
+// the violation ends runs with the reader at every point.
+func alwaysEndModel(lazy bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE g (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE b (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+		s.Manual("guard", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `INSERT INTO g VALUES (1)`)
+			return err
+		})
+		reads := 2
+		if lazy {
+			reads = 1
+		}
+		s.Manual("other", 1, func(p *Proc) error {
+			for i := range reads {
+				var id int
+				_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = $1`, i).Scan(&id)
+			}
+			return nil
+		})
+		s.Manual("bad", 1, func(p *Proc) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM b WHERE id = 7`).Scan(&id)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO b VALUES (1)`)
+			return err
+		})
+		s.Always(func(st *State) error {
+			if len(st.Rows(store, "b")) == 1 && len(st.Rows(store, "g")) == 0 {
+				return errors.New("b without g")
+			}
+			return nil
+		})
+	}
+}
+
+// eagerPanicModel: the second run of "x" panics in its eager start when
+// the first ended before the clock moved, beside a process writing a table
+// "x" does not touch, so that the panic ends runs with the writer at every
+// point.
+func eagerPanicModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE b (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+	s.Manual("other", 1, func(p *Proc) error {
+		for i := range 2 {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO u VALUES ($1)`, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	s.Manual("x", 2, func(p *Proc) error {
+		if strings.HasSuffix(p.Name(), "#2") {
+			if p.Now() == 0 {
+				panic("started at instant 0")
+			}
+			return nil
+		}
+		var id int
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM b WHERE id = 7`).Scan(&id)
+		if p.Choose("wait", 2) == 0 {
+			p.WaitUntil(1)
+		}
+		_, _ = db.ExecContext(p.Context(), `INSERT INTO b VALUES (1)`)
+		return nil
+	})
+}
+
+// idleCutModel: a sweeper loop goes idle until MaxIdleTicks cuts the run,
+// beside a writer it reads and a process taking a read lock nothing else
+// takes, so that the cut ends runs with the reader at every point.
+func idleCutModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE jobs (id int PRIMARY KEY, status text NOT NULL)`)
+	rw := s.RWMutex("rw")
+	s.Manual("writer", 1, func(p *Proc) error {
+		for i := range 2 {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO jobs VALUES ($1, 'done')`, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	s.Manual("other", 1, func(p *Proc) error {
+		for range 2 {
+			rw.RLock()
+			rw.RUnlock() //nolint:staticcheck // the lock and the unlock are steps touching nothing the others touch
+		}
+		return nil
+	})
+	s.Loop("sweeper", 4, func(p *Proc) error {
+		var id int
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM jobs WHERE id = 99`).Scan(&id)
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM jobs WHERE status = 'todo'`).Scan(&id)
+		return ErrIdle
+	})
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -916,6 +1018,10 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"rw writers", rwWritersModel, nil},
 		{"woken rlock", wokenRLockModel, nil},
 		{"unrelated start", unrelatedStartModel, []Option{EagerStart(false)}},
+		{"always", alwaysEndModel(false), nil},
+		{"always lazy", alwaysEndModel(true), []Option{EagerStart(false)}},
+		{"eager start panic", eagerPanicModel, nil},
+		{"idle cut", idleCutModel, []Option{MaxIdleTicks(1)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
