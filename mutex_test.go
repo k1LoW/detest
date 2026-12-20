@@ -231,3 +231,38 @@ var (
 	_ sync.Locker = (*Mutex)(nil)
 	_ sync.Locker = (*RWMutex)(nil)
 )
+
+// Processes a run leaves parked unwind together once it ends, with no
+// scheduler taking turns, so one reaching a lock then must not take it or
+// queue for it. Run under -race, it shows as a race on the lock's state.
+func TestLockAfterTheRunEnds(t *testing.T) {
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE t0 (id int PRIMARY KEY, v text)`)
+		rw := s.RWMutex("rw")
+		mu := s.Mutex("mu")
+		s.Manual("holder", 1, func(p *Proc) error {
+			rw.Lock()
+			mu.Lock()
+			var v string
+			_ = db.QueryRowContext(p.Context(), `SELECT v FROM t0 WHERE id = 1`).Scan(&v)
+			panic("boom")
+		})
+		for i := range 6 {
+			s.Manual(fmt.Sprintf("w%d", i), 1, func(p *Proc) error {
+				var v string
+				_ = db.QueryRowContext(p.Context(), `SELECT v FROM t0 WHERE id = $1`, 100+i).Scan(&v)
+				rw.Lock()
+				rw.Unlock() //nolint:staticcheck // reaching the lock after the run is the point
+				rw.RLock()
+				rw.RUnlock() //nolint:staticcheck // reaching the lock after the run is the point
+				mu.Lock()
+				mu.Unlock() //nolint:staticcheck // reaching the lock after the run is the point
+				return nil
+			})
+		}
+	}, []Option{MaxPreemptions(0), MaxRuns(300), exploreAll()}, nil, 0)
+	if !res.Violated {
+		t.Fatal("no run panicked")
+	}
+}
