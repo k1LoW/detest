@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -1088,6 +1089,50 @@ func podPanicModel(t *testing.T, s *Sim) {
 	})
 }
 
+// giveUpModel: a poller that gives up after limit polls, beside a worker
+// that inserts the row it polls for and a queue whose consumer touches
+// nothing the two touch. Past MaxSpins the poller is kept out, and the
+// steps of the others restart its count, so a limit above MaxSpins is
+// reached only in some orders of steps that share nothing with it.
+func giveUpModel(limit int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+		q := s.Queue("q")
+		s.Seed(func() { q.SeedMsg(Msg{"id": "m"}) })
+		s.OnMessage("cons", q, func(p *Proc, msg Msg) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = 5`).Scan(&id)
+			return nil
+		})
+		s.Manual("poller", 1, func(p *Proc) error {
+			for range limit {
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES (1)`)
+			return err
+		})
+		s.Manual("worker", 1, func(p *Proc) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = 1`).Scan(&id)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("poller gave up")
+			}
+			return nil
+		})
+	}
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -1165,6 +1210,7 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"mutex in an empty transaction", emptyStepModel(1), []Option{MaxPreemptions(1)}},
 		{"clock wait", emptyStepModel(2), []Option{MaxPreemptions(1)}},
 		{"pod panic", podPanicModel, nil},
+		{"poll past MaxSpins", giveUpModel(250), []Option{MaxPreemptions(1)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()

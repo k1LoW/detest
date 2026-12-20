@@ -23,7 +23,8 @@ package detest
 // runs; it is backtracked as a dependent step. A run cut short, by a
 // violation, MaxIdleTicks or a fatal error, may have left processes enabled
 // that never took the step whose dependences the points come from, so it
-// pushes every sibling in its own region as well. Data and fault choices are
+// pushes every sibling in its own region as well, and so does a run in
+// which a process was kept out for spinning, ignoring the sleep sets. Data and fault choices are
 // pushed in full. The same subtree is pushed once.
 
 import (
@@ -110,7 +111,12 @@ func (s *Sim) reduce(r *run, prefix int, truncated bool, sleepAt func(ci int) ma
 		if v == r.choices[ci].picked {
 			return // the run itself
 		}
-		if z := sleepAt(ci); z != nil && v < len(byCI[ci].opts) && z[byCI[ci].opts[v]] {
+		// A run in which a process was kept out for spinning trusts no
+		// sleep set: how long a process spins depends on steps of others it
+		// shares nothing with, which restart its count, so a sibling that
+		// commutes with a sleeping option by what both touch may still not
+		// reach what the option would.
+		if z := sleepAt(ci); z != nil && !r.spunOut && v < len(byCI[ci].opts) && z[byCI[ci].opts[v]] {
 			return // asleep there: its siblings' subtrees reach what it would
 		}
 		if was, ok := points[backtrackPoint{ci, v}]; !ok || was && !conservative {
