@@ -703,9 +703,7 @@ func (s *Sim) checkShared(f *frontier, worker int) *result {
 		case f.random:
 		case s.partialOrder:
 			f.record(r, len(prefix))
-			// A run in which a process was kept out for spinning pushes every
-			// sibling past the prefix too (see reduce).
-			children = s.reduce(r, len(prefix), v != nil || r.cut || r.pending != nil || r.spunOut, f.sleepAt(r, len(prefix)))
+			children = s.reduce(r, len(prefix), v != nil || r.cut || r.pending != nil, f.sleepAt(r, len(prefix)))
 			f.walked(r.choices)
 		case v == nil || s.exploreAll:
 			children = s.children(r, taken, pass)

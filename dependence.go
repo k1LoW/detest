@@ -222,6 +222,24 @@ func depEndsRun(e *depEvent) {
 	}
 }
 
+// depKeepsOut records that the step of e left its process kept out for
+// spinning. That disables the process, and what lets it run again is the
+// next step of any other process, such as a delivery, a start, a commit to
+// another table or a mere read, which restarts its count or takes a turn,
+// so the step is made to depend on every option, as one that ends the run
+// is, and wakes every sleeper. Recording the count as a resource that every
+// spin step reads would make each read depend on each such step of every
+// other process, and leave little to reduce. The orders in which another
+// process takes a step partway through a spin are left out, so a spinner
+// may be explored with fewer of the step counts the full tree gives it.
+func (r *run) depKeepsOut(e *depEvent) {
+	if e == nil {
+		return
+	}
+	e.acc[depAll] = true
+	r.wake(e)
+}
+
 // depEagerEndsRun is depEndsRun for an eager start. The reduction leaves
 // eager starts out of the steps it races (see reduce), so the step before
 // it, which let the start be taken, such as by ending the process the start

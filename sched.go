@@ -309,8 +309,6 @@ type run struct {
 	// switchFree is set when a step leaves its process unable to go on,
 	// until the next step (see curRunning).
 	switchFree bool
-	// spunOut is set once a process is kept out for spinning (see keptOut).
-	spunOut bool
 	// costs holds, under IterativeBounding without PartialOrder (see
 	// passesByCost), what each choice of the run costs in preemptions,
 	// aligned with choices, and stepPreempt the options of the step choice
@@ -846,7 +844,7 @@ func (r *run) execute() (v *violation) {
 			r.handoff(gaveWay, before)
 		}
 		if r.spinner() != nil || r.turnsSpent() {
-			r.spunOut = true
+			r.depKeepsOut(stepEvent)
 		}
 		if r.pending != nil {
 			depEndsRun(stepEvent)

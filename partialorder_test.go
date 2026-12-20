@@ -1210,7 +1210,6 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"mutex in an empty transaction", emptyStepModel(1), []Option{MaxPreemptions(1)}},
 		{"clock wait", emptyStepModel(2), []Option{MaxPreemptions(1)}},
 		{"pod panic", podPanicModel, nil},
-		{"poll past MaxSpins", giveUpModel(250), []Option{MaxPreemptions(1)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1663,5 +1662,123 @@ func TestChoicesAfterTheRunEndedTouchNoRunState(t *testing.T) {
 		if !res.Violated || res.Fatal != nil {
 			t.Fatalf("violated=%v fatal=%v, want a violation", res.Violated, res.Fatal)
 		}
+	}
+}
+
+// commitsModel: a poller that gives up after limit polls for a row the worker
+// inserts once the clock has moved, beside a committer that commits to a
+// table the two never touch, which restarts the poller's count.
+func commitsModel(limit, commits int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE other (id int PRIMARY KEY)`)
+		s.Manual("poller", 1, func(p *Proc) error {
+			for range limit {
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES (1)`)
+			return err
+		})
+		s.Manual("committer", 1, func(p *Proc) error {
+			for i := range commits {
+				if _, err := db.ExecContext(p.Context(), fmt.Sprintf(`INSERT INTO other VALUES (%d)`, i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		s.Manual("worker", 1, func(p *Proc) error {
+			p.WaitUntil(p.Now() + 1000)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("poller gave up")
+			}
+			return nil
+		})
+	}
+}
+
+// handlerModel: a handler that gives up after limit polls for the row a
+// queue consumer inserts after a read of another table. The consumer's read
+// commits nothing, yet taken while the handler is kept out it lets the
+// handler poll once more.
+func handlerModel(limit int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+		q := s.Queue("q")
+		s.Seed(func() { q.SeedMsg(Msg{"id": "m"}) })
+		s.OnMessage("worker", q, func(p *Proc, msg Msg) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = 5`).Scan(&id)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.Manual("handler", 1, func(p *Proc) error {
+			for range limit {
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("handler gave up")
+			}
+			return nil
+		})
+	}
+}
+
+// Past MaxSpins, the reduction reaches every final state and verdict the
+// full tree reaches, though not every history: how many times a process
+// polls depends on where the steps of others that restart its count fall
+// within its spin, which the reduction does not order.
+func TestPartialOrderReachesEveryVerdictPastMaxSpins(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		model func(t *testing.T, s *Sim)
+		opts  []Option
+	}{
+		{"poller beside a consumer", giveUpModel(250), []Option{MaxPreemptions(1)}},
+		{"poller beside commits", commitsModel(250, 2), []Option{MaxPreemptions(1)}},
+		{"handler of a consumer", handlerModel(201), []Option{MaxPreemptions(2)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			full, fullRes := outcomes(t, c.model, c.opts...)
+			reduced, reducedRes := outcomes(t, c.model, append(slices.Clone(c.opts), PartialOrder())...)
+			for _, u := range reducedRes.Unreached {
+				if !slices.Contains(fullRes.Unreached, u) {
+					t.Errorf("the reduction never meets the Sometimes condition %q, which the full tree meets", u)
+				}
+			}
+			reached := map[string]bool{}
+			for _, o := range reduced {
+				reached[o.state+"|"+o.verdict] = true
+			}
+			for _, o := range full {
+				if !reached[o.state+"|"+o.verdict] {
+					t.Errorf("the reduction misses the verdict %q with the state:\n%s", o.verdict, o.state)
+					reached[o.state+"|"+o.verdict] = true
+				}
+			}
+			t.Logf("%d runs, %d under PartialOrder", len(full), len(reduced))
+		})
 	}
 }
