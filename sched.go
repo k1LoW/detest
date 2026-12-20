@@ -2648,4 +2648,11 @@ func (p *Proc) blockOnRow(w rowWait, holder *Tx) {
 	}
 	p.send(procEvent{kind: evBlocked})
 	p.wait()
+	// The step that wakes here retries the lock, and takes it when it is
+	// free, so it writes the row as the attempt before the wait did. Left
+	// unrecorded, it would commute with another transaction's attempt at
+	// the row, though which of the two takes the lock depends on their order.
+	if w.tx != nil {
+		p.r.depLock(w.tx, w.key)
+	}
 }

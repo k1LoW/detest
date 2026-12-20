@@ -981,6 +981,31 @@ func crashWakeModel(t *testing.T, s *Sim) {
 	})
 }
 
+// rowRetryModel: three transactions update two rows in opposite orders, so
+// that a transaction woken from a row lock wait races another for the row
+// as it retries.
+func rowRetryModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, ''), (2, '')`) })
+	for i, n := range []string{"a", "b", "c"} {
+		first := min(i+1, 2)
+		s.Manual(n, 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			for _, row := range []int{first, 3 - first} {
+				if _, err := tx.ExecContext(p.Context(), `UPDATE c SET v = v || $1 WHERE id = $2`, n, row); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			return tx.Commit()
+		})
+	}
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -1053,6 +1078,7 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"crash wake", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1)}},
 		{"crash wake twice", crashWakeModel, []Option{MaxCrashes(2), MaxPreemptions(1)}},
 		{"crash wake iterative", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1), IterativeBounding()}},
+		{"row retry", rowRetryModel, []Option{MaxPreemptions(2)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
