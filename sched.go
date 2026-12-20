@@ -690,7 +690,7 @@ func (r *run) execute() (v *violation) {
 		if r.s.progress != nil {
 			r.s.progress.steps.Add(1)
 		}
-		r.settle()
+		r.settleKeepingRun()
 		if v := r.poolChanged(); v != nil {
 			return v
 		}
@@ -1178,7 +1178,11 @@ func (r *run) startEager() (bool, *violation) {
 	// What the start set going, such as a goroutine to adopt, runs to its
 	// first yield point too, as it would within the start's step, and what
 	// it does counts as the start's.
+	curWaits := cur != nil && cur.state != stateReady
 	r.settle()
+	if curWaits && cur.state == stateReady {
+		r.switchFree = false // as in settleKeepingRun
+	}
 	eagerEvent := r.depCur()
 	r.depEnd()
 	r.wake(eagerEvent)
@@ -1487,6 +1491,20 @@ func (r *run) awaitEvent(p *Proc) (procEvent, bool) {
 		default:
 			return procEvent{}, false
 		}
+	}
+}
+
+// settleKeepingRun is settle for the top of the step loop. A process back
+// from outside detest there counts as running, as one the clock or
+// waitOutside wakes does: it was woken by no fault, so the reduction does not
+// need the switch from it free, and making it so would change the runs of
+// every model whose process waits outside detest.
+func (r *run) settleKeepingRun() {
+	cur := r.current
+	waits := cur != nil && cur.state != stateReady
+	r.settle()
+	if waits && cur.state == stateReady {
+		r.switchFree = false
 	}
 }
 
