@@ -306,6 +306,9 @@ type run struct {
 	sleepPending []sleeper
 	sleepIn      map[int][]sleeper
 	covered      bool
+	// switchFree is set when a step leaves its process unable to go on,
+	// until the next step (see curRunning).
+	switchFree bool
 	// costs holds, under IterativeBounding without PartialOrder (see
 	// passesByCost), what each choice of the run costs in preemptions,
 	// aligned with choices, and stepPreempt the options of the step choice
@@ -644,7 +647,20 @@ func (r *run) apply(o option, preempt bool) {
 // than a preemption, and a fault takes no step of another process.
 func (r *run) preempting(o option) bool {
 	cur := r.current
-	return !o.kind.fault() && cur != nil && cur.state == stateReady && !r.keptOut(cur) && (o.kind != optResume || o.p != cur)
+	return !o.kind.fault() && r.curRunning() && (o.kind != optResume || o.p != cur)
+}
+
+// curRunning reports whether the current process could go on, so that a
+// switch away from it is a preemption. A process that a step left unable to
+// go on, such as waiting for a lock, makes the next step a free switch even
+// when a fault taken in between wakes it, such as a crash freeing the lock:
+// a fault takes no step, so the process has not run since. Counted as a
+// preemption, the switch would cost one in this order of two independent
+// steps and none in the other, and the reduction relies on their costing
+// the same.
+func (r *run) curRunning() bool {
+	cur := r.current
+	return !r.switchFree && cur != nil && cur.state == stateReady && !r.keptOut(cur)
 }
 
 func (r *run) execute() (v *violation) {
@@ -714,6 +730,11 @@ func (r *run) execute() (v *violation) {
 		if len(opts) == 0 || leadStuck || (r.spinner() != nil || r.turnsSpent()) && onlyFaults(opts) {
 			if r.advanceClock() {
 				r.depBarrier("clock")
+				// A process the clock wakes counts as running, as before. The
+				// clock wakes every sleeper, so the reduction does not need
+				// it free, and making it so would change the runs of every
+				// model that waits for the clock.
+				r.switchFree = false
 				r.sleep = nil // the clock is a step every transition depends on
 				continue
 			}
@@ -724,6 +745,7 @@ func (r *run) execute() (v *violation) {
 			}
 			if r.waitOutside() {
 				r.depBarrier("waitoutside")
+				r.switchFree = false
 				r.sleep = nil // a process back from outside detest is a step every transition depends on
 				continue
 			}
@@ -805,6 +827,10 @@ func (r *run) execute() (v *violation) {
 		r.apply(o, !r.lead && r.preempting(o))
 		r.depEnd()
 		r.wake(stepEvent)
+		if !o.kind.fault() {
+			cur := r.current
+			r.switchFree = cur == nil || cur.state != stateReady || r.keptOut(cur)
+		}
 		r.countSpin(o, before)
 		if gaveWay != nil {
 			r.handoff(gaveWay, before)
@@ -1001,7 +1027,7 @@ func (r *run) enabled() []option {
 	// Resume a runnable process. Preemption bounding: once the budget is spent,
 	// the current process keeps running while it is runnable.
 	cur := r.current
-	curRunnable := cur != nil && cur.state == stateReady
+	curRunnable := cur != nil && cur.state == stateReady && !r.switchFree
 	// A spinning process gives way, spent preemption budget or not, as the
 	// switch is the scheduler's fairness rather than a choice to explore.
 	limit, on := r.bound()

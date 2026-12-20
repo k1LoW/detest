@@ -1,7 +1,6 @@
 package detest
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -228,15 +227,15 @@ func TestIterativeBoundingCheckpointKeepsLevels(t *testing.T) {
 // another pass or estimated from shares of no tree.
 func TestIterativeBoundingCheckpointRefusesLevelsOutsideItsPass(t *testing.T) {
 	for _, body := range []string{
-		`{"version":7,"runs":0,"subtrees":[[]],"level":-1,"levels":[0]}`,
-		`{"version":7,"runs":0,"subtrees":[[]],"level":1,"levels":[2]}`,
-		`{"version":7,"runs":0,"subtrees":[[]],"level":1,"levels":[-1]}`,
-		`{"version":7,"runs":0,"subtrees":[[]],"level":1}`,
-		`{"version":10,"runs":0,"subtrees":[[]],"level":1,"levels":[2],"weights":[1]}`,
-		`{"version":10,"runs":0,"subtrees":[[]],"level":1,"levels":[1]}`,
-		`{"version":10,"runs":0,"subtrees":[[]],"level":1,"levels":[1],"weights":[2]}`,
-		`{"version":10,"runs":0,"subtrees":[[]],"level":1,"levels":[1],"weights":[1],"passRuns":-1}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":-1,"levels":[0],"weights":[1]}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":1,"levels":[2],"weights":[1]}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":1,"levels":[-1],"weights":[1]}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":1,"weights":[1]}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":1,"levels":[1]}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":1,"levels":[1],"weights":[2]}`,
+		`{"version":%d,"runs":0,"subtrees":[[]],"level":1,"levels":[1],"weights":[1],"passRuns":-1}`,
 	} {
+		body := fmt.Sprintf(body, iterativeCheckpointVersion)
 		path := filepath.Join(t.TempDir(), "ckpt.json")
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -449,61 +448,6 @@ func TestIterativeBoundingCheckpointKeepsTheEstimate(t *testing.T) {
 			resumed, _ := explore(t, c.model, append(slices.Clone(opts), MaxRuns(half-half/2)))
 			if !resumed.Estimated || resumed.Remaining != once.Remaining || resumed.Explored != once.Explored {
 				t.Fatalf("resumed: %s\ncut once: %s", resumed.report(), once.report())
-			}
-		})
-	}
-}
-
-// A checkpoint of the version before the estimate is resumed without an
-// estimate for the pass it was saved in, and saved again in that version
-// while the pass goes on, and with an estimate from the next pass on.
-func TestIterativeBoundingResumesAnUnweightedCheckpoint(t *testing.T) {
-	for _, c := range []struct {
-		name              string
-		opts              []Option
-		version, previous int
-	}{
-		{"full tree", nil, iterativeCheckpointVersion, unweightedIterativeCheckpointVersion},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			model := func(t *testing.T, s *Sim) { counterModel(s, true) }
-			bounded := func(n int) []Option { return append([]Option{IterativeBounding(), MaxPreemptions(n)}, c.opts...) }
-			pass0, _ := explore(t, model, bounded(0))
-			pass1, _ := explore(t, model, bounded(1))
-			path := filepath.Join(t.TempDir(), "ckpt.json")
-			t.Setenv("DETEST_CHECKPOINT", path)
-			explore(t, model, append(bounded(2), MaxRuns(pass0.Runs+2)))
-			b, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var ck checkpoint
-			if err := json.Unmarshal(b, &ck); err != nil {
-				t.Fatal(err)
-			}
-			if ck.Version != c.version || (c.opts == nil) != (len(ck.Weights) == len(ck.Subtrees)) || ck.PassRuns != 2 {
-				t.Fatalf("checkpoint %s, want version %d with the pass's runs, and weights without PartialOrder", b, c.version)
-			}
-			ck.Version, ck.Weights, ck.PassRuns = c.previous, nil, 0
-			if b, err = json.Marshal(ck); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, b, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			res, _ := explore(t, model, append(bounded(2), MaxRuns(1)))
-			if res.Estimated || res.CompleteLevel != 0 || strings.Contains(res.report(), "runs left") {
-				t.Fatalf("in the pass it was saved in: %s", res.report())
-			}
-			if b, err = os.ReadFile(path); err != nil {
-				t.Fatal(err)
-			}
-			if want := fmt.Sprintf(`{"version":%d,`, c.previous); !strings.HasPrefix(string(b), want) || strings.Contains(string(b), "weights") || strings.Contains(string(b), "passRuns") {
-				t.Fatalf("saved again as %s, want version %d without weights", b, c.previous)
-			}
-			res, _ = explore(t, model, append(bounded(2), MaxRuns(pass1.Runs-pass0.Runs)))
-			if !res.Estimated || res.CompleteLevel != 1 || !strings.Contains(res.report(), "in the pass of 2 preemptions") {
-				t.Fatalf("in the next pass: %s", res.report())
 			}
 		})
 	}

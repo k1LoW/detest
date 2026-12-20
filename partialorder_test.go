@@ -953,6 +953,34 @@ func idleCutModel(t *testing.T, s *Sim) {
 	})
 }
 
+// crashWakeModel: two readers and a writer of a row under an RWMutex, so
+// that the writer waits behind a reader, and a crash of that reader frees
+// the lock and wakes the writer without a step of its own.
+func crashWakeModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, '')`) })
+	rw := s.RWMutex("rw")
+	for i, n := range []string{"ra", "rb"} {
+		s.Manual(n, 1, func(p *Proc) error {
+			rw.RLock()
+			defer rw.RUnlock()
+			var v string
+			if err := db.QueryRowContext(p.Context(), `SELECT v FROM c WHERE id = 1`).Scan(&v); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO c VALUES ($1, $2)`, 10+i, v)
+			return err
+		})
+	}
+	s.Manual("wa", 1, func(p *Proc) error {
+		rw.Lock()
+		defer rw.Unlock()
+		_, err := db.ExecContext(p.Context(), `UPDATE c SET v = v || 'wa' WHERE id = 1`)
+		return err
+	})
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -1022,6 +1050,9 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"always lazy", alwaysEndModel(true), []Option{EagerStart(false)}},
 		{"eager start panic", eagerPanicModel, nil},
 		{"idle cut", idleCutModel, []Option{MaxIdleTicks(1)}},
+		{"crash wake", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1)}},
+		{"crash wake twice", crashWakeModel, []Option{MaxCrashes(2), MaxPreemptions(1)}},
+		{"crash wake iterative", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1), IterativeBounding()}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()

@@ -163,7 +163,7 @@ func (r *run) depStart(o option, opts []option, ci int) {
 		}
 	}
 	cur := r.current
-	e.free = cur == nil || cur.state != stateReady || r.keptOut(cur)
+	e.free = !r.curRunning()
 	e.preempt = !e.free && (o.kind != optResume || o.p != cur)
 	switch o.kind {
 	case optResume:

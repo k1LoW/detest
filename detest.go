@@ -157,6 +157,9 @@ func MaxSpins(n int) Option { return func(s *Sim) { s.maxSpins = n } }
 
 // MaxPreemptions bounds the context switches away from a runnable process per
 // run (CHESS-style). 0 allows none, and without it the runs are unbounded.
+// A process that stopped to wait, such as for a lock, has not run since, so
+// switching away from it is free even once a fault wakes it, such as a crash
+// freeing the lock.
 // The passes of IterativeBounding with PartialOrder apply the pass's bound
 // instead, up to n, and the replay of a schedule one of them printed applies
 // the bound the schedule carries.
