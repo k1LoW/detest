@@ -249,7 +249,11 @@ func EagerStart(on bool) Option { return func(s *Sim) { s.eagerStart = on } }
 // IterativeBounding, and Workers above one, Random, Prioritized, Shard and
 // DETEST_SHARD are refused with it, and so is a
 // MaxSpins below the default, since the spin verdicts depend on the order
-// of commits the reduction takes as independent. DETEST_CHECKPOINT saves
+// of commits the reduction takes as independent. For the same reason, a
+// process that spins past MaxSpins may be explored with fewer of the step
+// counts the full tree gives it, such as how many times a poll loop polls,
+// since the steps of other processes that restart its count are no
+// dependence the reduction sees. DETEST_CHECKPOINT saves
 // the reduction's records with the subtrees, and a checkpoint saved with it
 // is resumed only with it.
 func PartialOrder() Option { return func(s *Sim) { s.partialOrder = true } }
