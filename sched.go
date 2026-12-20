@@ -692,15 +692,18 @@ func (r *run) execute() (v *violation) {
 		}
 		r.settleKeepingRun()
 		if v := r.poolChanged(); v != nil {
+			r.depLastStepEndsRun()
 			return v
 		}
 		if r.pending != nil {
+			r.depLastStepEndsRun()
 			return r.pending
 		}
 		if r.cut {
 			// A loop cut while the clock advanced or a process outside
 			// settled: its tick is checked as any step, and only the checks
 			// at quiescence are skipped.
+			r.depLastStepEndsRun()
 			return r.checkAlways()
 		}
 		if v := r.eagerUnsound(); v != nil {

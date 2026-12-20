@@ -1051,6 +1051,40 @@ func emptyStepModel(kind int) func(t *testing.T, s *Sim) {
 	}
 }
 
+// podPanicModel: a pod waits on a channel for a goroutine it started and
+// panics once the goroutine signals, which the scheduler finds as it settles
+// before the next step. A reader depends on the goroutine's first write
+// only, so the panic ends runs with the reader before and after its read.
+func podPanicModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE a (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE w (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+	s.Manual("pod", 1, func(p *Proc) error {
+		ctx := p.Context()
+		var id int
+		_ = db.QueryRowContext(ctx, `SELECT id FROM w WHERE id = 7`).Scan(&id)
+		done := make(chan struct{})
+		go func() {
+			_, _ = db.ExecContext(ctx, `INSERT INTO a VALUES (1)`)
+			_, _ = db.ExecContext(ctx, `INSERT INTO a VALUES (2)`)
+			close(done)
+			_, _ = db.ExecContext(ctx, `INSERT INTO a VALUES (3)`)
+		}()
+		<-done
+		panic("pod gave up")
+	})
+	s.Manual("other", 1, func(p *Proc) error {
+		ctx := p.Context()
+		var id int
+		if err := db.QueryRowContext(ctx, `SELECT id FROM a WHERE id = 1`).Scan(&id); err != nil {
+			return err
+		}
+		_, err := db.ExecContext(ctx, `INSERT INTO u VALUES (1)`)
+		return err
+	})
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -1127,6 +1161,7 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"empty transaction", emptyStepModel(0), []Option{MaxPreemptions(1)}},
 		{"mutex in an empty transaction", emptyStepModel(1), []Option{MaxPreemptions(1)}},
 		{"clock wait", emptyStepModel(2), []Option{MaxPreemptions(1)}},
+		{"pod panic", podPanicModel, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()

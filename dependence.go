@@ -227,12 +227,19 @@ func depEndsRun(e *depEvent) {
 // it, which let the start be taken, such as by ending the process the start
 // replaces, is what the end of the run is put on as well.
 func (r *run) depEagerEndsRun(e *depEvent) {
-	if e == nil {
+	depEndsRun(e)
+	r.depLastStepEndsRun()
+}
+
+// depLastStepEndsRun is depEndsRun for an end found between steps, such as
+// a panic of a process the scheduler settles before the next step: the
+// step that ran last set it going.
+func (r *run) depLastStepEndsRun() {
+	if !r.depOn() || r.depTrace == nil {
 		return
 	}
-	depEndsRun(e)
-	for _, x := range slices.Backward(r.dep().events) {
-		if x != e && !x.eager && x.isStep() {
+	for _, x := range slices.Backward(r.depTrace.events) {
+		if !x.eager && x.isStep() {
 			depEndsRun(x)
 			return
 		}
