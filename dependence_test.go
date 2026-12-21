@@ -256,19 +256,23 @@ func TestDependencePinsTheStoredKey(t *testing.T) {
 		db           func(s *Sim) *sql.DB
 		schema, seed string
 		read, write  string
+		readArgs     []any
 	}{
 		{"postgres timestamptz", pg,
 			`CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2026-01-01 00:00:00+00', 0)`,
-			`SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`, `UPDATE t SET v = 1 WHERE k = '2026-01-01T00:00:00Z'`},
+			`SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`, `UPDATE t SET v = 1 WHERE k = '2026-01-01T00:00:00Z'`, nil},
 		{"postgres uuid", pg,
 			`CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('0190a0b0-c0d0-7000-8000-00000000000a', 0)`,
-			`SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`, `UPDATE t SET v = 1 WHERE k = '0190a0b0-c0d0-7000-8000-00000000000a'`},
+			`SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`, `UPDATE t SET v = 1 WHERE k = '0190a0b0-c0d0-7000-8000-00000000000a'`, nil},
 		{"mysql integer", my,
 			`CREATE TABLE t (k int PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES (1, 0)`,
-			`SELECT v FROM t WHERE k = '01'`, `UPDATE t SET v = 1 WHERE k = 1`},
+			`SELECT v FROM t WHERE k = '01'`, `UPDATE t SET v = 1 WHERE k = 1`, nil},
 		{"mysql text compared with a number", my,
 			`CREATE TABLE t (k varchar(8) COLLATE utf8mb4_bin PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('01', 0)`,
-			`SELECT v FROM t WHERE k = 1`, `UPDATE t SET v = 1 WHERE k = '01'`},
+			`SELECT v FROM t WHERE k = 1`, `UPDATE t SET v = 1 WHERE k = '01'`, nil},
+		{"mysql text compared with a time", my,
+			`CREATE TABLE t (k varchar(32) COLLATE utf8mb4_bin PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2026-01-01', 0)`,
+			`SELECT v FROM t WHERE k = ?`, `UPDATE t SET v = 1 WHERE k = '2026-01-01'`, []any{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -279,7 +283,7 @@ func TestDependencePinsTheStoredKey(t *testing.T) {
 				seen := -1
 				s.Seed(func() { seen = -1 })
 				s.Manual("r", 1, func(p *Proc) error {
-					return db.QueryRowContext(p.Context(), tc.read).Scan(&seen)
+					return db.QueryRowContext(p.Context(), tc.read, tc.readArgs...).Scan(&seen)
 				})
 				s.Manual("w", 1, func(p *Proc) error {
 					_, err := db.ExecContext(p.Context(), tc.write)
@@ -337,6 +341,14 @@ func TestDependencePinnedKeys(t *testing.T) {
 			`SELECT v FROM t WHERE k = 1`, nil, "app.t=r"},
 		{"mysql integer with a fraction", my, `CREATE TABLE t (k int PRIMARY KEY, v int)`,
 			`SELECT v FROM t WHERE k = 1.5`, nil, "app.t=r"},
+		{"mysql text compared with a time", my, `CREATE TABLE t (k varchar(32) COLLATE utf8mb4_bin PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = ?`, []any{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, "app.t=r"},
+		{"mysql other column of text compared with a number", my, `CREATE TABLE t (k int PRIMARY KEY, s varchar(8) COLLATE utf8mb4_bin, v int)`,
+			`SELECT v FROM t WHERE k = ? AND s = ?`, []any{1, 2}, "app.t#1=r"},
+		{"postgres other column of boolean compared with an integer", pg, `CREATE TABLE t (k int PRIMARY KEY, b bool, v int)`,
+			`SELECT v FROM t WHERE k = $1 AND b = $2`, []any{1, 1}, "public.t#1=r"},
+		{"postgres other column compared with NULL", pg, `CREATE TABLE t (k int PRIMARY KEY, p int, v int)`,
+			`SELECT v FROM t WHERE k = $1 AND p = $2`, []any{1, nil}, "public.t#1=r"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

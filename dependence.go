@@ -729,6 +729,19 @@ func (x *sqlExec) depPinnedKey(def *tableDef, table, name, alias string, where s
 			for _, side := range [][2]sqlir.Expr{{b.L, b.R}, {b.R, b.L}} {
 				c, isCol := side[0].(*sqlir.ColumnRef)
 				if isCol && (c.Table == "" || qualifies(c.Table, name, alias)) && isValue(side[1]) {
+					if !slices.Contains(def.pk, c.Column) {
+						// Another column only narrows the rows the key names,
+						// so its value need not be one stored value.
+						v, err := x.eval(side[1], nil)
+						if err == nil {
+							v, err = x.columnValue(table, c.Column, v)
+						}
+						if err != nil {
+							return false
+						}
+						vals[c.Column] = v
+						continue
+					}
 					v, ok := x.depStoredValue(def, table, c.Column, side[1])
 					if !ok {
 						return false
@@ -758,7 +771,7 @@ func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt)
 			if err == nil {
 				v, err = x.columnValue(table, c, v)
 			}
-			if err == nil {
+			if err == nil && slices.Contains(def.pk, c) {
 				v, err = x.depStored(table, c, v)
 			}
 			if err != nil {
@@ -784,11 +797,12 @@ func (x *sqlExec) depStored(table, col string, v any) (any, error) {
 
 // depStoredValue returns the value of col that the equality of col with e
 // pins, as the row holding it stores it, or false when e does not pin one
-// stored value. A number compared with a MySQL text column compares as the
-// number each text converts to, so it matches '1' and '01' alike. A value
-// that the column rounds when it stores it, such as 1.5 in an integer
-// column, matches no row of the stored value, which the comparison of the
-// stored value with e finds.
+// stored value. MySQL compares a text column with anything but a string
+// as the value each text converts to (mysqlOperands), so a number matches
+// '1' and '01' alike, and a time '2026-01-01' and '2026-01-01 00:00:00'. A
+// value that the column rounds when it stores it, such as 1.5 in an
+// integer column, matches no row of the stored value, which comparing the
+// stored value with e finds. A comparison that fails pins nothing.
 func (x *sqlExec) depStoredValue(def *tableDef, table, col string, e sqlir.Expr) (any, bool) {
 	v, err := x.eval(e, nil)
 	if err == nil {
@@ -797,8 +811,12 @@ func (x *sqlExec) depStoredValue(def *tableDef, table, col string, e sqlir.Expr)
 	if err != nil {
 		return nil, false
 	}
-	if _, isNum := toFloat(derefValue(boolAsInt(v))); isNum && x.tx.db.kind.InnoDB() && mysqlTextType(def.types[col]) {
-		return nil, false
+	if x.tx.db.kind.InnoDB() && mysqlTextType(def.types[col]) {
+		switch derefValue(v).(type) {
+		case string, []byte:
+		default:
+			return nil, false
+		}
 	}
 	stored, err := x.depStored(table, col, v)
 	if err != nil {
