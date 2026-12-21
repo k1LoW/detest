@@ -687,6 +687,39 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// A key with NULL in a secondary index sorts before every value there,
+		// so it bounds the gap a search below it locks, and an insert past it
+		// goes ahead.
+		Name:   "a NULL in a secondary index key bounds the gap below it",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE a = 1 AND b = 5 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (10, 10, 10)`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		// The record past a range is the key with NULL when it is the next
+		// in the index, and the search locks it.
+		Name:   "a search locks a NULL secondary index key past its range",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20), (30, 30, 30)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE a = 1 AND b > 5 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET a = 2 WHERE id = 9`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
 		// A limited scan along a unique secondary index locks its records,
 		// so it waits for a foreign key check holding one.
 		Name: "a limited scan on a unique index waits for a check's lock",

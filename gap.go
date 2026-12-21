@@ -67,7 +67,7 @@ func sameKey(a, b Row, cols []string) bool {
 	return !slices.ContainsFunc(cols, func(c string) bool { return !sameValue(a[c], b[c]) })
 }
 
-// hasNull reports a key with NULL in one of its columns, which bounds no gap.
+// hasNull reports a key with NULL in one of its columns.
 func (k ixKey) hasNull() bool { return slices.Contains(k, nil) }
 
 // valRange is an interval of values, of a column as columnRanges finds them
@@ -590,7 +590,7 @@ scan:
 		var next Row
 		for _, r := range rows {
 			v := keyOf(r, cols)
-			if v.hasNull() || rg.contains(v) || !rg.hasHi || greater(rg.hi, v) {
+			if rg.contains(v) || !rg.hasHi || greater(rg.hi, v) {
 				continue
 			}
 			if next == nil || greater(keyOf(next, cols), v) {
@@ -622,7 +622,7 @@ scan:
 		gap.hi, gap.hasHi, gap.hiOpen = lv, true, true
 		for _, r := range rows {
 			v := keyOf(r, cols)
-			if v.hasNull() || rg.contains(v) || !rg.hasLo || greater(v, rg.lo) {
+			if rg.contains(v) || !rg.hasLo || greater(v, rg.lo) {
 				continue
 			}
 			if !gap.hasLo || greater(v, gap.lo) {
@@ -865,7 +865,7 @@ func (x *sqlExec) lockRange(table, alias string, where sqlir.Expr, mode lockMode
 		bounds := func(rows []Row) (gap valRange, next Row) {
 			for _, r := range rows {
 				v := keyOf(r, cols)
-				if v.hasNull() || inRange(r) {
+				if inRange(r) {
 					continue
 				}
 				if rg.hasLo {
