@@ -729,11 +729,8 @@ func (x *sqlExec) depPinnedKey(def *tableDef, table, name, alias string, where s
 			for _, side := range [][2]sqlir.Expr{{b.L, b.R}, {b.R, b.L}} {
 				c, isCol := side[0].(*sqlir.ColumnRef)
 				if isCol && (c.Table == "" || qualifies(c.Table, name, alias)) && isValue(side[1]) {
-					v, err := x.eval(side[1], nil)
-					if err == nil {
-						v, err = x.columnValue(table, c.Column, v)
-					}
-					if err != nil {
+					v, ok := x.depStoredValue(def, table, c.Column, side[1])
+					if !ok {
 						return false
 					}
 					vals[c.Column] = v
@@ -761,6 +758,9 @@ func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt)
 			if err == nil {
 				v, err = x.columnValue(table, c, v)
 			}
+			if err == nil {
+				v, err = x.depStored(table, c, v)
+			}
 			if err != nil {
 				return ""
 			}
@@ -768,6 +768,47 @@ func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt)
 		}
 	}
 	return depKeyOf(def, vals)
+}
+
+// depStored is v as checkTypes stores it in the column col of table, so that
+// two spellings of one value, such as '2026-01-01 00:00:00+00' and
+// '2026-01-01T00:00:00Z' for a timestamptz, give the key the engine gives
+// the row.
+func (x *sqlExec) depStored(table, col string, v any) (any, error) {
+	row := Row{col: v}
+	if err := x.checkTypes(table, row); err != nil {
+		return nil, err
+	}
+	return row[col], nil
+}
+
+// depStoredValue returns the value of col that the equality of col with e
+// pins, as the row holding it stores it, or false when e does not pin one
+// stored value. A number compared with a MySQL text column compares as the
+// number each text converts to, so it matches '1' and '01' alike. A value
+// that the column rounds when it stores it, such as 1.5 in an integer
+// column, matches no row of the stored value, which the comparison of the
+// stored value with e finds.
+func (x *sqlExec) depStoredValue(def *tableDef, table, col string, e sqlir.Expr) (any, bool) {
+	v, err := x.eval(e, nil)
+	if err == nil {
+		v, err = x.columnValue(table, col, v)
+	}
+	if err != nil {
+		return nil, false
+	}
+	if _, isNum := toFloat(derefValue(boolAsInt(v))); isNum && x.tx.db.kind.InnoDB() && mysqlTextType(def.types[col]) {
+		return nil, false
+	}
+	stored, err := x.depStored(table, col, v)
+	if err != nil {
+		return nil, false
+	}
+	eq, err := x.eval(&sqlir.BinaryExpr{Op: "=", L: &sqlir.ColumnRef{Column: col}, R: e}, rowEnv(table, Row{col: stored}))
+	if b, ok := derefValue(eq).(bool); err != nil || !ok || !b {
+		return nil, false
+	}
+	return stored, true
 }
 
 // depKeyOf returns the identity of the row whose primary key is vals, as
