@@ -129,7 +129,12 @@ func outcomeOf(r *run, v *violation) outcome {
 		}
 		var acc []string
 		for res, w := range e.acc {
-			if res == "waits" {
+			// depAll is the reduction's own mark on a step whose order it
+			// must keep, such as one that ends the run or keeps a spinner
+			// out, put on the step as the run goes, not something the
+			// process touched. Hashed, two runs that differ only in where
+			// the mark fell would read as two histories.
+			if res == "waits" || res == depAll {
 				continue
 			}
 			acc = append(acc, fmt.Sprintf("%s=%v", res, w))
@@ -1210,6 +1215,9 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"mutex in an empty transaction", emptyStepModel(1), []Option{MaxPreemptions(1)}},
 		{"clock wait", emptyStepModel(2), []Option{MaxPreemptions(1)}},
 		{"pod panic", podPanicModel, nil},
+		{"poll past MaxSpins", giveUpModel(250), []Option{MaxPreemptions(1)}},
+		{"two pollers past MaxSpins", twoPollersModel(320, 150, false), []Option{MaxPreemptions(1)}},
+		{"two pollers past MaxSpins beside a worker", twoPollersModel(320, 150, true), []Option{MaxPreemptions(1)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1739,6 +1747,48 @@ func handlerModel(limit int) func(t *testing.T, s *Sim) {
 		s.AtQuiescence(func(st *State) error {
 			if len(st.Rows(store, "gaveup")) > 0 {
 				return errors.New("handler gave up")
+			}
+			return nil
+		})
+	}
+}
+
+// twoPollersModel: two processes that give up after their limits of polls
+// for the row a worker inserts after waiting for the clock, or that no one
+// inserts. Past MaxSpins they give way to each other, and past MaxSpins
+// such turns both are kept out, which ends the run with a progress
+// violation when nothing else can run.
+func twoPollersModel(limA, limB int, worker bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id text PRIMARY KEY)`)
+		for _, c := range []struct {
+			name  string
+			limit int
+		}{{"a", limA}, {"b", limB}} {
+			s.Manual(c.name, 1, func(p *Proc) error {
+				for range c.limit {
+					var id int
+					err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+					if !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+				}
+				_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES ($1)`, c.name)
+				return err
+			})
+		}
+		if worker {
+			s.Manual("worker", 1, func(p *Proc) error {
+				p.WaitUntil(p.Now() + 1000)
+				_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+				return err
+			})
+		}
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("a poller gave up")
 			}
 			return nil
 		})
