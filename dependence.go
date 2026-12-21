@@ -716,8 +716,10 @@ func (x *sqlExec) depPinnedKey(def *tableDef, table, name, alias string, where s
 	if where == nil {
 		return ""
 	}
+	if depConstrainedDomain(def) {
+		return ""
+	}
 	vals := map[string]any{}
-	storable := !depConstrainedDomain(def)
 	var walk func(e sqlir.Expr) bool
 	walk = func(e sqlir.Expr) bool {
 		b, ok := e.(*sqlir.BinaryExpr)
@@ -735,7 +737,7 @@ func (x *sqlExec) depPinnedKey(def *tableDef, table, name, alias string, where s
 				}
 				// Another column only narrows the rows the key names, so its
 				// value need not be one stored value.
-				if !storable || !slices.Contains(def.pk, c.Column) {
+				if !slices.Contains(def.pk, c.Column) {
 					v, err := x.eval(side[1], nil)
 					if err == nil {
 						v, err = x.columnValue(table, c.Column, v)
@@ -764,8 +766,10 @@ func (x *sqlExec) depPinnedKey(def *tableDef, table, name, alias string, where s
 // depInsertKey returns the key of the row an INSERT of one row gives, as
 // the column stores it, or "".
 func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt) string {
+	if depConstrainedDomain(def) {
+		return ""
+	}
 	vals := map[string]any{}
-	storable := !depConstrainedDomain(def)
 	cols := s.Columns
 	if len(cols) == 0 {
 		cols = def.columns // the row gives every column in declaration order
@@ -776,7 +780,7 @@ func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt)
 			if err == nil {
 				v, err = x.columnValue(table, c, v)
 			}
-			if err == nil && storable && slices.Contains(def.pk, c) {
+			if err == nil && slices.Contains(def.pk, c) {
 				v, err = x.depStored(table, c, v)
 			}
 			if err != nil {
@@ -789,9 +793,10 @@ func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt)
 }
 
 // depConstrainedDomain reports whether def has a column of a domain with a
-// constraint, of which checkTypes refuses every write, so that the key of
-// its rows, which SeedRow alone writes and keeps as given, is the one
-// written.
+// constraint, of which checkTypes refuses every write. SeedRow alone writes
+// its rows and keeps them as given, which the engine still matches by other
+// spellings of a key, so a statement on such a table is recorded on the
+// table rather than on a key.
 func depConstrainedDomain(def *tableDef) bool {
 	for _, t := range def.types {
 		if t == constrainedDomain {
@@ -804,8 +809,8 @@ func depConstrainedDomain(def *tableDef) bool {
 // depStored is v as checkTypes stores it in the column col of table, so that
 // two spellings of one value, such as '2026-01-01 00:00:00+00' and
 // '2026-01-01T00:00:00Z' for a timestamptz, give the key the engine gives
-// a row SQL wrote. SeedRow refuses a value stored otherwise (seedStored),
-// so a seeded row has that key too.
+// a row SQL wrote. SeedRow stores a key the same way (seedStored), so a
+// seeded row has that key too.
 func (x *sqlExec) depStored(table, col string, v any) (any, error) {
 	row := Row{col: v}
 	if err := x.checkTypes(table, row); err != nil {
