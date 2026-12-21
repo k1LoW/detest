@@ -110,6 +110,10 @@ func explore(t *testing.T, fn func(t *testing.T, s *Sim), opts []Option) (*resul
 		// since switching inside one would leave the frontier, a checkpoint
 		// and the other workers holding subtrees of another tree.
 		lazy string
+		// unreduced says why PartialOrder was dropped, once a run under it
+		// kept a process out for spinning, which starts the exploration
+		// over without it, as lazy does.
+		unreduced string
 	)
 	var timer *time.Timer
 	defer func() {
@@ -140,16 +144,22 @@ func explore(t *testing.T, fn func(t *testing.T, s *Sim), opts []Option) (*resul
 		if in != nil {
 			in.watch(f)
 		}
-		if ckpt != "" && lazy == "" {
+		if unreduced != "" {
+			f.partial = false
+		}
+		if ckpt != "" && lazy == "" && unreduced == "" {
 			if err := f.load(ckpt); err != nil {
 				t.Fatal(err)
 			}
-			lazy = f.lazy
+			lazy, unreduced = f.lazy, f.unreduced
 		}
-		f.lazy = lazy
-		runOpts := opts
+		f.lazy, f.unreduced = lazy, unreduced
+		runOpts := slices.Clip(opts)
 		if lazy != "" {
-			runOpts = append(slices.Clip(opts), withoutEagerStart(lazy))
+			runOpts = append(runOpts, withoutEagerStart(lazy))
+		}
+		if unreduced != "" {
+			runOpts = append(runOpts, withoutPartialOrder(unreduced))
 		}
 		// A pass of its own, so that the watchdog stops however the pass
 		// ends, a t.Fatal of the declaration function included.
@@ -177,6 +187,11 @@ func explore(t *testing.T, fn func(t *testing.T, s *Sim), opts []Option) (*resul
 		var draw *eagerStartError
 		if lazy == "" && errors.As(res.Fatal, &draw) {
 			lazy = draw.Error()
+			continue
+		}
+		var spun *spinOutError
+		if unreduced == "" && errors.As(res.Fatal, &spun) {
+			unreduced = spun.Error()
 			continue
 		}
 		break
@@ -395,7 +410,7 @@ func exploreBubble(t *testing.T, fn func(t *testing.T, s *Sim), opts []Option, f
 		}
 		res.strategy = s.strategy
 		res.eager, res.lazy = s.eagerStart, s.lazy
-		res.partial = s.partialOrder
+		res.partial, res.unreduced = s.partialOrder, s.unreduced
 		res.after = s.exploreAfter != nil
 		expect = s.expect
 	})

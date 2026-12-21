@@ -184,12 +184,27 @@ func outcomeOf(r *run, v *violation) outcome {
 func outcomes(t *testing.T, model func(t *testing.T, s *Sim), opts ...Option) ([]outcome, *result) {
 	t.Helper()
 	var out []outcome
+	var reduced []bool
 	opts = append(opts, exploreAll(), func(s *Sim) {
-		s.depObserve = func(r *run, v *violation) { out = append(out, outcomeOf(r, v)) }
+		s.depObserve = func(r *run, v *violation) {
+			out = append(out, outcomeOf(r, v))
+			reduced = append(reduced, r.reduced)
+		}
 	})
 	res, _ := exploreBubble(t, model, opts, nil, 0)
 	if res.Fatal != nil {
 		t.Fatal(res.Fatal)
+	}
+	if res.unreduced != "" {
+		// The runs made under the reduction before it was dropped are no
+		// runs of the exploration that reports, which starts over.
+		var kept []outcome
+		for i, o := range out {
+			if !reduced[i] {
+				kept = append(kept, o)
+			}
+		}
+		out = kept
 	}
 	if !res.Complete && !res.Violated {
 		t.Fatalf("the exploration did not finish: %s", res.report())
@@ -1218,6 +1233,9 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"poll past MaxSpins", giveUpModel(250), []Option{MaxPreemptions(1)}},
 		{"two pollers past MaxSpins", twoPollersModel(320, 150, false), []Option{MaxPreemptions(1)}},
 		{"two pollers past MaxSpins beside a worker", twoPollersModel(320, 150, true), []Option{MaxPreemptions(1)}},
+		{"poll count stored", pollCountModel(2, 150), []Option{MaxPreemptions(1)}},
+		{"poller beside commits", commitsModel(250, 2), []Option{MaxPreemptions(1)}},
+		{"handler of a consumer", handlerModel(201), []Option{MaxPreemptions(2)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1795,40 +1813,91 @@ func twoPollersModel(limA, limB int, worker bool) func(t *testing.T, s *Sim) {
 	}
 }
 
-// Past MaxSpins, the reduction reaches every final state and verdict the
-// full tree reaches, though not every history: how many times a process
-// polls depends on where the steps of others that restart its count fall
-// within its spin, which the reduction does not order.
-func TestPartialOrderReachesEveryVerdictPastMaxSpins(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		model func(t *testing.T, s *Sim)
-		opts  []Option
-	}{
-		{"poller beside a consumer", giveUpModel(250), []Option{MaxPreemptions(1)}},
-		{"poller beside commits", commitsModel(250, 2), []Option{MaxPreemptions(1)}},
-		{"handler of a consumer", handlerModel(201), []Option{MaxPreemptions(2)}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			full, fullRes := outcomes(t, c.model, c.opts...)
-			reduced, reducedRes := outcomes(t, c.model, append(slices.Clone(c.opts), PartialOrder())...)
-			for _, u := range reducedRes.Unreached {
-				if !slices.Contains(fullRes.Unreached, u) {
-					t.Errorf("the reduction never meets the Sometimes condition %q, which the full tree meets", u)
+// pollCountModel: a poller that polls until a worker, waiting for the
+// clock, inserts the row it waits for, and stores how many polls it took,
+// beside a committer to another table. Where the commits fall within the
+// spin decides the count, so a reduction that orders only the step that
+// keeps the poller out misses the counts, and an invariant over them.
+func pollCountModel(commits, bad int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE polls (n int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE other (id int PRIMARY KEY)`)
+		s.Manual("poller", 1, func(p *Proc) error {
+			n := 0
+			for {
+				n++
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
 				}
 			}
-			reached := map[string]bool{}
-			for _, o := range reduced {
-				reached[o.state+"|"+o.verdict] = true
-			}
-			for _, o := range full {
-				if !reached[o.state+"|"+o.verdict] {
-					t.Errorf("the reduction misses the verdict %q with the state:\n%s", o.verdict, o.state)
-					reached[o.state+"|"+o.verdict] = true
-				}
-			}
-			t.Logf("%d runs, %d under PartialOrder", len(full), len(reduced))
+			_, err := db.ExecContext(p.Context(), `INSERT INTO polls VALUES ($1)`, n)
+			return err
 		})
+		s.Manual("committer", 1, func(p *Proc) error {
+			for i := range commits {
+				if _, err := db.ExecContext(p.Context(), fmt.Sprintf(`INSERT INTO other VALUES (%d)`, i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		s.Manual("worker", 1, func(p *Proc) error {
+			p.WaitUntil(p.Now() + 1000)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			for _, r := range st.Rows(store, "polls") {
+				if r.Int("n") == bad {
+					return fmt.Errorf("polled %d times", bad)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// A run under PartialOrder that keeps a process out for spinning starts the
+// exploration over without the reduction, which then finds the violation
+// that rests on where the commits fall within the spin, reports why it
+// dropped the reduction, and prints a schedule that replays without it.
+func TestPartialOrderDroppedForASpinner(t *testing.T) {
+	model := pollCountModel(1, 150)
+	res, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1)})
+	if !res.Violated || res.partial || !strings.Contains(res.unreduced, "poller#1 spun past MaxSpins") {
+		t.Fatalf("got %s", res.report())
+	}
+	if !strings.Contains(res.report(), "explored without PartialOrder, as poller#1 spun past MaxSpins") {
+		t.Errorf("the report does not say the reduction was dropped:\n%s", res.report())
+	}
+	if strings.HasPrefix(res.Schedule, readsPrefix) {
+		t.Errorf("the schedule %q replays under the reduction's rule, which the runs were not explored under", res.Schedule)
+	}
+	replayed, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1), Replay(res.Schedule)})
+	if !replayed.Violated || replayed.Err.Error() != res.Err.Error() {
+		t.Errorf("the schedule does not replay the violation: got %s", replayed.report())
+	}
+}
+
+// A checkpoint of an exploration that dropped PartialOrder resumes without
+// it, in the tree its subtrees belong to.
+func TestPartialOrderDroppedAcrossACheckpoint(t *testing.T) {
+	ckpt := filepath.Join(t.TempDir(), "ckpt.json")
+	t.Setenv("DETEST_CHECKPOINT", ckpt)
+	model := pollCountModel(1, 150)
+	first, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1), MaxRuns(1)})
+	if first.Violated || first.Checkpoint == "" || first.unreduced == "" {
+		t.Fatalf("got %s", first.report())
+	}
+	rest, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1)})
+	if !rest.Violated || rest.unreduced == "" || rest.partial {
+		t.Fatalf("resumed, got %s", rest.report())
 	}
 }

@@ -325,6 +325,10 @@ type run struct {
 	// lostCommits counts the commits whose acknowledgement was lost, for
 	// MaxLostCommits.
 	lostCommits int
+	// reduced is a run of the exploration under PartialOrder, which ends
+	// it once a process spins out (see spinOutError). A replay, a shrink
+	// or a retrace goes on, as it only remakes a run.
+	reduced bool
 }
 
 // stepCost is what the alternatives of a choice cost under
@@ -843,8 +847,19 @@ func (r *run) execute() (v *violation) {
 		if gaveWay != nil {
 			r.handoff(gaveWay, before)
 		}
-		if r.spinner() != nil || r.turnsSpent() {
-			r.depKeepsOut(stepEvent)
+		if r.reduced && (r.spinner() != nil || r.turnsSpent()) {
+			// Ordering only the step that keeps the spinner out, as the
+			// step of every other process lets it run again, still misses
+			// the steps that restart its count within the spin, and so the
+			// spin counts an application stores or branches on. Recording
+			// those makes every pair of steps depend on each other, since
+			// every step either counts a spin, ends one or commits, all of
+			// which the spin state reads, which leaves nothing to reduce.
+			procs := procNames(r.spinners)
+			if p := r.spinner(); p != nil {
+				procs = p.name
+			}
+			return &violation{kind: "fatal", err: &spinOutError{procs: procs}}
 		}
 		if r.pending != nil {
 			depEndsRun(stepEvent)

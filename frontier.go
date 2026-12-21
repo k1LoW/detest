@@ -34,6 +34,8 @@ type frontier struct {
 	wake    []chan struct{} // per worker, buffered so a wakeup is never lost
 	waiting []bool
 	stack   []subtree // LIFO keeps the order depth first and the stack small
+	// unreduced is why PartialOrder was dropped, if it was (see Explore).
+	unreduced string
 	// iterative is IterativeBounding, under which the tree is explored in
 	// one pass per level, each from the root and depth first, leaving out
 	// the subtrees whose prefix costs more preemptions than level, or under
@@ -661,6 +663,7 @@ func (s *Sim) checkShared(f *frontier, worker int) *result {
 		}
 		f.mu.Unlock()
 		r := s.newRun(prefix)
+		r.reduced = s.partialOrder
 		if s.partialOrder {
 			f.mu.Lock()
 			r.sleepPending = f.sleepFor(prefix)
@@ -773,7 +776,7 @@ func (f *frontier) merge(results []*result, workers int) *result {
 		merged.MaxDepth = max(merged.MaxDepth, r.MaxDepth)
 		merged.Shard = r.Shard
 		merged.strategy = r.strategy
-		merged.eager, merged.lazy, merged.partial, merged.after = r.eager, r.lazy, r.partial, r.after
+		merged.eager, merged.lazy, merged.partial, merged.unreduced, merged.after = r.eager, r.lazy, r.partial, r.unreduced, r.after
 		if r.Replay {
 			// A replay does not go through the frontier, so its cut is its own.
 			merged.Replay, merged.Schedule = true, r.Schedule
@@ -799,7 +802,7 @@ func (f *frontier) merge(results []*result, workers int) *result {
 	}
 	if best != nil {
 		v := *best
-		v.Runs, v.CutRuns, v.MaxDepth, v.Workers, v.Unsupported, v.Shared, v.strategy, v.eager, v.lazy, v.partial, v.after = merged.Runs, merged.CutRuns, merged.MaxDepth, workers, merged.Unsupported, merged.Shared, merged.strategy, merged.eager, merged.lazy, merged.partial, merged.after
+		v.Runs, v.CutRuns, v.MaxDepth, v.Workers, v.Unsupported, v.Shared, v.strategy, v.eager, v.lazy, v.partial, v.unreduced, v.after = merged.Runs, merged.CutRuns, merged.MaxDepth, workers, merged.Unsupported, merged.Shared, merged.strategy, merged.eager, merged.lazy, merged.partial, merged.unreduced, merged.after
 		return &v
 	}
 	return merged
@@ -1015,6 +1018,9 @@ type checkpoint struct {
 	// Lazy is why EagerStart was dropped, so that a resumed exploration
 	// goes on in the tree its subtrees belong to.
 	Lazy string `json:"lazy,omitempty"`
+	// Unreduced is why PartialOrder was dropped, so that a resumed
+	// exploration goes on without it, in the tree its subtrees belong to.
+	Unreduced string `json:"unreduced,omitempty"`
 	// After is whether the exploration ran under ExploreAfter, whose tree
 	// takes no fault and spends no preemption before its state.
 	After bool `json:"after,omitempty"`
@@ -1073,6 +1079,9 @@ func (f *frontier) load(path string) error {
 	default:
 		return fmt.Errorf("detest: %s is not a checkpoint of this detest: version %d", path, ck.Version)
 	}
+	if ck.Unreduced != "" {
+		f.partial = false
+	}
 	switch {
 	case !iterative && f.iterative:
 		return fmt.Errorf("detest: %s is a checkpoint of an exploration without IterativeBounding, which it cannot resume in its order", path)
@@ -1106,7 +1115,7 @@ func (f *frontier) load(path string) error {
 	}
 	f.level, f.higher = ck.Level, ck.Higher
 	f.passRuns = ck.PassRuns
-	f.prior, f.cuts, f.lazy = ck.Runs, ck.Cuts, ck.Lazy
+	f.prior, f.cuts, f.lazy, f.unreduced = ck.Runs, ck.Cuts, ck.Lazy, ck.Unreduced
 	f.exploreAfter, f.afterLoaded = ck.After, true
 	for _, n := range ck.Reached {
 		f.reach(n)
@@ -1141,7 +1150,7 @@ func (f *frontier) load(path string) error {
 
 // save writes the subtrees left to path.
 func (f *frontier) save(path string) error {
-	ck := checkpoint{Version: checkpointVersion, Runs: f.prior + f.runs, Cuts: f.cutRuns(), Lazy: f.lazy, After: f.exploreAfter}
+	ck := checkpoint{Version: checkpointVersion, Runs: f.prior + f.runs, Cuts: f.cutRuns(), Lazy: f.lazy, Unreduced: f.unreduced, After: f.exploreAfter}
 	for n := range f.reached {
 		ck.Reached = append(ck.Reached, n)
 	}
