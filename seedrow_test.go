@@ -160,8 +160,18 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 				if srv.mysql {
 					insert = strings.ReplaceAll(insert, "$1", "?")
 				}
+				// The pools a case opened, closed once it is done, as these
+				// simulations never run the exploration that closes them.
+				var opened []*Sim
+				closeOpened := func() {
+					for _, s := range opened {
+						s.closeSQL()
+					}
+					opened = nil
+				}
 				open := func() (*sql.DB, *DB, bool) {
 					s := newSim(t)
+					opened = append(opened, s)
 					server := postgres.New()
 					if srv.mysql {
 						server = mysql.New()
@@ -175,7 +185,9 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 					}
 					return db, store, true
 				}
-				if _, _, ok := open(); !ok {
+				_, _, ok := open()
+				closeOpened()
+				if !ok {
 					continue // a type the server does not take as a key
 				}
 				committed := func(store *DB) (Row, error) {
@@ -213,6 +225,7 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 				}
 				for _, v := range values {
 					name := fmt.Sprintf("%s %s %s %T(%v)", srv.name, typ, sh.name, v, v)
+					closeOpened() // the previous value's
 					db, store, _ := open()
 					var written Row
 					_, err := db.Exec(insert, v)
@@ -264,6 +277,7 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 					}
 					sameRow(name, "seeded", seeded, written)
 				}
+				closeOpened()
 			}
 			if accepted == 0 {
 				t.Errorf("%s %s: no value is taken", srv.name, typ)
