@@ -2637,6 +2637,62 @@ func TestMySQLLimitStopsTheLockingScan(t *testing.T) {
 	}
 }
 
+// A unique point lookup locks its record alone, with a LIMIT as without
+// one, so an insert into the gap before the record goes ahead while the
+// lookup's transaction is open. A lookup that finds no record still locks
+// the gap it falls in.
+func TestMySQLLimitOnAUniquePointLocksTheRecordAlone(t *testing.T) {
+	for _, c := range []struct {
+		query string
+		open  bool // the insert goes ahead while the reader holds its locks
+	}{
+		{"SELECT v FROM t WHERE id = 10 LIMIT 1 FOR UPDATE", true},
+		{"SELECT v FROM t WHERE code = 'j' LIMIT 1 FOR UPDATE", true},
+		{"UPDATE t SET v = 1 WHERE id = 10 LIMIT 1", true},
+		{"SELECT v FROM t WHERE id = 8 LIMIT 1 FOR UPDATE", false},
+		{"SELECT v FROM t WHERE code = 'h' LIMIT 1 FOR UPDATE", false},
+	} {
+		t.Run(c.query, func(t *testing.T) {
+			Explore(t, func(t *testing.T, s *Sim) {
+				db, _ := s.DB("app", mysqlBin())
+				mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, code VARCHAR(5), v INT NOT NULL DEFAULT 0, UNIQUE KEY (code))")
+				s.Seed(func() { mustExec(t, db, "INSERT INTO t (id, code) VALUES (5, 'e'), (10, 'j'), (20, 't')") })
+				open, wrote := false, false
+				s.Seed(func() { open, wrote = false, false })
+				s.Manual("reader", 1, func(p *Proc) error {
+					tx, err := db.BeginTx(p.Context(), nil)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback() }()
+					if _, err := tx.Exec(c.query); err != nil {
+						return err
+					}
+					open = true
+					p.Step("holds its locks")
+					open = false
+					return tx.Commit()
+				})
+				s.Manual("writer", 1, func(p *Proc) error {
+					_, err := db.ExecContext(p.Context(), "INSERT INTO t (id, code) VALUES (7, 'g')")
+					wrote = wrote || err == nil && open
+					return err
+				})
+				if c.open {
+					s.Sometimes("an insert into the gap while the reader holds its locks", func(*State) bool { return wrote })
+				} else {
+					s.Always(func(*State) error {
+						if wrote {
+							return errors.New("an insert into the locked gap while the reader holds its locks")
+						}
+						return nil
+					})
+				}
+			})
+		})
+	}
+}
+
 func TestMySQLThirtySecondReviewFindings(t *testing.T) {
 	s := newSim(t)
 	db, store := s.DB("app", mysqlBin())
