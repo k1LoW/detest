@@ -3,8 +3,10 @@ package detest
 import (
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +38,8 @@ func TestSeedRowRefusesAKeyValueSQLStoresOtherwise(t *testing.T) {
 		{"postgres uuid", false, `CREATE TABLE t (k uuid PRIMARY KEY)`, "0190a0b0-c0d0-7000-8000-00000000000a", "", nil},
 		{"postgres timestamptz as a time", false, `CREATE TABLE t (k timestamptz PRIMARY KEY)`, at, "", nil},
 		{"postgres text", false, `CREATE TABLE t (k text PRIMARY KEY)`, "01", "", nil},
+		{"postgres interval as Peek reads it back", false, `CREATE TABLE t (k interval PRIMARY KEY)`, pgInterval{days: 1}, "", nil},
+		{"postgres interval as Peek reads it back in a text column", false, `CREATE TABLE t (k text PRIMARY KEY)`, pgInterval{days: 1}, `"24:00:00"`, nil},
 		{"postgres uuid in upper case beside a time column", false, `CREATE TABLE t (k uuid PRIMARY KEY, at time)`,
 			"0190A0B0-C0D0-7000-8000-00000000000A", `"0190A0B0-C0D0-7000-8000-00000000000A"`, Row{"at": "10:00"}},
 		{"postgres unique uuid in upper case", false, `CREATE TABLE t (k int PRIMARY KEY, u uuid UNIQUE)`,
@@ -83,6 +87,21 @@ func TestSeedRowKeyCollidesWithTheSameKeyFromSQL(t *testing.T) {
 
 type seedName string
 
+// seedErr is the refusal f panics with, or nil.
+func seedErr(f func()) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			e, ok := rec.(error)
+			if !ok {
+				e = fmt.Errorf("%v", rec)
+			}
+			err = e
+		}
+	}()
+	f()
+	return nil
+}
+
 type seedValuer string
 
 func (v seedValuer) Value() (driver.Value, error) { return string(v), nil }
@@ -102,6 +121,7 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 		"2026-01-01", "2026-01-01 00:00:00", "2026-01-01T00:00:00Z",
 		"0190a0b0-c0d0-7000-8000-00000000000a", "0190A0B0-C0D0-7000-8000-00000000000A",
 		seedValuer("0190a0b0-c0d0-7000-8000-00000000000a"), "1 day", "24:00:00", `{"a": 1}`, `{"a":1}`,
+		"{a}", []string(nil),
 	}
 	type shape struct {
 		name, schema, insert string
@@ -126,7 +146,7 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 	}{
 		{"postgres", false, `CREATE TYPE mood AS ENUM ('a', 'b')`, []string{
 			"int", "smallint", "bigint", "text", "varchar(8)", "char(1)", "uuid", "timestamptz", "timestamp", "date",
-			"numeric(10,2)", "float8", "bool", "bytea", "interval", "mood", "jsonb", "oid"}},
+			"numeric(10,2)", "numeric", "float8", "bool", "bytea", "interval", "mood", "jsonb", "oid", "text[]"}},
 		{"mysql", true, "", []string{
 			"int", "bigint unsigned", "tinyint", "year", "varchar(16) COLLATE utf8mb4_bin", "char(1) COLLATE utf8mb4_bin",
 			"enum('a','b') COLLATE utf8mb4_bin", "datetime", "timestamp", "date", "decimal(10,2)", "double",
@@ -157,62 +177,91 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 				if _, _, ok := open(); !ok {
 					continue // a type the server does not take as a key
 				}
+				committed := func(store *DB) (Row, error) {
+					rows := store.committed[store.resolve("t")]
+					if len(rows) != 1 {
+						return nil, fmt.Errorf("%d rows", len(rows))
+					}
+					for _, r := range rows {
+						return r, nil
+					}
+					return nil, nil
+				}
+				seed := func(r Row) (Row, error) {
+					_, store, _ := open()
+					if err := seedErr(func() { store.SeedRow("t", r) }); err != nil {
+						return nil, err
+					}
+					return committed(store)
+				}
+				sameRow := func(name, what string, got, want Row) {
+					if got.Key() != want.Key() {
+						t.Errorf("%s: %s key %q, SQL writes key %q", name, what, got.Key(), want.Key())
+					}
+					for _, c := range sh.cols {
+						g, w := got[c], want[c]
+						if what == "read back and seeded" {
+							// Peek reads a numeric back as its number, without
+							// the scale it is shown with.
+							g, w = unscaled(g), unscaled(w)
+						}
+						if !reflect.DeepEqual(g, w) {
+							t.Errorf("%s: column %s %s as %#v, SQL writes %#v", name, c, what, got[c], want[c])
+						}
+					}
+				}
 				for _, v := range values {
 					name := fmt.Sprintf("%s %s %s %T(%v)", srv.name, typ, sh.name, v, v)
-					row := func(seed bool) (Row, error) {
-						db, store, _ := open()
-						if seed {
-							var refused any
-							func() {
-								defer func() { refused = recover() }()
-								store.SeedRow("t", sh.row(v))
-							}()
-							if refused != nil {
-								return nil, fmt.Errorf("%v", refused)
-							}
-						} else if _, err := db.Exec(insert, v); err != nil {
-							return nil, err
+					db, store, _ := open()
+					var written Row
+					_, err := db.Exec(insert, v)
+					if err == nil {
+						written, err = committed(store)
+						// The row SQL writes, as Peek reads it back, seeds again.
+						back := store.Peek("t")[0]
+						delete(back, "_key")
+						if again, err := seed(back); err != nil {
+							t.Errorf("%s: the row SQL writes, read back as %#v, is refused: %v", name, back, err)
+						} else {
+							sameRow(name, "read back and seeded", again, written)
 						}
-						rows := store.committed[store.resolve("t")]
-						if len(rows) != 1 {
-							return nil, fmt.Errorf("%d rows", len(rows))
-						}
-						for _, r := range rows {
-							return r, nil
-						}
-						return nil, nil
 					}
-					seeded, refused := row(true)
+					seeded, refused := seed(sh.row(v))
 					if refused != nil {
 						// A refusal holds only where SQL refuses the value too,
-						// or stores it under another key.
-						written, err := row(false)
-						msg := refused.Error()
+						// or stores it under another key, and the value it
+						// names seeds the row SQL writes.
+						var r *seedRefusal
 						switch {
 						case err != nil:
-						case strings.Contains(msg, "which SQL cannot store") || strings.Contains(msg, "which database/sql cannot bind"):
-							t.Errorf("%s: refused as unstorable, which SQL stores as %T %q: %v", name, written["c"], keyString(written["c"]), refused)
+						case !errors.As(refused, &r):
+							t.Errorf("%s: refused with %v", name, refused)
+						case r.unstorable:
+							t.Errorf("%s: refused as unstorable, which SQL stores as %#v: %v", name, written["c"], refused)
+						case seedSameKey(r.given, written["c"]):
+							t.Errorf("%s: refused, though SQL stores it under the same key as %#v: %v", name, written["c"], refused)
+						case !r.advised:
+							// Only these keep more than their key holds: an
+							// interval its days and months, a numeric of no
+							// declared scale its scale.
+							if typ != "interval" && typ != "numeric" {
+								t.Errorf("%s: the refusal names no value to seed: %v", name, refused)
+							}
 						default:
-							if bound, err := driver.DefaultParameterConverter.ConvertValue(v); err == nil && seedSameKey(bound, written["c"]) {
-								t.Errorf("%s: refused, though SQL stores it under the same key as %T %q: %v", name, written["c"], keyString(written["c"]), refused)
+							if again, err := seed(sh.row(r.advice)); err != nil {
+								t.Errorf("%s: the value the refusal names, %#v, is refused: %v", name, r.advice, err)
+							} else {
+								sameRow(name, "seeded as the refusal names", again, written)
 							}
 						}
 						continue
 					}
 					accepted++
-					written, err := row(false)
 					if err != nil {
-						t.Errorf("%s: seeded as %T %q, which SQL refuses: %v", name, seeded["c"], keyString(seeded["c"]), err)
+						t.Errorf("%s: seeded as %#v, which SQL refuses: %v", name, seeded["c"], err)
 						continue
 					}
-					if seeded.Key() != written.Key() {
-						t.Errorf("%s: seeded key %q, SQL writes key %q", name, seeded.Key(), written.Key())
-					}
-					for _, c := range sh.cols {
-						if fmt.Sprintf("%T", seeded[c]) != fmt.Sprintf("%T", written[c]) || keyString(seeded[c]) != keyString(written[c]) {
-							t.Errorf("%s: column %s seeded as %T %q, SQL writes %T %q", name, c, seeded[c], keyString(seeded[c]), written[c], keyString(written[c]))
-						}
-					}
+					sameRow(name, "seeded", seeded, written)
 				}
 			}
 			if accepted == 0 {
@@ -265,7 +314,7 @@ func TestSeedRowRefusalNamesAValueToSeed(t *testing.T) {
 		{"postgres int", false, "int", "01", "int64(1)", int64(1)},
 		{"postgres bytea", false, "bytea", "abc", `[]byte("abc")`, []byte("abc")},
 		{"postgres uuid", false, "uuid", "0190A0B0-C0D0-7000-8000-00000000000A", `"0190a0b0-c0d0-7000-8000-00000000000a"`, "0190a0b0-c0d0-7000-8000-00000000000a"},
-		{"postgres interval", false, "interval", "1 day", `"24:00:00"`, "24:00:00"},
+		{"postgres interval", false, "interval", "1 hour", `"01:00:00"`, "01:00:00"},
 		{"mysql datetime", true, "datetime", "2026-01-01 00:00:00", "the time.Time 2026-01-01T00:00:00Z", at},
 		{"mysql decimal", true, "decimal(10,2)", "1.50", "float64(1.5)", 1.5},
 	} {
