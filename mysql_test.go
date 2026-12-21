@@ -2648,7 +2648,7 @@ func TestMySQLLimitOnAUniquePointLocksTheRecordAlone(t *testing.T) {
 	}{
 		{"SELECT v FROM t WHERE id = 10 LIMIT 1 FOR UPDATE", true},
 		{"SELECT v FROM t WHERE code = 'j' LIMIT 1 FOR UPDATE", true},
-		{"SELECT v FROM t WHERE id = 10 ORDER BY id DESC LIMIT 2 FOR UPDATE", true},
+		{"UPDATE t SET v = 1 WHERE id = 10 LIMIT 1", true},
 		{"SELECT v FROM t WHERE id = 8 LIMIT 1 FOR UPDATE", false},
 		{"SELECT v FROM t WHERE code = 'h' LIMIT 1 FOR UPDATE", false},
 	} {

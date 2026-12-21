@@ -267,8 +267,10 @@ func (x *sqlExec) nextKeyLocks(table, alias string, where sqlir.Expr, mode lockM
 		}
 		return nil
 	}
-	// A unique point lookup reads one record whatever its LIMIT, and InnoDB
-	// locks it as it locks the lookup without one, by the record alone.
+	// A lookup of one unique key reads one record whatever its LIMIT, and
+	// InnoDB locks it as it locks the lookup without one, by the record
+	// alone. An IN list over the key is unique in searchRange too, but has
+	// more than one range, which lockScanTo does not stop on either.
 	if stop != nil && (stop.n == 0 || !x.searchRange(table, alias, where).unique) {
 		done, err := x.lockScanTo(table, alias, where, mode, policy, stop)
 		if err != nil || done {
