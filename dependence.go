@@ -33,6 +33,7 @@ package detest
 //     waits for, is a step of its own that touches everything.
 
 import (
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -802,7 +803,10 @@ func (x *sqlExec) depStored(table, col string, v any) (any, error) {
 // '1' and '01' alike, and a time '2026-01-01' and '2026-01-01 00:00:00'. A
 // value that the column rounds when it stores it, such as 1.5 in an
 // integer column, matches no row of the stored value, which comparing the
-// stored value with e finds. A comparison that fails pins nothing.
+// stored value with e finds. A comparison that fails pins nothing, and so
+// does one that converts the column's side rather than e's, as Postgres
+// reads a timestamp compared with a timestamptz in the session's TimeZone,
+// where 02:30 and 03:30 on the day of a gap are one instant.
 func (x *sqlExec) depStoredValue(def *tableDef, table, col string, e sqlir.Expr) (any, bool) {
 	v, err := x.eval(e, nil)
 	if err == nil {
@@ -820,6 +824,9 @@ func (x *sqlExec) depStoredValue(def *tableDef, table, col string, e sqlir.Expr)
 	}
 	stored, err := x.depStored(table, col, v)
 	if err != nil {
+		return nil, false
+	}
+	if l, _ := x.comparable(stored, v); reflect.TypeOf(derefValue(l)) != reflect.TypeOf(derefValue(stored)) {
 		return nil, false
 	}
 	eq, err := x.eval(&sqlir.BinaryExpr{Op: "=", L: &sqlir.ColumnRef{Column: col}, R: e}, rowEnv(table, Row{col: stored}))

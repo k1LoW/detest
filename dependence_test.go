@@ -250,6 +250,10 @@ func TestDependenceCappedPool(t *testing.T) {
 func TestDependencePinsTheStoredKey(t *testing.T) {
 	t.Parallel()
 	pg := func(s *Sim) *sql.DB { db, _ := s.DB("app", postgres.New()); return db }
+	pgNY := func(s *Sim) *sql.DB {
+		db, _ := s.DB("app", postgres.New(postgres.TimeZone("America/New_York")))
+		return db
+	}
 	my := func(s *Sim) *sql.DB { db, _ := s.DB("app", mysql.New()); return db }
 	for _, tc := range []struct {
 		name         string
@@ -270,6 +274,9 @@ func TestDependencePinsTheStoredKey(t *testing.T) {
 		{"mysql text compared with a number", my,
 			`CREATE TABLE t (k varchar(8) COLLATE utf8mb4_bin PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('01', 0)`,
 			`SELECT v FROM t WHERE k = 1`, `UPDATE t SET v = 1 WHERE k = '01'`, nil},
+		{"postgres timestamp compared with a timestamptz in a gap", pgNY,
+			`CREATE TABLE t (k timestamp PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2024-03-10 02:30', 0), ('2024-03-10 03:30', 0)`,
+			`SELECT v FROM t WHERE k = '2024-03-10 07:30+00'::timestamptz`, `UPDATE t SET v = 1 WHERE k = '2024-03-10 02:30'::timestamp`, nil},
 		{"mysql text compared with a time", my,
 			`CREATE TABLE t (k varchar(32) COLLATE utf8mb4_bin PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2026-01-01', 0)`,
 			`SELECT v FROM t WHERE k = ?`, `UPDATE t SET v = 1 WHERE k = '2026-01-01'`, []any{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
@@ -315,6 +322,10 @@ func TestDependencePinsTheStoredKey(t *testing.T) {
 func TestDependencePinnedKeys(t *testing.T) {
 	t.Parallel()
 	pg := func(s *Sim) *sql.DB { db, _ := s.DB("app", postgres.New()); return db }
+	pgNY := func(s *Sim) *sql.DB {
+		db, _ := s.DB("app", postgres.New(postgres.TimeZone("America/New_York")))
+		return db
+	}
 	my := func(s *Sim) *sql.DB { db, _ := s.DB("app", mysql.New()); return db }
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
@@ -341,6 +352,12 @@ func TestDependencePinnedKeys(t *testing.T) {
 			`SELECT v FROM t WHERE k = 1`, nil, "app.t=r"},
 		{"mysql integer with a fraction", my, `CREATE TABLE t (k int PRIMARY KEY, v int)`,
 			`SELECT v FROM t WHERE k = 1.5`, nil, "app.t=r"},
+		{"postgres timestamp compared with a timestamptz", pgNY, `CREATE TABLE t (k timestamp PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = '2024-03-10 07:30+00'::timestamptz`, nil, "public.t=r"},
+		{"postgres timestamp parameter", pgNY, `CREATE TABLE t (k timestamp PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC)}, "public.t#2024-03-10T02:30:00Z=r"},
+		{"postgres date parameter", pgNY, `CREATE TABLE t (k date PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{at}, "public.t#2026-01-01T00:00:00Z=r"},
 		{"mysql text compared with a time", my, `CREATE TABLE t (k varchar(32) COLLATE utf8mb4_bin PRIMARY KEY, v int)`,
 			`SELECT v FROM t WHERE k = ?`, []any{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, "app.t=r"},
 		{"mysql other column of text compared with a number", my, `CREATE TABLE t (k int PRIMARY KEY, s varchar(8) COLLATE utf8mb4_bin, v int)`,
