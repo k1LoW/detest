@@ -1673,3 +1673,37 @@ func TestAdoptionKeyRunsNoStringMethod(t *testing.T) {
 		t.Errorf("String ran %d times while goroutines were adopted", n)
 	}
 }
+
+// A process that parks outside detest and is woken as the scheduler settles,
+// by a goroutine it started, counts as running then, as one the clock wakes
+// does: switching away from it spends a preemption.
+func TestProcessBackFromOutsideCountsAsRunning(t *testing.T) {
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE a (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE b (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY)`)
+		s.Manual("p", 1, func(p *Proc) error {
+			ch := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				g := s.Current()
+				close(ch)
+				_, _ = db.ExecContext(g.Context(), `INSERT INTO b VALUES (1)`)
+			})
+			<-ch
+			_, err := db.ExecContext(p.Context(), `INSERT INTO a VALUES (1)`)
+			_, _ = db.ExecContext(p.Context(), `INSERT INTO a VALUES (2)`)
+			wg.Wait()
+			return err
+		})
+		s.Manual("q", 1, func(p *Proc) error {
+			_, _ = db.ExecContext(p.Context(), `INSERT INTO c VALUES (1)`)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO c VALUES (2)`)
+			return err
+		})
+	}, []Option{MaxPreemptions(0), EagerStart(false)}, nil, 0)
+	if res.Runs != 3 {
+		t.Fatalf("%d runs, want 3", res.Runs)
+	}
+}

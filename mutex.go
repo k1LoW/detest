@@ -48,8 +48,11 @@ func (mu *Mutex) Lock() {
 		return
 	}
 	p.yieldf("lock %s", mu.name)
-	p.r.depRecord("mutex:"+mu.name, true)
-	for mu.held {
+	abortIfOver(p)
+	// Recorded again after each wait, as the step that wakes and takes the
+	// lock depends on what happened to it while waiting, such as an Unlock
+	// from a process that never locked it.
+	for p.r.depRecord("mutex:"+mu.name, true); mu.held; p.r.depRecord("mutex:"+mu.name, true) {
 		p.blockOnLock(mu, fmt.Sprintf("mutex %s held by %s", mu.name, procName(mu.holder)))
 	}
 	mu.held, mu.holder = true, p
@@ -63,8 +66,8 @@ func (mu *Mutex) Unlock() {
 	goneStale(mu.s.currentAs(func() string { return "unlock " + mu.name }))
 	if r := mu.s.run; r != nil && r.over() {
 		// An adopted goroutine whose Lock the end of the run cut short unlocks
-		// a mutex it never got. The next run resets the mutex anyway.
-		mu.held, mu.holder = false, nil
+		// a mutex it never got. The next run resets the mutex anyway, and the
+		// processes unwinding run at once, so none of them writes it.
 		return
 	}
 	if r := mu.s.run; r != nil {
@@ -131,8 +134,9 @@ func (rw *RWMutex) Lock() {
 		return
 	}
 	p.yieldf("lock %s", rw.name)
-	p.r.depRecord("mutex:"+rw.name, true)
-	for rw.writing || rw.readLocked() {
+	abortIfOver(p)
+	// Recorded again after each wait, as in Mutex.Lock.
+	for p.r.depRecord("mutex:"+rw.name, true); rw.writing || rw.readLocked(); p.r.depRecord("mutex:"+rw.name, true) {
 		rw.pendingWriters[p] = true
 		held := "readers"
 		if rw.writing {
@@ -149,8 +153,7 @@ func (rw *RWMutex) Unlock() {
 	defer rw.s.leave()
 	goneStale(rw.s.currentAs(func() string { return "unlock " + rw.name }))
 	if r := rw.s.run; r != nil && r.over() {
-		rw.writing, rw.writer = false, nil // as Mutex.Unlock
-		return
+		return // as Mutex.Unlock
 	}
 	if r := rw.s.run; r != nil {
 		r.depRecord("mutex:"+rw.name, true)
@@ -177,8 +180,9 @@ func (rw *RWMutex) RLock() {
 		return
 	}
 	p.yieldf("rlock %s", rw.name)
-	p.r.depRecord("mutex:"+rw.name, false)
-	for rw.writing || len(rw.pendingWriters) > 0 {
+	abortIfOver(p)
+	// Recorded again after each wait, as in Mutex.Lock.
+	for p.r.depRecord("mutex:"+rw.name, false); rw.writing || len(rw.pendingWriters) > 0; p.r.depRecord("mutex:"+rw.name, false) {
 		held := "a waiting writer"
 		if rw.writing {
 			held = "writer " + procName(rw.writer)
@@ -200,7 +204,11 @@ func (rw *RWMutex) RUnlock() {
 		return // as Mutex.Unlock, the next run resets the read locks
 	}
 	if r := rw.s.run; r != nil {
-		r.depRecord("mutex:"+rw.name, false)
+		// Releasing a read lock the caller did not take depends on whether
+		// another process has taken one yet, and panics if none has, so it
+		// does not commute with an RLock. Releasing its own commutes with
+		// every other read.
+		r.depRecord("mutex:"+rw.name, p == nil || rw.readers[p] == 0)
 	}
 	// A read lock taken by another goroutine of the caller's pod, such as
 	// its parent's, is released before anyone else's, since an adopted
@@ -323,6 +331,16 @@ func (s *Sim) released(l waitable, op string) {
 // blockOnLock blocks p until l is released. Unlike Postgres for row locks,
 // nothing breaks a cycle through a mutex: the processes hang. A wait that
 // closes one is reported instead.
+// abortIfOver ends a process that reaches a lock after its run ended, as a
+// park there would. Past the end the processes left parked unwind at once,
+// with no scheduler to take turns, so taking the lock or queueing as a
+// writer would have them write its state together.
+func abortIfOver(p *Proc) {
+	if p.r.over() {
+		panic(abortSentinel{})
+	}
+}
+
 func (p *Proc) blockOnLock(l waitable, what string) {
 	p.r.depRecord("waits", true)
 	for _, h := range l.holders(p) {

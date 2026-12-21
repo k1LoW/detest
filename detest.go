@@ -85,7 +85,9 @@ func MaxRedeliveries(n int) Option { return func(s *Sim) { s.maxRedeliveries = n
 // and the message it was handling is redelivered, not having been acked. It
 // checks what durable execution promises: that work a process claimed is
 // recovered when the process dies halfway. A crash kills one process, as
-// detest does not know which processes share a pod.
+// detest does not know which processes share a pod. Where nothing but a
+// fault is left to take, the run in which none strikes is explored too, so
+// that a process left waiting for ever is reported with crashes allowed.
 func MaxCrashes(n int) Option { return func(s *Sim) { s.maxCrashes = n } }
 
 // MaxLostCommits bounds the commits per run whose acknowledgement is lost, 0
@@ -157,6 +159,9 @@ func MaxSpins(n int) Option { return func(s *Sim) { s.maxSpins = n } }
 
 // MaxPreemptions bounds the context switches away from a runnable process per
 // run (CHESS-style). 0 allows none, and without it the runs are unbounded.
+// A process that stopped to wait, such as for a lock, has not run since, so
+// switching away from it is free even once a fault wakes it, such as a crash
+// freeing the lock.
 // The passes of IterativeBounding with PartialOrder apply the pass's bound
 // instead, up to n, and the replay of a schedule one of them printed applies
 // the bound the schedule carries.
@@ -246,7 +251,11 @@ func EagerStart(on bool) Option { return func(s *Sim) { s.eagerStart = on } }
 // IterativeBounding, and Workers above one, Random, Prioritized, Shard and
 // DETEST_SHARD are refused with it, and so is a
 // MaxSpins below the default, since the spin verdicts depend on the order
-// of commits the reduction takes as independent. DETEST_CHECKPOINT saves
+// of commits the reduction takes as independent. For the same reason, once
+// a run keeps a process out for spinning past MaxSpins, the exploration
+// starts over without PartialOrder, and the report says so: how many times
+// a poll loop polls rests on where the steps of the others fall within the
+// spin, which the reduction takes as independent of it. DETEST_CHECKPOINT saves
 // the reduction's records with the subtrees, and a checkpoint saved with it
 // is resumed only with it.
 func PartialOrder() Option { return func(s *Sim) { s.partialOrder = true } }
@@ -255,6 +264,22 @@ func PartialOrder() Option { return func(s *Sim) { s.partialOrder = true } }
 // generated values, which the report and the schedules it prints carry.
 func withoutEagerStart(why string) Option {
 	return func(s *Sim) { s.eagerStart, s.lazy = false, why }
+}
+
+// withoutPartialOrder drops PartialOrder after a run under it kept a process
+// out for spinning, which the report carries.
+func withoutPartialOrder(why string) Option {
+	return func(s *Sim) { s.partialOrder, s.unreduced = false, why }
+}
+
+// spinOutError is a run under PartialOrder that kept a process out for
+// spinning past MaxSpins. How many steps a process spins depends on where
+// the steps of others fall within the spin, which the reduction takes as
+// independent of it, so the exploration starts over without the reduction.
+type spinOutError struct{ procs string }
+
+func (e *spinOutError) Error() string {
+	return e.procs + " spun past MaxSpins, so what happens depends on where the steps of the others fall within the spin"
 }
 
 // eagerStartError is a start under EagerStart that did something another
@@ -433,6 +458,7 @@ type Sim struct {
 	boundPreemptions bool
 	eagerStart       bool
 	lazy             string // why EagerStart was dropped (see withoutEagerStart)
+	unreduced        string // why PartialOrder was dropped (see withoutPartialOrder)
 	partialOrder     bool
 	depObserve       func(r *run, v *violation) // tests: sees each run and its verdict
 	// exploreAll makes the exploration go on past violations, shrinking
@@ -689,6 +715,8 @@ type result struct {
 	after    bool   // ExploreAfter applied
 	Workers  int
 	Replay   bool // one schedule replayed rather than an exploration
+	// unreduced is why PartialOrder was dropped, if it was.
+	unreduced string
 	// PriorRuns are the runs of the earlier explorations a checkpoint resumes;
 	// Checkpoint is the file the rest of the exploration was saved to.
 	PriorRuns  int
@@ -735,6 +763,9 @@ func (r *result) report() string {
 	msg.WriteString(r.outcome())
 	if r.lazy != "" {
 		fmt.Fprintf(&msg, "\ndetest: explored without EagerStart, as %s; the runs branched on where each process started", r.lazy)
+	}
+	if r.unreduced != "" {
+		fmt.Fprintf(&msg, "\ndetest: explored without PartialOrder, as %s; every interleaving within the bounds was run", r.unreduced)
 	}
 	if r.Shared > 0 {
 		fmt.Fprintf(&msg, "\ndetest: %d statements ran from goroutines sharing a transaction with their process, each at once, without interleaving with other processes", r.Shared)
@@ -931,7 +962,16 @@ func (s *Sim) check() *result {
 		f.exploreAll = s.exploreAll
 		f.partial = s.partialOrder
 		s.frontier = f
-		return f.merge([]*result{s.checkShared(f, 0)}, 1)
+		res := f.merge([]*result{s.checkShared(f, 0)}, 1)
+		if spun, ok := errors.AsType[*spinOutError](res.Fatal); ok {
+			// Explore starts over in a new bubble, as a declaration may
+			// differ by option; this lone exploration has its declaration
+			// made, and the reduction's state lives in the frontier.
+			s.partialOrder, s.unreduced, s.idleByReads = false, spun.Error(), false
+			s.frontier = nil
+			return s.check()
+		}
+		return res
 	}
 	return s.checkShared(f, s.worker)
 }

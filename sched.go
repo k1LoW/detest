@@ -306,6 +306,9 @@ type run struct {
 	sleepPending []sleeper
 	sleepIn      map[int][]sleeper
 	covered      bool
+	// switchFree is set when a step leaves its process unable to go on,
+	// until the next step (see curRunning).
+	switchFree bool
 	// costs holds, under IterativeBounding without PartialOrder (see
 	// passesByCost), what each choice of the run costs in preemptions,
 	// aligned with choices, and stepPreempt the options of the step choice
@@ -322,6 +325,10 @@ type run struct {
 	// lostCommits counts the commits whose acknowledgement was lost, for
 	// MaxLostCommits.
 	lostCommits int
+	// reduced is a run of the exploration under PartialOrder, which ends
+	// it once a process spins out (see spinOutError). A replay, a shrink
+	// or a retrace goes on, as it only remakes a run.
+	reduced bool
 }
 
 // stepCost is what the alternatives of a choice cost under
@@ -644,7 +651,20 @@ func (r *run) apply(o option, preempt bool) {
 // than a preemption, and a fault takes no step of another process.
 func (r *run) preempting(o option) bool {
 	cur := r.current
-	return !o.kind.fault() && cur != nil && cur.state == stateReady && !r.keptOut(cur) && (o.kind != optResume || o.p != cur)
+	return !o.kind.fault() && r.curRunning() && (o.kind != optResume || o.p != cur)
+}
+
+// curRunning reports whether the current process could go on, so that a
+// switch away from it is a preemption. A process that a step left unable to
+// go on, such as waiting for a lock, makes the next step a free switch even
+// when a fault taken in between wakes it, such as a crash freeing the lock:
+// a fault takes no step, so the process has not run since. Counted as a
+// preemption, the switch would cost one in this order of two independent
+// steps and none in the other, and the reduction relies on their costing
+// the same.
+func (r *run) curRunning() bool {
+	cur := r.current
+	return !r.switchFree && cur != nil && cur.state == stateReady && !r.keptOut(cur)
 }
 
 func (r *run) execute() (v *violation) {
@@ -674,17 +694,20 @@ func (r *run) execute() (v *violation) {
 		if r.s.progress != nil {
 			r.s.progress.steps.Add(1)
 		}
-		r.settle()
+		r.settleKeepingRun()
 		if v := r.poolChanged(); v != nil {
+			r.depLastStepEndsRun()
 			return v
 		}
 		if r.pending != nil {
+			r.depLastStepEndsRun()
 			return r.pending
 		}
 		if r.cut {
 			// A loop cut while the clock advanced or a process outside
 			// settled: its tick is checked as any step, and only the checks
 			// at quiescence are skipped.
+			r.depLastStepEndsRun()
 			return r.checkAlways()
 		}
 		if v := r.eagerUnsound(); v != nil {
@@ -711,9 +734,19 @@ func (r *run) execute() (v *violation) {
 		// The fixed schedule before ExploreAfter's state takes no fault, so
 		// with only faults left it goes on as with nothing to run.
 		leadStuck := r.lead && onlyFaults(opts)
-		if len(opts) == 0 || leadStuck || (r.spinner() != nil || r.turnsSpent()) && onlyFaults(opts) {
+		spun := (r.spinner() != nil || r.turnsSpent()) && onlyFaults(opts)
+		// With only faults left, the run without one is explored too: a
+		// fault may strike, and need not, and the run where none does may
+		// end blocked for ever, which a fault taken every time would hide.
+		declined := !leadStuck && !spun && len(opts) > 0 && onlyFaults(opts) && r.chooseAs("fault", 2, false) == 0
+		if len(opts) == 0 || leadStuck || spun || declined {
 			if r.advanceClock() {
 				r.depBarrier("clock")
+				// A process the clock wakes counts as running, as before. The
+				// clock wakes every sleeper, so the reduction does not need
+				// it free, and making it so would change the runs of every
+				// model that waits for the clock.
+				r.switchFree = false
 				r.sleep = nil // the clock is a step every transition depends on
 				continue
 			}
@@ -724,6 +757,7 @@ func (r *run) execute() (v *violation) {
 			}
 			if r.waitOutside() {
 				r.depBarrier("waitoutside")
+				r.switchFree = false
 				r.sleep = nil // a process back from outside detest is a step every transition depends on
 				continue
 			}
@@ -738,7 +772,7 @@ func (r *run) execute() (v *violation) {
 			if p := r.spinner(); p != nil {
 				return &violation{kind: "progress", err: fmt.Errorf("process %s took %d steps without changing committed state while nothing else could run, so it would spin for ever; raise MaxSpins if it does that much work alone", p.name, p.spins)}
 			}
-			if len(opts) == 0 || leadStuck {
+			if len(opts) == 0 || leadStuck || declined {
 				if v := r.eagerUnsound(); v != nil {
 					return v
 				}
@@ -805,17 +839,38 @@ func (r *run) execute() (v *violation) {
 		r.apply(o, !r.lead && r.preempting(o))
 		r.depEnd()
 		r.wake(stepEvent)
+		if !o.kind.fault() {
+			cur := r.current
+			r.switchFree = cur == nil || cur.state != stateReady || r.keptOut(cur)
+		}
 		r.countSpin(o, before)
 		if gaveWay != nil {
 			r.handoff(gaveWay, before)
 		}
+		if r.reduced && (r.spinner() != nil || r.turnsSpent()) {
+			// Ordering only the step that keeps the spinner out, as the
+			// step of every other process lets it run again, still misses
+			// the steps that restart its count within the spin, and so the
+			// spin counts an application stores or branches on. Recording
+			// those makes every pair of steps depend on each other, since
+			// every step either counts a spin, ends one or commits, all of
+			// which the spin state reads, which leaves nothing to reduce.
+			procs := procNames(r.spinners)
+			if p := r.spinner(); p != nil {
+				procs = p.name
+			}
+			return &violation{kind: "fatal", err: &spinOutError{procs: procs}}
+		}
 		if r.pending != nil {
+			depEndsRun(stepEvent)
 			return r.pending
 		}
 		if v := r.checkAlways(); v != nil {
+			depEndsRun(stepEvent)
 			return v
 		}
 		if r.cut {
+			depEndsRun(stepEvent)
 			return nil // only the checks at quiescence are skipped
 		}
 	}
@@ -998,7 +1053,7 @@ func (r *run) enabled() []option {
 	// Resume a runnable process. Preemption bounding: once the budget is spent,
 	// the current process keeps running while it is runnable.
 	cur := r.current
-	curRunnable := cur != nil && cur.state == stateReady
+	curRunnable := cur != nil && cur.state == stateReady && !r.switchFree
 	// A spinning process gives way, spent preemption budget or not, as the
 	// switch is the scheduler's fairness rather than a choice to explore.
 	limit, on := r.bound()
@@ -1149,7 +1204,11 @@ func (r *run) startEager() (bool, *violation) {
 	// What the start set going, such as a goroutine to adopt, runs to its
 	// first yield point too, as it would within the start's step, and what
 	// it does counts as the start's.
+	curWaits := cur != nil && cur.state != stateReady
 	r.settle()
+	if curWaits && cur.state == stateReady {
+		r.switchFree = false // as in settleKeepingRun
+	}
 	eagerEvent := r.depCur()
 	r.depEnd()
 	r.wake(eagerEvent)
@@ -1159,6 +1218,7 @@ func (r *run) startEager() (bool, *violation) {
 	r.current = cur
 	r.endSpin() // as a start that is picked ends a spin
 	if r.pending != nil {
+		r.depEagerEndsRun(eagerEvent)
 		return true, r.pending
 	}
 	// Explore starts over without EagerStart (see there) when the start did
@@ -1184,7 +1244,11 @@ func (r *run) startEager() (bool, *violation) {
 			return true, &violation{kind: "fatal", err: &eagerStartError{proc: q.name, what: "stopped short of its first yield point"}}
 		}
 	}
-	return true, r.checkAlways()
+	v := r.checkAlways()
+	if v != nil {
+		r.depEagerEndsRun(eagerEvent)
+	}
+	return true, v
 }
 
 // startEffects counts the changes the databases made to their counters of
@@ -1453,6 +1517,20 @@ func (r *run) awaitEvent(p *Proc) (procEvent, bool) {
 		default:
 			return procEvent{}, false
 		}
+	}
+}
+
+// settleKeepingRun is settle for the top of the step loop. A process back
+// from outside detest there counts as running, as one the clock or
+// waitOutside wakes does: it was woken by no fault, so the reduction does not
+// need the switch from it free, and making it so would change the runs of
+// every model whose process waits outside detest.
+func (r *run) settleKeepingRun() {
+	cur := r.current
+	waits := cur != nil && cur.state != stateReady
+	r.settle()
+	if waits && cur.state == stateReady {
+		r.switchFree = false
 	}
 }
 
@@ -2596,4 +2674,11 @@ func (p *Proc) blockOnRow(w rowWait, holder *Tx) {
 	}
 	p.send(procEvent{kind: evBlocked})
 	p.wait()
+	// The step that wakes here retries the lock, and takes it when it is
+	// free, so it writes the row as the attempt before the wait did. Left
+	// unrecorded, it would commute with another transaction's attempt at
+	// the row, though which of the two takes the lock depends on their order.
+	if w.tx != nil {
+		p.r.depLock(w.tx, w.key)
+	}
 }

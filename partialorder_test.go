@@ -1,6 +1,7 @@
 package detest
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -128,7 +129,12 @@ func outcomeOf(r *run, v *violation) outcome {
 		}
 		var acc []string
 		for res, w := range e.acc {
-			if res == "waits" {
+			// depAll is the reduction's own mark on a step whose order it
+			// must keep, such as one that ends the run or keeps a spinner
+			// out, put on the step as the run goes, not something the
+			// process touched. Hashed, two runs that differ only in where
+			// the mark fell would read as two histories.
+			if res == "waits" || res == depAll {
 				continue
 			}
 			acc = append(acc, fmt.Sprintf("%s=%v", res, w))
@@ -140,13 +146,16 @@ func outcomeOf(r *run, v *violation) outcome {
 		hashes[e.proc] = h
 	}
 	// What each process returned is part of its history too: a handler
-	// that failed and one that succeeded with the same steps differ.
+	// that failed and one that succeeded with the same steps differ. Only a
+	// process that returned within the run is asked: one the run left
+	// parked, or crashed, sets its error while it unwinds after the run,
+	// at a time the schedule does not decide.
 	for _, p := range r.procs {
 		h, ok := hashes[p.name]
 		if !ok {
 			h = fnvOffset
 		}
-		if p.err != nil {
+		if p.state == stateDone && !p.killed && p.err != nil {
 			h = hashString(h, procNumber.ReplaceAllString(p.err.Error(), "#"))
 		}
 		hashes[p.name] = h
@@ -175,12 +184,27 @@ func outcomeOf(r *run, v *violation) outcome {
 func outcomes(t *testing.T, model func(t *testing.T, s *Sim), opts ...Option) ([]outcome, *result) {
 	t.Helper()
 	var out []outcome
+	var reduced []bool
 	opts = append(opts, exploreAll(), func(s *Sim) {
-		s.depObserve = func(r *run, v *violation) { out = append(out, outcomeOf(r, v)) }
+		s.depObserve = func(r *run, v *violation) {
+			out = append(out, outcomeOf(r, v))
+			reduced = append(reduced, r.reduced)
+		}
 	})
 	res, _ := exploreBubble(t, model, opts, nil, 0)
 	if res.Fatal != nil {
 		t.Fatal(res.Fatal)
+	}
+	if res.unreduced != "" {
+		// The runs made under the reduction before it was dropped are no
+		// runs of the exploration that reports, which starts over.
+		var kept []outcome
+		for i, o := range out {
+			if !reduced[i] {
+				kept = append(kept, o)
+			}
+		}
+		out = kept
 	}
 	if !res.Complete && !res.Violated {
 		t.Fatalf("the exploration did not finish: %s", res.report())
@@ -741,6 +765,394 @@ func contendedModel(t *testing.T, s *Sim) {
 	})
 }
 
+// crossRUnlockModel: one process read-locks and another releases that read
+// lock, as sync.RWMutex lets a goroutine release one it did not take, so
+// that the release panics when it runs first and the two must not commute.
+func crossRUnlockModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE t1 (id int PRIMARY KEY)`)
+	rw := s.RWMutex("rw")
+	s.Manual("locker", 1, func(p *Proc) error {
+		rw.RLock()
+		return nil
+	})
+	s.Manual("releaser", 1, func(p *Proc) error {
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES (1)`)
+		rw.RUnlock()
+		return err
+	})
+}
+
+// mutexWakeModel: three processes take one mutex in turn, so that each
+// one that waits takes it in the step its holder's unlock wakes it in.
+func mutexWakeModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, '')`) })
+	mu := s.Mutex("mu")
+	for _, n := range []string{"a", "b", "c"} {
+		s.Manual(n, 1, func(p *Proc) error {
+			mu.Lock()
+			defer mu.Unlock()
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET v = v || $1 WHERE id = 1`, n)
+			return err
+		})
+	}
+}
+
+// rwWritersModel: a reader and two writers take one RWMutex in turn, so
+// that a writer that waits takes it in the step a release wakes it in.
+func rwWritersModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, '')`) })
+	rw := s.RWMutex("rw")
+	s.Manual("reader", 1, func(p *Proc) error {
+		rw.RLock()
+		defer rw.RUnlock()
+		var v string
+		return db.QueryRowContext(p.Context(), `SELECT v FROM c WHERE id = 1`).Scan(&v)
+	})
+	for _, n := range []string{"a", "b"} {
+		s.Manual(n, 1, func(p *Proc) error {
+			rw.Lock()
+			defer rw.Unlock()
+			_, err := db.ExecContext(p.Context(), `UPDATE c SET v = v || $1 WHERE id = 1`, n)
+			return err
+		})
+	}
+}
+
+// wokenRLockModel: a reader waits behind a writer, and a process the writer
+// spawns after unlocking releases a read lock it did not take, so that the
+// release panics unless the reader's woken step has taken the lock first.
+func wokenRLockModel(t *testing.T, s *Sim) {
+	db, store := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE held (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+	rw := s.RWMutex("rw")
+	s.Manual("writer", 1, func(p *Proc) error {
+		rw.Lock()
+		if _, err := db.ExecContext(p.Context(), `INSERT INTO held VALUES (1)`); err != nil {
+			return err
+		}
+		p.WaitUntil(p.Now() + 1)
+		rw.Unlock()
+		p.Spawn("releaser", func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			rw.RUnlock()
+			return err
+		})
+		return nil
+	})
+	s.Manual("reader", 1, func(p *Proc) error {
+		rw.RLock()
+		return nil
+	}, After(func(st *State) bool { return len(st.Rows(store, "held")) == 1 }))
+}
+
+// unrelatedStartModel: a process panics unlocking a mutex no one holds
+// unless another process locked it first, beside a process touching
+// nothing the two touch, so that with lazy starts the panic ends runs where
+// the unrelated process has started and runs where it has not.
+func unrelatedStartModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE t1 (id text PRIMARY KEY)`)
+	mu := s.Mutex("mu")
+	s.Manual("locker", 1, func(p *Proc) error {
+		mu.Lock()
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES ('locker')`)
+		return err
+	})
+	s.Manual("other", 1, func(p *Proc) error {
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES ('other')`)
+		return err
+	})
+	s.Manual("unlocker", 1, func(p *Proc) error {
+		_, err := db.ExecContext(p.Context(), `INSERT INTO t1 VALUES ('unlocker')`)
+		mu.Unlock()
+		return err
+	})
+}
+
+// alwaysEndModel: an Always invariant breaks once "bad" writes before
+// "guard" does, beside a process reading a table neither touches, so that
+// the violation ends runs with the reader at every point.
+func alwaysEndModel(lazy bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE g (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE b (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+		s.Manual("guard", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `INSERT INTO g VALUES (1)`)
+			return err
+		})
+		reads := 2
+		if lazy {
+			reads = 1
+		}
+		s.Manual("other", 1, func(p *Proc) error {
+			for i := range reads {
+				var id int
+				_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = $1`, i).Scan(&id)
+			}
+			return nil
+		})
+		s.Manual("bad", 1, func(p *Proc) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM b WHERE id = 7`).Scan(&id)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO b VALUES (1)`)
+			return err
+		})
+		s.Always(func(st *State) error {
+			if len(st.Rows(store, "b")) == 1 && len(st.Rows(store, "g")) == 0 {
+				return errors.New("b without g")
+			}
+			return nil
+		})
+	}
+}
+
+// eagerPanicModel: the second run of "x" panics in its eager start when
+// the first ended before the clock moved, beside a process writing a table
+// "x" does not touch, so that the panic ends runs with the writer at every
+// point.
+func eagerPanicModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE b (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+	s.Manual("other", 1, func(p *Proc) error {
+		for i := range 2 {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO u VALUES ($1)`, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	s.Manual("x", 2, func(p *Proc) error {
+		if strings.HasSuffix(p.Name(), "#2") {
+			if p.Now() == 0 {
+				panic("started at instant 0")
+			}
+			return nil
+		}
+		var id int
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM b WHERE id = 7`).Scan(&id)
+		if p.Choose("wait", 2) == 0 {
+			p.WaitUntil(1)
+		}
+		_, _ = db.ExecContext(p.Context(), `INSERT INTO b VALUES (1)`)
+		return nil
+	})
+}
+
+// idleCutModel: a sweeper loop goes idle until MaxIdleTicks cuts the run,
+// beside a writer it reads and a process taking a read lock nothing else
+// takes, so that the cut ends runs with the reader at every point.
+func idleCutModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE jobs (id int PRIMARY KEY, status text NOT NULL)`)
+	rw := s.RWMutex("rw")
+	s.Manual("writer", 1, func(p *Proc) error {
+		for i := range 2 {
+			if _, err := db.ExecContext(p.Context(), `INSERT INTO jobs VALUES ($1, 'done')`, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	s.Manual("other", 1, func(p *Proc) error {
+		for range 2 {
+			rw.RLock()
+			rw.RUnlock() //nolint:staticcheck // the lock and the unlock are steps touching nothing the others touch
+		}
+		return nil
+	})
+	s.Loop("sweeper", 4, func(p *Proc) error {
+		var id int
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM jobs WHERE id = 99`).Scan(&id)
+		_ = db.QueryRowContext(p.Context(), `SELECT id FROM jobs WHERE status = 'todo'`).Scan(&id)
+		return ErrIdle
+	})
+}
+
+// crashWakeModel: two readers and a writer of a row under an RWMutex, so
+// that the writer waits behind a reader, and a crash of that reader frees
+// the lock and wakes the writer without a step of its own.
+func crashWakeModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, '')`) })
+	rw := s.RWMutex("rw")
+	for i, n := range []string{"ra", "rb"} {
+		s.Manual(n, 1, func(p *Proc) error {
+			rw.RLock()
+			defer rw.RUnlock()
+			var v string
+			if err := db.QueryRowContext(p.Context(), `SELECT v FROM c WHERE id = 1`).Scan(&v); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO c VALUES ($1, $2)`, 10+i, v)
+			return err
+		})
+	}
+	s.Manual("wa", 1, func(p *Proc) error {
+		rw.Lock()
+		defer rw.Unlock()
+		_, err := db.ExecContext(p.Context(), `UPDATE c SET v = v || 'wa' WHERE id = 1`)
+		return err
+	})
+}
+
+// rowRetryModel: three transactions update two rows in opposite orders, so
+// that a transaction woken from a row lock wait races another for the row
+// as it retries.
+func rowRetryModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE c (id int PRIMARY KEY, v text)`)
+	s.Seed(func() { mustExec(t, db, `INSERT INTO c VALUES (1, ''), (2, '')`) })
+	for i, n := range []string{"a", "b", "c"} {
+		first := min(i+1, 2)
+		s.Manual(n, 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			for _, row := range []int{first, 3 - first} {
+				if _, err := tx.ExecContext(p.Context(), `UPDATE c SET v = v || $1 WHERE id = $2`, n, row); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			return tx.Commit()
+		})
+	}
+}
+
+// emptyStepModel: a process takes a step that touches nothing, such as an
+// empty transaction, beside one that may panic, which ends the run and so
+// leaves the step out when it comes first. With kind 0 the step is an
+// empty transaction, with 1 a mutex taken inside one, with 2 a wait for the
+// clock.
+func emptyStepModel(kind int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE t0 (id int PRIMARY KEY, v text)`)
+		mu := s.Mutex("mu")
+		s.Manual("a", 1, func(p *Proc) error {
+			ctx := p.Context()
+			var v string
+			_ = db.QueryRowContext(ctx, `SELECT v FROM t0 WHERE id = 100`).Scan(&v)
+			switch kind {
+			case 0, 1:
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if kind == 1 {
+					mu.Lock()
+					mu.Unlock() //nolint:staticcheck // a step that touches nothing is the point
+				}
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+			case 2:
+				p.WaitUntil(p.Now() + 1)
+			}
+			_ = db.QueryRowContext(ctx, `SELECT v FROM t0 WHERE id = 102`).Scan(&v)
+			return nil
+		})
+		s.Manual("b", 1, func(p *Proc) error {
+			var v string
+			_ = db.QueryRowContext(p.Context(), `SELECT v FROM t0 WHERE id = 101`).Scan(&v)
+			_ = db.QueryRowContext(p.Context(), `SELECT v FROM t0 WHERE id = 103`).Scan(&v)
+			if p.Choose("fail", 2) == 1 {
+				panic("boom")
+			}
+			return nil
+		})
+	}
+}
+
+// podPanicModel: a pod waits on a channel for a goroutine it started and
+// panics once the goroutine signals, which the scheduler finds as it settles
+// before the next step. A reader depends on the goroutine's first write
+// only, so the panic ends runs with the reader before and after its read.
+func podPanicModel(t *testing.T, s *Sim) {
+	db, _ := s.DB("app", postgres.New())
+	mustExec(t, db, `CREATE TABLE a (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE w (id int PRIMARY KEY)`)
+	mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+	s.Manual("pod", 1, func(p *Proc) error {
+		ctx := p.Context()
+		var id int
+		_ = db.QueryRowContext(ctx, `SELECT id FROM w WHERE id = 7`).Scan(&id)
+		done := make(chan struct{})
+		go func() {
+			_, _ = db.ExecContext(ctx, `INSERT INTO a VALUES (1)`)
+			_, _ = db.ExecContext(ctx, `INSERT INTO a VALUES (2)`)
+			close(done)
+			_, _ = db.ExecContext(ctx, `INSERT INTO a VALUES (3)`)
+		}()
+		<-done
+		panic("pod gave up")
+	})
+	s.Manual("other", 1, func(p *Proc) error {
+		ctx := p.Context()
+		var id int
+		if err := db.QueryRowContext(ctx, `SELECT id FROM a WHERE id = 1`).Scan(&id); err != nil {
+			return err
+		}
+		_, err := db.ExecContext(ctx, `INSERT INTO u VALUES (1)`)
+		return err
+	})
+}
+
+// giveUpModel: a poller that gives up after limit polls, beside a worker
+// that inserts the row it polls for and a queue whose consumer touches
+// nothing the two touch. Past MaxSpins the poller is kept out, and the
+// steps of the others restart its count, so a limit above MaxSpins is
+// reached only in some orders of steps that share nothing with it.
+func giveUpModel(limit int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+		q := s.Queue("q")
+		s.Seed(func() { q.SeedMsg(Msg{"id": "m"}) })
+		s.OnMessage("cons", q, func(p *Proc, msg Msg) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = 5`).Scan(&id)
+			return nil
+		})
+		s.Manual("poller", 1, func(p *Proc) error {
+			for range limit {
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES (1)`)
+			return err
+		})
+		s.Manual("worker", 1, func(p *Proc) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = 1`).Scan(&id)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("poller gave up")
+			}
+			return nil
+		})
+	}
+}
+
 // The reduction reaches every final state, process history and verdict the
 // full tree reaches, on the models that found gaps in the dependence
 // recording while PartialOrder was designed: a lost message disabling its
@@ -801,6 +1213,29 @@ func TestPartialOrderReachesEveryOutcome(t *testing.T) {
 		{"compensating with a choice past a choice", compensatingModel(true, 1), nil},
 		{"spawning idle sweeper", effectSweeperModel(true), nil},
 		{"read-locking idle sweeper", effectSweeperModel(false), nil},
+		{"cross runlock", crossRUnlockModel, []Option{MaxPreemptions(2)}},
+		{"mutex wake", mutexWakeModel, nil},
+		{"rw writers", rwWritersModel, nil},
+		{"woken rlock", wokenRLockModel, nil},
+		{"unrelated start", unrelatedStartModel, []Option{EagerStart(false)}},
+		{"always", alwaysEndModel(false), nil},
+		{"always lazy", alwaysEndModel(true), []Option{EagerStart(false)}},
+		{"eager start panic", eagerPanicModel, nil},
+		{"idle cut", idleCutModel, []Option{MaxIdleTicks(1)}},
+		{"crash wake", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1)}},
+		{"crash wake twice", crashWakeModel, []Option{MaxCrashes(2), MaxPreemptions(1)}},
+		{"crash wake iterative", crashWakeModel, []Option{MaxCrashes(1), MaxPreemptions(1), IterativeBounding()}},
+		{"row retry", rowRetryModel, []Option{MaxPreemptions(2)}},
+		{"empty transaction", emptyStepModel(0), []Option{MaxPreemptions(1)}},
+		{"mutex in an empty transaction", emptyStepModel(1), []Option{MaxPreemptions(1)}},
+		{"clock wait", emptyStepModel(2), []Option{MaxPreemptions(1)}},
+		{"pod panic", podPanicModel, nil},
+		{"poll past MaxSpins", giveUpModel(250), []Option{MaxPreemptions(1)}},
+		{"two pollers past MaxSpins", twoPollersModel(320, 150, false), []Option{MaxPreemptions(1)}},
+		{"two pollers past MaxSpins beside a worker", twoPollersModel(320, 150, true), []Option{MaxPreemptions(1)}},
+		{"poll count stored", pollCountModel(2, 150), []Option{MaxPreemptions(1)}},
+		{"poller beside commits", commitsModel(250, 2), []Option{MaxPreemptions(1)}},
+		{"handler of a consumer", handlerModel(201), []Option{MaxPreemptions(2)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -871,14 +1306,16 @@ func TestPartialOrderDropsTheRecordsOfStatesLeftBehind(t *testing.T) {
 // end in the same order, and the checkpoint holds the records of the states
 // a run still goes through only.
 // A checkpoint saved under PartialOrder before a step that made a data
-// choice stopped sleeping is refused, as its records sleep that step with
-// the accesses of its first branch only.
-func TestPartialOrderCheckpointRefusesRecordsOfSleepingChoices(t *testing.T) {
+// choice stopped sleeping (8, 9 and 11), or before an RUnlock of a read
+// lock the caller did not take became a write and a lock taken after a
+// wait came to be recorded (12 and 13), is refused, as its records sleep a
+// step that a later branch depends on.
+func TestPartialOrderCheckpointRefusesOutdatedRecords(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		version   int
 		iterative bool
-	}{{8, false}, {9, true}, {11, true}} {
+	}{{8, false}, {9, true}, {11, true}, {12, false}, {13, true}} {
 		path := filepath.Join(t.TempDir(), "ckpt.json")
 		body := fmt.Sprintf(`{"version":%d,"runs":0,"subtrees":[[]],"level":0,"levels":[0]}`, c.version)
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -1251,5 +1688,216 @@ func TestChoicesAfterTheRunEndedTouchNoRunState(t *testing.T) {
 		if !res.Violated || res.Fatal != nil {
 			t.Fatalf("violated=%v fatal=%v, want a violation", res.Violated, res.Fatal)
 		}
+	}
+}
+
+// commitsModel: a poller that gives up after limit polls for a row the worker
+// inserts once the clock has moved, beside a committer that commits to a
+// table the two never touch, which restarts the poller's count.
+func commitsModel(limit, commits int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE other (id int PRIMARY KEY)`)
+		s.Manual("poller", 1, func(p *Proc) error {
+			for range limit {
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES (1)`)
+			return err
+		})
+		s.Manual("committer", 1, func(p *Proc) error {
+			for i := range commits {
+				if _, err := db.ExecContext(p.Context(), fmt.Sprintf(`INSERT INTO other VALUES (%d)`, i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		s.Manual("worker", 1, func(p *Proc) error {
+			p.WaitUntil(p.Now() + 1000)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("poller gave up")
+			}
+			return nil
+		})
+	}
+}
+
+// handlerModel: a handler that gives up after limit polls for the row a
+// queue consumer inserts after a read of another table. The consumer's read
+// commits nothing, yet taken while the handler is kept out it lets the
+// handler poll once more.
+func handlerModel(limit int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE u (id int PRIMARY KEY)`)
+		q := s.Queue("q")
+		s.Seed(func() { q.SeedMsg(Msg{"id": "m"}) })
+		s.OnMessage("worker", q, func(p *Proc, msg Msg) error {
+			var id int
+			_ = db.QueryRowContext(p.Context(), `SELECT id FROM u WHERE id = 5`).Scan(&id)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.Manual("handler", 1, func(p *Proc) error {
+			for range limit {
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("handler gave up")
+			}
+			return nil
+		})
+	}
+}
+
+// twoPollersModel: two processes that give up after their limits of polls
+// for the row a worker inserts after waiting for the clock, or that no one
+// inserts. Past MaxSpins they give way to each other, and past MaxSpins
+// such turns both are kept out, which ends the run with a progress
+// violation when nothing else can run.
+func twoPollersModel(limA, limB int, worker bool) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE gaveup (id text PRIMARY KEY)`)
+		for _, c := range []struct {
+			name  string
+			limit int
+		}{{"a", limA}, {"b", limB}} {
+			s.Manual(c.name, 1, func(p *Proc) error {
+				for range c.limit {
+					var id int
+					err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+					if !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+				}
+				_, err := db.ExecContext(p.Context(), `INSERT INTO gaveup VALUES ($1)`, c.name)
+				return err
+			})
+		}
+		if worker {
+			s.Manual("worker", 1, func(p *Proc) error {
+				p.WaitUntil(p.Now() + 1000)
+				_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+				return err
+			})
+		}
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "gaveup")) > 0 {
+				return errors.New("a poller gave up")
+			}
+			return nil
+		})
+	}
+}
+
+// pollCountModel: a poller that polls until a worker, waiting for the
+// clock, inserts the row it waits for, and stores how many polls it took,
+// beside a committer to another table. Where the commits fall within the
+// spin decides the count, so a reduction that orders only the step that
+// keeps the poller out misses the counts, and an invariant over them.
+func pollCountModel(commits, bad int) func(t *testing.T, s *Sim) {
+	return func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE done (id int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE polls (n int PRIMARY KEY)`)
+		mustExec(t, db, `CREATE TABLE other (id int PRIMARY KEY)`)
+		s.Manual("poller", 1, func(p *Proc) error {
+			n := 0
+			for {
+				n++
+				var id int
+				err := db.QueryRowContext(p.Context(), `SELECT id FROM done WHERE id = 1`).Scan(&id)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			_, err := db.ExecContext(p.Context(), `INSERT INTO polls VALUES ($1)`, n)
+			return err
+		})
+		s.Manual("committer", 1, func(p *Proc) error {
+			for i := range commits {
+				if _, err := db.ExecContext(p.Context(), fmt.Sprintf(`INSERT INTO other VALUES (%d)`, i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		s.Manual("worker", 1, func(p *Proc) error {
+			p.WaitUntil(p.Now() + 1000)
+			_, err := db.ExecContext(p.Context(), `INSERT INTO done VALUES (1)`)
+			return err
+		})
+		s.AtQuiescence(func(st *State) error {
+			for _, r := range st.Rows(store, "polls") {
+				if r.Int("n") == bad {
+					return fmt.Errorf("polled %d times", bad)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// A run under PartialOrder that keeps a process out for spinning starts the
+// exploration over without the reduction, which then finds the violation
+// that rests on where the commits fall within the spin, reports why it
+// dropped the reduction, and prints a schedule that replays without it.
+func TestPartialOrderDroppedForASpinner(t *testing.T) {
+	model := pollCountModel(1, 150)
+	res, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1)})
+	if !res.Violated || res.partial || !strings.Contains(res.unreduced, "poller#1 spun past MaxSpins") {
+		t.Fatalf("got %s", res.report())
+	}
+	if !strings.Contains(res.report(), "explored without PartialOrder, as poller#1 spun past MaxSpins") {
+		t.Errorf("the report does not say the reduction was dropped:\n%s", res.report())
+	}
+	if strings.HasPrefix(res.Schedule, readsPrefix) {
+		t.Errorf("the schedule %q replays under the reduction's rule, which the runs were not explored under", res.Schedule)
+	}
+	replayed, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1), Replay(res.Schedule)})
+	if !replayed.Violated || replayed.Err.Error() != res.Err.Error() {
+		t.Errorf("the schedule does not replay the violation: got %s", replayed.report())
+	}
+}
+
+// A checkpoint of an exploration that dropped PartialOrder resumes without
+// it, in the tree its subtrees belong to.
+func TestPartialOrderDroppedAcrossACheckpoint(t *testing.T) {
+	ckpt := filepath.Join(t.TempDir(), "ckpt.json")
+	t.Setenv("DETEST_CHECKPOINT", ckpt)
+	model := pollCountModel(1, 150)
+	first, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1), MaxRuns(1)})
+	if first.Violated || first.Checkpoint == "" || first.unreduced == "" {
+		t.Fatalf("got %s", first.report())
+	}
+	rest, _ := explore(t, model, []Option{PartialOrder(), MaxPreemptions(1)})
+	if !rest.Violated || rest.unreduced == "" || rest.partial {
+		t.Fatalf("resumed, got %s", rest.report())
 	}
 }
