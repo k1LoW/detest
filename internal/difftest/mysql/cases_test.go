@@ -669,6 +669,24 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// A unique point lookup locks its record alone, as it does without
+		// a LIMIT, so an insert into the gap before it does not wait.
+		Name:   "a unique point lookup with a limit leaves the gap before it open",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, code VARCHAR(5), v INT NOT NULL DEFAULT 0, UNIQUE KEY (code))` + binary},
+		Seed:   []string{`INSERT INTO t (id, code) VALUES (5, 'e'), (10, 'j'), (20, 't')`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE id = 10 LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT v FROM t WHERE code = 't' LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t (id, code) VALUES (7, 'g')`),
+			difftest.S(1, `INSERT INTO t (id, code) VALUES (15, 'p')`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
 		// A limited scan along a unique secondary index locks its records,
 		// so it waits for a foreign key check holding one.
 		Name: "a limited scan on a unique index waits for a check's lock",

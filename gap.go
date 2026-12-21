@@ -267,7 +267,9 @@ func (x *sqlExec) nextKeyLocks(table, alias string, where sqlir.Expr, mode lockM
 		}
 		return nil
 	}
-	if stop != nil {
+	// A unique point lookup reads one record whatever its LIMIT, and InnoDB
+	// locks it as it locks the lookup without one, by the record alone.
+	if stop != nil && (stop.n == 0 || !x.searchRange(table, alias, where).unique) {
 		done, err := x.lockScanTo(table, alias, where, mode, policy, stop)
 		if err != nil || done {
 			return err
