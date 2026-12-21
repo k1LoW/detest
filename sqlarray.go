@@ -27,30 +27,51 @@ type arrayParam []any
 // value, a driver.Valuer such as pq.Array or a []byte included, takes
 // database/sql's conversion.
 func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
-	if c.db.kind.InnoDB() {
+	v, ok, err := sliceParam(c.db.kind, nv.Value, fmt.Sprintf("argument $%d", nv.Ordinal))
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return driver.ErrSkip
 	}
-	if _, ok := nv.Value.(driver.Valuer); ok {
-		return driver.ErrSkip
+	nv.Value = v
+	return nil
+}
+
+// bindParam is v as a parameter of a statement on a server of kind receives
+// it (CheckNamedValue, then database/sql's conversion).
+func bindParam(kind *sqlir.Impl, v any) (any, error) {
+	if s, ok, err := sliceParam(kind, v, "the value"); ok || err != nil {
+		return s, err
 	}
-	rv := reflect.ValueOf(nv.Value)
+	return driver.DefaultParameterConverter.ConvertValue(v)
+}
+
+// sliceParam is v, the argument arg, as CheckNamedValue keeps it, and
+// whether it keeps it.
+func sliceParam(kind *sqlir.Impl, v any, arg string) (any, bool, error) {
+	if kind.InnoDB() {
+		return nil, false, nil
+	}
+	if _, ok := v.(driver.Valuer); ok {
+		return nil, false, nil
+	}
+	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Slice || rv.Type().Elem().Kind() == reflect.Uint8 {
-		return driver.ErrSkip
+		return nil, false, nil
 	}
 	if rv.IsNil() {
-		nv.Value = nil // pgx sends a nil slice as NULL
-		return nil
+		return nil, true, nil // pgx sends a nil slice as NULL
 	}
 	elems := make(arrayParam, rv.Len())
 	for i := range elems {
-		v, err := driver.DefaultParameterConverter.ConvertValue(rv.Index(i).Interface())
+		e, err := driver.DefaultParameterConverter.ConvertValue(rv.Index(i).Interface())
 		if err != nil {
-			return fmt.Errorf("detest: element %d of argument $%d: %w", i, nv.Ordinal, err)
+			return nil, false, fmt.Errorf("detest: element %d of %s: %w", i, arg, err)
 		}
-		elems[i] = v
+		elems[i] = e
 	}
-	nv.Value = elems
-	return nil
+	return elems, true, nil
 }
 
 // arrayElems are the elements of the array a comparison reads, each as the

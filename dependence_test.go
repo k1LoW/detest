@@ -388,63 +388,78 @@ func TestDependencePinnedKeys(t *testing.T) {
 	}
 }
 
-// A row SeedRow wrote is keyed by its value as given, not as checkTypes
-// stores it, so a SQL read of the row names the key as written too, and
-// PartialOrder orders it against a Tx.Delete of that key.
-func TestDependencePinsASeededRowByItsKey(t *testing.T) {
+// A row SeedRow wrote has the key SQL gives the row, so a SQL read of it in
+// another spelling and a Tx.Delete of its key name one row, and
+// PartialOrder orders them.
+func TestDependencePinsASeededRowByItsStoredKey(t *testing.T) {
 	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name   string
 		mysql  bool
 		schema string
-		key    string
+		seed   any
 		read   string
 	}{
 		{"mysql datetime", true, `CREATE TABLE t (k datetime PRIMARY KEY, v int NOT NULL)`,
-			"2026-01-01 00:00:00", `SELECT v FROM t WHERE k = '2026-01-01 00:00:00'`},
+			at, `SELECT v FROM t WHERE k = '2026-01-01 00:00:00'`},
 		{"mysql decimal", true, `CREATE TABLE t (k decimal(10,2) PRIMARY KEY, v int NOT NULL)`,
-			"1.50", `SELECT v FROM t WHERE k = '1.50'`},
+			1.5, `SELECT v FROM t WHERE k = '1.50'`},
 		{"postgres timestamptz", false, `CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`,
-			"2026-01-01 00:00:00+00", `SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`},
-		{"postgres uuid in upper case", false, `CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`,
-			"0190A0B0-C0D0-7000-8000-00000000000A", `SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`},
+			at, `SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`},
+		{"mysql int as a named string type", true, `CREATE TABLE t (k int PRIMARY KEY, v int NOT NULL)`,
+			seedName("1"), `SELECT v FROM t WHERE k = '01'`},
+		{"postgres timestamptz as text", false, `CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`,
+			"2026-01-01T00:00:00Z", `SELECT v FROM t WHERE k = '2026-01-01 09:00:00+09'`},
+		{"postgres uuid", false, `CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`,
+			"0190a0b0-c0d0-7000-8000-00000000000a", `SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			model := func(t *testing.T, s *Sim) {
-				srv := postgres.New()
-				if tc.mysql {
-					srv = mysql.New()
-				}
-				db, store := s.DB("app", srv)
-				mustExec(t, db, tc.schema)
-				s.Seed(func() { store.SeedRow("t", Row{"k": tc.key, "v": 0}) })
-				missed := false
-				s.Seed(func() { missed = false })
-				s.Manual("r", 1, func(p *Proc) error {
-					var v int
-					err := db.QueryRowContext(p.Context(), tc.read).Scan(&v)
-					if errors.Is(err, sql.ErrNoRows) {
-						missed = true
-						return nil
+			key := encodeKey([]any{tc.seed})
+			model := func(write bool) func(t *testing.T, s *Sim) {
+				return func(t *testing.T, s *Sim) {
+					srv := postgres.New()
+					if tc.mysql {
+						srv = mysql.New()
 					}
-					return err
-				})
-				s.Manual("w", 1, func(p *Proc) error {
-					return store.Tx(p, func(tx *Tx) error {
-						_, err := tx.Delete("t", tc.key)
+					db, store := s.DB("app", srv)
+					mustExec(t, db, tc.schema)
+					s.Seed(func() { store.SeedRow("t", Row{"k": tc.seed, "v": 0}) })
+					missed := false
+					s.Seed(func() { missed = false })
+					s.Manual("r", 1, func(p *Proc) error {
+						var v int
+						err := db.QueryRowContext(p.Context(), tc.read).Scan(&v)
+						if errors.Is(err, sql.ErrNoRows) {
+							missed = true
+							return nil
+						}
 						return err
 					})
-				})
-				s.AtQuiescence(func(*State) error {
-					if missed {
-						return errors.New("the read missed the row")
+					if write {
+						s.Manual("w", 1, func(p *Proc) error {
+							return store.Tx(p, func(tx *Tx) error {
+								_, err := tx.Delete("t", key)
+								return err
+							})
+						})
 					}
-					return nil
-				})
+					s.AtQuiescence(func(*State) error {
+						if missed {
+							return errors.New("the read missed the row")
+						}
+						return nil
+					})
+				}
+			}
+			// Without the delete, the read finds the row: the read is of
+			// the seeded row, in another spelling.
+			if res, _ := exploreBubble(t, model(false), nil, nil, 0); res.Violated || res.Fatal != nil {
+				t.Fatalf("the read misses the seeded row without the delete: %s", res.report())
 			}
 			for _, opts := range [][]Option{nil, {PartialOrder()}} {
-				res, _ := exploreBubble(t, model, opts, nil, 0)
+				res, _ := exploreBubble(t, model(true), opts, nil, 0)
 				if res.Fatal != nil {
 					t.Fatal(res.Fatal)
 				}
@@ -456,10 +471,10 @@ func TestDependencePinsASeededRowByItsKey(t *testing.T) {
 	}
 }
 
-// checkTypes refuses every write to a table with a column of a domain with
-// a constraint, so the key of such a table is pinned as written, as SeedRow
-// writes its rows.
-func TestDependencePinsAKeyOfATableWithAConstrainedDomain(t *testing.T) {
+// A table with a column of a domain with a constraint keeps the rows SeedRow
+// writes as given, which the engine matches by other spellings of a key, so
+// a statement on it is recorded on the table.
+func TestDependenceRecordsATableWithAConstrainedDomain(t *testing.T) {
 	t.Parallel()
 	events := firstTrace(t, func(t *testing.T, s *Sim) {
 		db, _ := s.DB("app", postgres.New())
@@ -473,7 +488,7 @@ func TestDependencePinsAKeyOfATableWithAConstrainedDomain(t *testing.T) {
 			return rows.Close()
 		})
 	})
-	if a := stepsOf(events, "a#1"); !hasStep(a, "db:app:public.users#1=r") {
-		t.Errorf("the read by id does not pin row 1; steps:\n  %q", a)
+	if a := stepsOf(events, "a#1"); !hasStep(a, "db:app:public.users=r") || hasStep(a, "db:app:public.users#") {
+		t.Errorf("the read by id is not recorded on the table; steps:\n  %q", a)
 	}
 }

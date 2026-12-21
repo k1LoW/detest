@@ -324,10 +324,18 @@ func (db *DB) Ignore(tables ...string) {
 
 var defaultSearchPath = []string{"public"}
 
-// SeedRow inserts a committed row during Seed.
+// SeedRow inserts a committed row during Seed. A value of a key column is
+// stored as SQL stores the same Go value, and one whose key SQL would change,
+// such as "01" in an integer column or a datetime written as text, panics,
+// so that the row has the key SQL gives it. The panic names the value to
+// seed where one gives the row SQL writes. A row read back by Peek seeds as
+// it is.
 func (db *DB) SeedRow(table string, row Row) {
 	table = db.resolve(table)
-	row = db.typedRow(table, row).clone()
+	row, err := db.seedStored(table, row.clone())
+	if err != nil {
+		panic(err)
+	}
 	if err := db.assignKey(table, row); err != nil {
 		panic(err)
 	}
@@ -936,6 +944,204 @@ func (db *DB) assignKey(table string, row Row) error {
 	}
 	row["_key"] = encodeKey(vals)
 	return nil
+}
+
+// seedStored returns row as SeedRow keeps it, with each value of a key
+// column, of the primary key, a unique constraint or the predicate of a
+// partial unique index, as SQL stores the same Go value bound to it, so that
+// the row has the key and compares as the row SQL writes. The value is bound
+// as detest's driver binds it (bindParam), so that a named string type or a
+// uint64 is the string or int64 SQL sees and a nil slice is NULL, and then
+// stored as checkTypes stores it, as the pin of a statement converts its
+// value (depStored). A value checkTypes rewrites to another key, such as
+// '01' in an integer column, is refused rather than stored, as storing it
+// would change the key a test passes to Tx.Delete or Tx.Get for a row it
+// seeded, and so is one SQL cannot store, whose key is unknown. Other
+// columns are kept as given, as a Go bool in a tinyint or bytes in a text
+// column compare as what SQL stores. A table with a constrained domain
+// column, every write to which checkTypes refuses, keeps its rows as given,
+// and statements on it are recorded on the table (depConstrainedDomain).
+func (db *DB) seedStored(table string, row Row) (Row, error) {
+	def := db.defs[table]
+	if def == nil || depConstrainedDomain(def) {
+		return db.typedRow(table, row), nil
+	}
+	var keys []string
+	add := func(e sqlir.Expr) {
+		for _, c := range sqlir.ColumnRefs(e) {
+			keys = append(keys, c.Column)
+		}
+	}
+	keys = append(keys, def.pk...)
+	for _, u := range def.uniques {
+		for _, e := range u.Elems {
+			add(e)
+		}
+		if u.Where != nil {
+			// All of them, though a predicate such as deleted_at IS NULL
+			// reads only nullness. Nullness is known only once the value
+			// is bound, as a sql.NullTime of no time is NULL, so telling
+			// such a column apart would take a third path.
+			add(u.Where)
+		}
+	}
+	out := db.typedRow(table, row)
+	x := db.newTx(nil).evaluator()
+	for _, col := range def.columns {
+		v, ok := row[col]
+		if !ok || !slices.Contains(keys, col) {
+			continue
+		}
+		refusal := &seedRefusal{table: table, col: col, given: v}
+		bound, stored, reason, err := db.seedKey(x, table, col, v)
+		if err != nil {
+			refusal.unstorable, refusal.reason = true, reason+err.Error()
+			return nil, refusal
+		}
+		if !seedSameKey(bound, stored) {
+			// The value named is the one that seeds the row SQL writes,
+			// which the text of a key, such as an interval's span, may
+			// not give.
+			advice := seedAdvice(stored)
+			if _, again, _, err := db.seedKey(x, table, col, advice); err == nil && seedSameKey(advice, again) {
+				refusal.advice = advice
+				refusal.advised = reflect.DeepEqual(again, stored)
+			}
+			return nil, refusal.storedAs(stored)
+		}
+		out[col] = stored
+	}
+	return out, nil
+}
+
+// seedKey is v bound to a parameter and as SQL stores it in table's key
+// column col, or why it cannot. An interval as Peek reads it back is taken
+// as stored, as no Go value binds to it.
+func (db *DB) seedKey(x *sqlExec, table, col string, v any) (bound, stored any, reason string, err error) {
+	def := db.defs[table]
+	typ := db.baseType(def.types[col])
+	if _, ok := v.(pgInterval); !ok || typ != "interval" {
+		if v, err = bindParam(db.kind, v); err != nil {
+			return nil, nil, "which database/sql cannot bind: ", err
+		}
+		if _, ok := v.(arrayParam); ok {
+			return nil, nil, "which SQL cannot store: ", errors.New("an array parameter anywhere but the right side of = ANY or <> ALL")
+		}
+	}
+	bound = v
+	if !db.kind.InnoDB() {
+		// A time bound to a parameter is an instant, or the time's own
+		// clock where Postgres types the parameter as a date or a
+		// timestamp, as the evaluation of a parameter takes it.
+		if t, ok := v.(time.Time); ok {
+			switch typ {
+			case "timestamp", "date":
+				v = wallClock(typ, t)
+			default:
+				v = newInstant(t)
+			}
+		}
+	}
+	v, _ = db.typedValue(table, col, v)
+	if !db.kind.InnoDB() && typ == "bytea" {
+		// Postgres casts a parameter to the column's type before
+		// checkTypes sees it, and that cast takes text and bytes alone.
+		if _, err := castValue(derefValue(v), "bytea"); err != nil {
+			return nil, nil, "which SQL cannot store: ", err
+		}
+	}
+	if stored, err = x.depStored(table, col, v); err != nil {
+		return nil, nil, "which SQL cannot store: ", err
+	}
+	return bound, stored, "", nil
+}
+
+// seedRefusal is the error SeedRow panics with for a key value it does not
+// store.
+type seedRefusal struct {
+	table, col string
+	given      any
+	unstorable bool // SQL refuses the value
+	advised    bool // advice seeds the row SQL writes
+	advice     any  // a value seeded under the key SQL stores, or nil
+	reason     string
+}
+
+func (r *seedRefusal) Error() string {
+	return fmt.Sprintf("detest: SeedRow of %s: column %q is given %s, %s", relname(r.table), r.col, seedLiteral(r.given), r.reason)
+}
+
+// storedAs is r refusing a value SQL stores as stored.
+func (r *seedRefusal) storedAs(stored any) *seedRefusal {
+	if r.advised {
+		r.reason = "which SQL stores as " + seedLiteral(r.advice) + "; seed that value"
+		return r
+	}
+	r.reason = fmt.Sprintf("which SQL stores under the key %q", keyString(stored))
+	switch {
+	case func() bool { _, ok := stored.(pgInterval); return ok }():
+		// A span's text keys an interval of days or months too, but seeds
+		// an interval of its microseconds, which reads back otherwise.
+		r.reason += ", an interval of days or months no text of that key seeds; seed the interval store.Peek reads back from a row SQL writes"
+	case r.advice != nil:
+		// Such as a numeric of no declared scale, which keeps the scale of
+		// its text where a seeded number has its own.
+		r.reason += "; " + seedLiteral(r.advice) + " seeds that key, though it reads back otherwise"
+	}
+	return r
+}
+
+// seedSameKey reports whether a row keyed by the stored value has the key a
+// row keyed by the given one has. Bytes given to a text or binary column,
+// which SQL stores as the text they hold, are the one exception. The
+// row is keyed by that text rather than by fmt's rendering of the bytes,
+// which no test passes to Tx.Delete or Tx.Get, so refusing them would only
+// make such a key unseedable.
+func seedSameKey(given, stored any) bool {
+	if b, ok := derefValue(given).([]byte); ok {
+		if s, ok := derefValue(stored).([]byte); ok {
+			return string(b) == string(s)
+		}
+		return string(b) == keyString(derefValue(stored))
+	}
+	return keyString(derefValue(given)) == keyString(derefValue(stored))
+}
+
+// seedAdvice is the Go value a test seeds to get the stored value v. That
+// is the value itself where a test can write it, and its key text
+// otherwise, as uuids, enum labels and intervals are seeded.
+func seedAdvice(v any) any {
+	switch t := unscaled(derefValue(v)).(type) {
+	case nil, time.Time, []byte, string, bool, int64, float64:
+		return t
+	case instant:
+		return t.UTC()
+	}
+	return keyString(derefValue(v))
+}
+
+// seedLiteral is v written as the Go value a test seeds to get it.
+func seedLiteral(v any) string {
+	switch t := unscaled(derefValue(v)).(type) {
+	case nil:
+		return "nil"
+	case time.Time:
+		return "the time.Time " + t.Format(time.RFC3339Nano)
+	case instant:
+		return "the time.Time " + t.UTC().Format(time.RFC3339Nano)
+	case []byte:
+		return fmt.Sprintf("[]byte(%q)", t)
+	case string:
+		return fmt.Sprintf("%q", t)
+	case bool:
+		return fmt.Sprint(t)
+	case int64:
+		return fmt.Sprintf("int64(%d)", t)
+	case float64:
+		return fmt.Sprintf("float64(%v)", t)
+	}
+	// uuids, enum labels and intervals are seeded as their text.
+	return fmt.Sprintf("%q", keyString(derefValue(v)))
 }
 
 // DB declares a database on a server of kind s, such as postgres.New(), and

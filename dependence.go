@@ -530,8 +530,7 @@ func (x *sqlExec) depStatement(stmt sqlir.Statement, write bool) {
 			}
 		}
 	}
-	target := ""
-	var keys []string
+	target, key := "", ""
 	var def *tableDef
 	switch s := stmt.(type) {
 	case *sqlir.SelectStmt:
@@ -540,7 +539,7 @@ func (x *sqlExec) depStatement(stmt sqlir.Statement, write bool) {
 			target = db.resolve(s.From.Name)
 			def = db.defs[target]
 			if def != nil && depPinnable(def, false) {
-				keys = x.depPinnedKeys(def, target, s.From.Name, s.From.Alias, s.Where)
+				key = x.depPinnedKey(def, target, s.From.Name, s.From.Alias, s.Where)
 			}
 		}
 	case *sqlir.InsertStmt:
@@ -568,7 +567,7 @@ func (x *sqlExec) depStatement(stmt sqlir.Statement, write bool) {
 			}
 		}
 		if def != nil && s.Select == nil && s.OnConflict == nil && len(s.Rows) == 1 && depPinnable(def, true) {
-			keys = x.depInsertKeys(def, target, s)
+			key = x.depInsertKey(def, target, s)
 		}
 	case *sqlir.UpdateStmt:
 		target = db.resolve(s.Table)
@@ -585,7 +584,7 @@ func (x *sqlExec) depStatement(stmt sqlir.Statement, write bool) {
 			}
 		}
 		if def != nil && !all && depPinnable(def, true) {
-			keys = x.depPinnedKeys(def, target, s.Table, s.Alias, s.Where)
+			key = x.depPinnedKey(def, target, s.Table, s.Alias, s.Where)
 		}
 	case *sqlir.DeleteStmt:
 		target = db.resolve(s.Table)
@@ -597,7 +596,7 @@ func (x *sqlExec) depStatement(stmt sqlir.Statement, write bool) {
 			walkRef(&s.Using[i])
 		}
 		if def != nil && !all && depPinnable(def, false) {
-			keys = x.depPinnedKeys(def, target, s.Table, s.Alias, s.Where)
+			key = x.depPinnedKey(def, target, s.Table, s.Alias, s.Where)
 		}
 	default:
 		all = true
@@ -614,17 +613,12 @@ func (x *sqlExec) depStatement(stmt sqlir.Statement, write bool) {
 	if target == "" {
 		return
 	}
-	if len(keys) > 0 {
-		for _, k := range keys {
-			r.depRow(tx, db, target, k, write)
-		}
+	if key != "" {
+		r.depRow(tx, db, target, key, write)
 	} else {
 		r.depTable(tx, db, target, write)
 	}
-	tx.depPin = depPin{table: target}
-	if len(keys) > 0 {
-		tx.depPin.key = keys[0]
-	}
+	tx.depPin = depPin{table: target, key: key}
 	// The row the engine then locks and writes is recorded by its key, so
 	// the pin is what the statement names, kept for the trace of tests.
 	if write {
@@ -716,16 +710,16 @@ func depPinnable(def *tableDef, writes bool) bool {
 	return true
 }
 
-// depPinnedKeys returns the keys of the row the WHERE pins every primary
-// key column of to a value, or nil. The row is named as the column stores
-// the value, as SQL and Tx.Insert key a row through checkTypes, and as the
-// value is written, as SeedRow keys a row as given.
-func (x *sqlExec) depPinnedKeys(def *tableDef, table, name, alias string, where sqlir.Expr) []string {
+// depPinnedKey returns the key of the row the WHERE pins every primary key
+// column of to a value, as the column stores it, or "".
+func (x *sqlExec) depPinnedKey(def *tableDef, table, name, alias string, where sqlir.Expr) string {
 	if where == nil {
-		return nil
+		return ""
 	}
-	written, stored := map[string]any{}, map[string]any{}
-	storable := !depConstrainedDomain(def)
+	if depConstrainedDomain(def) {
+		return ""
+	}
+	vals := map[string]any{}
 	var walk func(e sqlir.Expr) bool
 	walk = func(e sqlir.Expr) bool {
 		b, ok := e.(*sqlir.BinaryExpr)
@@ -741,40 +735,41 @@ func (x *sqlExec) depPinnedKeys(def *tableDef, table, name, alias string, where 
 				if !isCol || (c.Table != "" && !qualifies(c.Table, name, alias)) || !isValue(side[1]) {
 					continue
 				}
-				v, err := x.eval(side[1], nil)
-				if err == nil {
-					v, err = x.columnValue(table, c.Column, v)
-				}
-				if err != nil {
-					return false
-				}
-				written[c.Column] = v
 				// Another column only narrows the rows the key names, so its
 				// value need not be one stored value.
-				if !storable || !slices.Contains(def.pk, c.Column) {
-					stored[c.Column] = v
+				if !slices.Contains(def.pk, c.Column) {
+					v, err := x.eval(side[1], nil)
+					if err == nil {
+						v, err = x.columnValue(table, c.Column, v)
+					}
+					if err != nil {
+						return false
+					}
+					vals[c.Column] = v
 					continue
 				}
-				sv, ok := x.depStoredValue(def, table, c.Column, side[1])
+				v, ok := x.depStoredValue(def, table, c.Column, side[1])
 				if !ok {
 					return false
 				}
-				stored[c.Column] = sv
+				vals[c.Column] = v
 			}
 		}
 		return true
 	}
 	if !walk(where) {
-		return nil
+		return ""
 	}
-	return depKeysOf(def, stored, written)
+	return depKeyOf(def, vals)
 }
 
-// depInsertKeys returns the keys of the row an INSERT of one row gives, as
-// depPinnedKeys names it, or nil.
-func (x *sqlExec) depInsertKeys(def *tableDef, table string, s *sqlir.InsertStmt) []string {
-	written, stored := map[string]any{}, map[string]any{}
-	storable := !depConstrainedDomain(def)
+// depInsertKey returns the key of the row an INSERT of one row gives, as
+// the column stores it, or "".
+func (x *sqlExec) depInsertKey(def *tableDef, table string, s *sqlir.InsertStmt) string {
+	if depConstrainedDomain(def) {
+		return ""
+	}
+	vals := map[string]any{}
 	cols := s.Columns
 	if len(cols) == 0 {
 		cols = def.columns // the row gives every column in declaration order
@@ -785,46 +780,23 @@ func (x *sqlExec) depInsertKeys(def *tableDef, table string, s *sqlir.InsertStmt
 			if err == nil {
 				v, err = x.columnValue(table, c, v)
 			}
+			if err == nil && slices.Contains(def.pk, c) {
+				v, err = x.depStored(table, c, v)
+			}
 			if err != nil {
-				return nil
+				return ""
 			}
-			written[c], stored[c] = v, v
-			if storable && slices.Contains(def.pk, c) {
-				if stored[c], err = x.depStored(table, c, v); err != nil {
-					return nil
-				}
-			}
+			vals[c] = v
 		}
 	}
-	return depKeysOf(def, stored, written)
-}
-
-// depKeysOf returns the keys of the row whose primary key is stored and
-// written, the stored one first, or nil when the stored one names no row.
-// The written one is encoded as assignKey keys a row SeedRow wrote, bytes
-// included, as that is the key the row then has.
-func depKeysOf(def *tableDef, stored, written map[string]any) []string {
-	s := depKeyOf(def, stored)
-	if s == "" {
-		return nil
-	}
-	key := make([]any, 0, len(def.pk))
-	for _, c := range def.pk {
-		v, ok := written[c]
-		if !ok {
-			return nil
-		}
-		key = append(key, derefValue(v))
-	}
-	if w := encodeKey(key); w != s {
-		return []string{s, w}
-	}
-	return []string{s}
+	return depKeyOf(def, vals)
 }
 
 // depConstrainedDomain reports whether def has a column of a domain with a
-// constraint, of which checkTypes refuses every write, so that the key of
-// its rows, which SeedRow alone writes, is the one given.
+// constraint, of which checkTypes refuses every write. SeedRow alone writes
+// its rows and keeps them as given, which the engine still matches by other
+// spellings of a key, so a statement on such a table is recorded on the
+// table rather than on a key.
 func depConstrainedDomain(def *tableDef) bool {
 	for _, t := range def.types {
 		if t == constrainedDomain {
@@ -837,9 +809,8 @@ func depConstrainedDomain(def *tableDef) bool {
 // depStored is v as checkTypes stores it in the column col of table, so that
 // two spellings of one value, such as '2026-01-01 00:00:00+00' and
 // '2026-01-01T00:00:00Z' for a timestamptz, give the key the engine gives
-// a row SQL wrote. The key as written is recorded beside it (depKeysOf)
-// rather than SeedRow storing through checkTypes, which would change the key
-// a test passes to Tx.Delete or Tx.Get for a row it seeded.
+// a row SQL wrote. SeedRow stores a key the same way (seedStored), so a
+// seeded row has that key too.
 func (x *sqlExec) depStored(table, col string, v any) (any, error) {
 	row := Row{col: v}
 	if err := x.checkTypes(table, row); err != nil {
