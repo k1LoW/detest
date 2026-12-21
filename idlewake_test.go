@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/k1LoW/detest/db/mysql"
 	"github.com/k1LoW/detest/db/postgres"
@@ -562,18 +563,19 @@ func TestPartialOrderWakesAnIdleLoopOnARowSpelledOtherwise(t *testing.T) {
 }
 
 // Under PartialOrder, an idle loop that read a row SeedRow wrote by SQL is
-// woken by a Tx.Delete of the row by its key as written.
+// woken by a Tx.Delete of the row by its key.
 func TestPartialOrderWakesAnIdleLoopOnASeededRowDeleted(t *testing.T) {
 	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
 		db, store := s.DB("app", mysql.New())
 		mustExec(t, db, `CREATE TABLE t (k datetime PRIMARY KEY, v int NOT NULL)`)
-		s.Seed(func() { store.SeedRow("t", Row{"k": "2026-01-01 00:00:00", "v": 0}) })
+		s.Seed(func() { store.SeedRow("t", Row{"k": at, "v": 0}) })
 		handled := false
 		s.Seed(func() { handled = false })
 		s.Manual("producer", 1, func(p *Proc) error {
 			return store.Tx(p, func(tx *Tx) error {
-				_, err := tx.Delete("t", "2026-01-01 00:00:00")
+				_, err := tx.Delete("t", encodeKey([]any{at}))
 				return err
 			})
 		})

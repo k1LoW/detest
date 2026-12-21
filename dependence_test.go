@@ -388,29 +388,31 @@ func TestDependencePinnedKeys(t *testing.T) {
 	}
 }
 
-// A row SeedRow wrote is keyed by its value as given, not as checkTypes
-// stores it, so a SQL read of the row names the key as written too, and
-// PartialOrder orders it against a Tx.Delete of that key.
-func TestDependencePinsASeededRowByItsKey(t *testing.T) {
+// A row SeedRow wrote has the key SQL gives the row, so a SQL read of it in
+// another spelling and a Tx.Delete of its key name one row, and
+// PartialOrder orders them.
+func TestDependencePinsASeededRowByItsStoredKey(t *testing.T) {
 	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name   string
 		mysql  bool
 		schema string
-		key    string
+		seed   any
 		read   string
 	}{
 		{"mysql datetime", true, `CREATE TABLE t (k datetime PRIMARY KEY, v int NOT NULL)`,
-			"2026-01-01 00:00:00", `SELECT v FROM t WHERE k = '2026-01-01 00:00:00'`},
+			at, `SELECT v FROM t WHERE k = '2026-01-01 00:00:00'`},
 		{"mysql decimal", true, `CREATE TABLE t (k decimal(10,2) PRIMARY KEY, v int NOT NULL)`,
-			"1.50", `SELECT v FROM t WHERE k = '1.50'`},
+			1.5, `SELECT v FROM t WHERE k = '1.50'`},
 		{"postgres timestamptz", false, `CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`,
-			"2026-01-01 00:00:00+00", `SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`},
-		{"postgres uuid in upper case", false, `CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`,
-			"0190A0B0-C0D0-7000-8000-00000000000A", `SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`},
+			at, `SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`},
+		{"postgres uuid", false, `CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`,
+			"0190a0b0-c0d0-7000-8000-00000000000a", `SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			key := encodeKey([]any{tc.seed})
 			model := func(t *testing.T, s *Sim) {
 				srv := postgres.New()
 				if tc.mysql {
@@ -418,7 +420,7 @@ func TestDependencePinsASeededRowByItsKey(t *testing.T) {
 				}
 				db, store := s.DB("app", srv)
 				mustExec(t, db, tc.schema)
-				s.Seed(func() { store.SeedRow("t", Row{"k": tc.key, "v": 0}) })
+				s.Seed(func() { store.SeedRow("t", Row{"k": tc.seed, "v": 0}) })
 				missed := false
 				s.Seed(func() { missed = false })
 				s.Manual("r", 1, func(p *Proc) error {
@@ -432,7 +434,7 @@ func TestDependencePinsASeededRowByItsKey(t *testing.T) {
 				})
 				s.Manual("w", 1, func(p *Proc) error {
 					return store.Tx(p, func(tx *Tx) error {
-						_, err := tx.Delete("t", tc.key)
+						_, err := tx.Delete("t", key)
 						return err
 					})
 				})
