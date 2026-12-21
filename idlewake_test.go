@@ -520,3 +520,83 @@ func TestPartialOrderWakesNoIdleLoopOnAChildAlone(t *testing.T) {
 		t.Fatalf("want the counter to tick once and no run cut, got %s", res.report())
 	}
 }
+
+// Under PartialOrder, an idle loop that read a row by one spelling of its
+// primary key is woken by an update of the row by another, as the two name
+// the row the column stores.
+func TestPartialOrderWakesAnIdleLoopOnARowSpelledOtherwise(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`)
+		s.Seed(func() { mustExec(t, db, `INSERT INTO t VALUES ('2026-01-01 00:00:00+00', 0)`) })
+		handled := false
+		s.Seed(func() { handled = false })
+		s.Manual("producer", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), `UPDATE t SET v = 1 WHERE k = '2026-01-01T00:00:00Z'`)
+			return err
+		})
+		s.Loop("sweeper", 3, func(p *Proc) error {
+			var v int
+			if err := db.QueryRowContext(p.Context(), `SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`).Scan(&v); err != nil {
+				return err
+			}
+			if v == 0 || handled {
+				return ErrIdle
+			}
+			handled = true
+			return nil
+		})
+		s.AtQuiescence(func(st *State) error {
+			for _, r := range st.Rows(store, "t") {
+				if r.Str("v") == "1" && !handled {
+					return errors.New("the sweeper never saw v=1")
+				}
+			}
+			return nil
+		})
+	}, []Option{PartialOrder()}, nil, 0)
+	if res.Violated || res.Fatal != nil || !res.Complete || len(res.Unsupported) > 0 {
+		t.Fatalf("want a complete exploration with the update handled, got %s", res.report())
+	}
+}
+
+// Under PartialOrder, an idle loop that read a row SeedRow wrote by SQL is
+// woken by a Tx.Delete of the row by its key as written.
+func TestPartialOrderWakesAnIdleLoopOnASeededRowDeleted(t *testing.T) {
+	t.Parallel()
+	res, _ := exploreBubble(t, func(t *testing.T, s *Sim) {
+		db, store := s.DB("app", mysql.New())
+		mustExec(t, db, `CREATE TABLE t (k datetime PRIMARY KEY, v int NOT NULL)`)
+		s.Seed(func() { store.SeedRow("t", Row{"k": "2026-01-01 00:00:00", "v": 0}) })
+		handled := false
+		s.Seed(func() { handled = false })
+		s.Manual("producer", 1, func(p *Proc) error {
+			return store.Tx(p, func(tx *Tx) error {
+				_, err := tx.Delete("t", "2026-01-01 00:00:00")
+				return err
+			})
+		})
+		s.Loop("sweeper", 3, func(p *Proc) error {
+			var v int
+			err := db.QueryRowContext(p.Context(), `SELECT v FROM t WHERE k = '2026-01-01 00:00:00'`).Scan(&v)
+			if errors.Is(err, sql.ErrNoRows) && !handled {
+				handled = true
+				return nil
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			return ErrIdle
+		})
+		s.AtQuiescence(func(st *State) error {
+			if len(st.Rows(store, "t")) == 0 && !handled {
+				return errors.New("the sweeper never saw the row gone")
+			}
+			return nil
+		})
+	}, []Option{PartialOrder()}, nil, 0)
+	if res.Violated || res.Fatal != nil || !res.Complete || len(res.Unsupported) > 0 {
+		t.Fatalf("want a complete exploration with the delete handled, got %s", res.report())
+	}
+}

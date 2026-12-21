@@ -1,10 +1,14 @@
 package detest
 
 import (
+	"database/sql"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/k1LoW/detest/db/mysql"
 	"github.com/k1LoW/detest/db/postgres"
 )
 
@@ -235,5 +239,241 @@ func TestDependenceCappedPool(t *testing.T) {
 	}
 	if a := stepsOf(firstTrace(t, model(0)), "a#1"); hasStep(a, "conn:app:") {
 		t.Errorf("an uncapped pool's connection is recorded:\n  %s", strings.Join(a, "\n  "))
+	}
+}
+
+// A read whose WHERE spells the primary key otherwise than the column
+// stores it names the row the write locks, so PartialOrder orders the two
+// and finds the read of the written value that the full search finds. A
+// number compared with a MySQL text column matches every text it converts
+// to, which is no one row, so the read names the table.
+func TestDependencePinsTheStoredKey(t *testing.T) {
+	t.Parallel()
+	pg := func(s *Sim) *sql.DB { db, _ := s.DB("app", postgres.New()); return db }
+	pgNY := func(s *Sim) *sql.DB {
+		db, _ := s.DB("app", postgres.New(postgres.TimeZone("America/New_York")))
+		return db
+	}
+	my := func(s *Sim) *sql.DB { db, _ := s.DB("app", mysql.New()); return db }
+	for _, tc := range []struct {
+		name         string
+		db           func(s *Sim) *sql.DB
+		schema, seed string
+		read, write  string
+		readArgs     []any
+	}{
+		{"postgres timestamptz", pg,
+			`CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2026-01-01 00:00:00+00', 0)`,
+			`SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`, `UPDATE t SET v = 1 WHERE k = '2026-01-01T00:00:00Z'`, nil},
+		{"postgres uuid", pg,
+			`CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('0190a0b0-c0d0-7000-8000-00000000000a', 0)`,
+			`SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`, `UPDATE t SET v = 1 WHERE k = '0190a0b0-c0d0-7000-8000-00000000000a'`, nil},
+		{"mysql integer", my,
+			`CREATE TABLE t (k int PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES (1, 0)`,
+			`SELECT v FROM t WHERE k = '01'`, `UPDATE t SET v = 1 WHERE k = 1`, nil},
+		{"mysql text compared with a number", my,
+			`CREATE TABLE t (k varchar(8) COLLATE utf8mb4_bin PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('01', 0)`,
+			`SELECT v FROM t WHERE k = 1`, `UPDATE t SET v = 1 WHERE k = '01'`, nil},
+		{"postgres timestamp compared with a timestamptz in a gap", pgNY,
+			`CREATE TABLE t (k timestamp PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2024-03-10 02:30', 0), ('2024-03-10 03:30', 0)`,
+			`SELECT v FROM t WHERE k = '2024-03-10 07:30+00'::timestamptz`, `UPDATE t SET v = 1 WHERE k = '2024-03-10 02:30'::timestamp`, nil},
+		{"mysql text compared with a time", my,
+			`CREATE TABLE t (k varchar(32) COLLATE utf8mb4_bin PRIMARY KEY, v int NOT NULL)`, `INSERT INTO t VALUES ('2026-01-01', 0)`,
+			`SELECT v FROM t WHERE k = ?`, `UPDATE t SET v = 1 WHERE k = '2026-01-01'`, []any{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model := func(t *testing.T, s *Sim) {
+				db := tc.db(s)
+				mustExec(t, db, tc.schema)
+				s.Seed(func() { mustExec(t, db, tc.seed) })
+				seen := -1
+				s.Seed(func() { seen = -1 })
+				s.Manual("r", 1, func(p *Proc) error {
+					return db.QueryRowContext(p.Context(), tc.read, tc.readArgs...).Scan(&seen)
+				})
+				s.Manual("w", 1, func(p *Proc) error {
+					_, err := db.ExecContext(p.Context(), tc.write)
+					return err
+				})
+				s.AtQuiescence(func(*State) error {
+					if seen == 1 {
+						return errors.New("saw v=1")
+					}
+					return nil
+				})
+			}
+			for _, opts := range [][]Option{nil, {PartialOrder()}} {
+				res, _ := exploreBubble(t, model, opts, nil, 0)
+				if res.Fatal != nil {
+					t.Fatal(res.Fatal)
+				}
+				if !res.Violated {
+					t.Errorf("partial order %v: the read of the written value is not found in %d runs", len(opts) > 0, res.Runs)
+				}
+			}
+		})
+	}
+}
+
+// A statement pinning its primary key, by a literal or by a parameter,
+// touches the row by the key the column stores, and one whose value
+// matches no single stored key touches the table.
+func TestDependencePinnedKeys(t *testing.T) {
+	t.Parallel()
+	pg := func(s *Sim) *sql.DB { db, _ := s.DB("app", postgres.New()); return db }
+	pgNY := func(s *Sim) *sql.DB {
+		db, _ := s.DB("app", postgres.New(postgres.TimeZone("America/New_York")))
+		return db
+	}
+	my := func(s *Sim) *sql.DB { db, _ := s.DB("app", mysql.New()); return db }
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		db     func(s *Sim) *sql.DB
+		schema string
+		query  string
+		args   []any
+		want   string
+	}{
+		{"postgres uuid parameter", pg, `CREATE TABLE t (k uuid PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{"0190a0b0-c0d0-7000-8000-000000000001"}, "public.t#0190a0b0-c0d0-7000-8000-000000000001=r"},
+		{"postgres uuid in upper case", pg, `CREATE TABLE t (k uuid PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`, nil, "public.t#0190a0b0-c0d0-7000-8000-00000000000a=r"},
+		{"postgres text parameter", pg, `CREATE TABLE t (k text PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{"a"}, "public.t#a=r"},
+		{"postgres timestamptz parameter", pg, `CREATE TABLE t (k timestamptz PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{at}, "public.t#2026-01-01T00:00:00Z=r"},
+		{"postgres composite", pg, `CREATE TABLE t (a int, b text, v int, PRIMARY KEY (a, b))`,
+			`SELECT v FROM t WHERE a = $1 AND b = $2`, []any{1, "x"}, "public.t#1\x1fx=r"},
+		{"mysql text parameter", my, `CREATE TABLE t (k varchar(8) COLLATE utf8mb4_bin PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = ?`, []any{"a"}, "app.t#a=r"},
+		{"mysql text compared with a number", my, `CREATE TABLE t (k varchar(8) COLLATE utf8mb4_bin PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = 1`, nil, "app.t=r"},
+		{"mysql integer with a fraction", my, `CREATE TABLE t (k int PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = 1.5`, nil, "app.t=r"},
+		{"postgres timestamp compared with a timestamptz", pgNY, `CREATE TABLE t (k timestamp PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = '2024-03-10 07:30+00'::timestamptz`, nil, "public.t=r"},
+		{"postgres timestamp parameter", pgNY, `CREATE TABLE t (k timestamp PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC)}, "public.t#2024-03-10T02:30:00Z=r"},
+		{"postgres date parameter", pgNY, `CREATE TABLE t (k date PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = $1`, []any{at}, "public.t#2026-01-01T00:00:00Z=r"},
+		{"mysql text compared with a time", my, `CREATE TABLE t (k varchar(32) COLLATE utf8mb4_bin PRIMARY KEY, v int)`,
+			`SELECT v FROM t WHERE k = ?`, []any{time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, "app.t=r"},
+		{"mysql other column of text compared with a number", my, `CREATE TABLE t (k int PRIMARY KEY, s varchar(8) COLLATE utf8mb4_bin, v int)`,
+			`SELECT v FROM t WHERE k = ? AND s = ?`, []any{1, 2}, "app.t#1=r"},
+		{"postgres other column of boolean compared with an integer", pg, `CREATE TABLE t (k int PRIMARY KEY, b bool, v int)`,
+			`SELECT v FROM t WHERE k = $1 AND b = $2`, []any{1, 1}, "public.t#1=r"},
+		{"postgres other column compared with NULL", pg, `CREATE TABLE t (k int PRIMARY KEY, p int, v int)`,
+			`SELECT v FROM t WHERE k = $1 AND p = $2`, []any{1, nil}, "public.t#1=r"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := firstTrace(t, func(t *testing.T, s *Sim) {
+				db := tc.db(s)
+				mustExec(t, db, tc.schema)
+				s.Manual("a", 1, func(p *Proc) error {
+					rows, err := db.QueryContext(p.Context(), tc.query, tc.args...)
+					if err != nil {
+						return err
+					}
+					return rows.Close()
+				})
+			})
+			want := "db:app:" + tc.want
+			if a := stepsOf(events, "a#1"); !hasStep(a, want) {
+				t.Errorf("no step of a touches %q; steps:\n  %q", want, a)
+			}
+		})
+	}
+}
+
+// A row SeedRow wrote is keyed by its value as given, not as checkTypes
+// stores it, so a SQL read of the row names the key as written too, and
+// PartialOrder orders it against a Tx.Delete of that key.
+func TestDependencePinsASeededRowByItsKey(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mysql  bool
+		schema string
+		key    string
+		read   string
+	}{
+		{"mysql datetime", true, `CREATE TABLE t (k datetime PRIMARY KEY, v int NOT NULL)`,
+			"2026-01-01 00:00:00", `SELECT v FROM t WHERE k = '2026-01-01 00:00:00'`},
+		{"mysql decimal", true, `CREATE TABLE t (k decimal(10,2) PRIMARY KEY, v int NOT NULL)`,
+			"1.50", `SELECT v FROM t WHERE k = '1.50'`},
+		{"postgres timestamptz", false, `CREATE TABLE t (k timestamptz PRIMARY KEY, v int NOT NULL)`,
+			"2026-01-01 00:00:00+00", `SELECT v FROM t WHERE k = '2026-01-01 00:00:00+00'`},
+		{"postgres uuid in upper case", false, `CREATE TABLE t (k uuid PRIMARY KEY, v int NOT NULL)`,
+			"0190A0B0-C0D0-7000-8000-00000000000A", `SELECT v FROM t WHERE k = '0190A0B0-C0D0-7000-8000-00000000000A'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			model := func(t *testing.T, s *Sim) {
+				srv := postgres.New()
+				if tc.mysql {
+					srv = mysql.New()
+				}
+				db, store := s.DB("app", srv)
+				mustExec(t, db, tc.schema)
+				s.Seed(func() { store.SeedRow("t", Row{"k": tc.key, "v": 0}) })
+				missed := false
+				s.Seed(func() { missed = false })
+				s.Manual("r", 1, func(p *Proc) error {
+					var v int
+					err := db.QueryRowContext(p.Context(), tc.read).Scan(&v)
+					if errors.Is(err, sql.ErrNoRows) {
+						missed = true
+						return nil
+					}
+					return err
+				})
+				s.Manual("w", 1, func(p *Proc) error {
+					return store.Tx(p, func(tx *Tx) error {
+						_, err := tx.Delete("t", tc.key)
+						return err
+					})
+				})
+				s.AtQuiescence(func(*State) error {
+					if missed {
+						return errors.New("the read missed the row")
+					}
+					return nil
+				})
+			}
+			for _, opts := range [][]Option{nil, {PartialOrder()}} {
+				res, _ := exploreBubble(t, model, opts, nil, 0)
+				if res.Fatal != nil {
+					t.Fatal(res.Fatal)
+				}
+				if !res.Violated {
+					t.Errorf("partial order %v: the read after the delete is not found in %d runs", len(opts) > 0, res.Runs)
+				}
+			}
+		})
+	}
+}
+
+// checkTypes refuses every write to a table with a column of a domain with
+// a constraint, so the key of such a table is pinned as written, as SeedRow
+// writes its rows.
+func TestDependencePinsAKeyOfATableWithAConstrainedDomain(t *testing.T) {
+	t.Parallel()
+	events := firstTrace(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE DOMAIN email AS text CHECK (VALUE LIKE '%@%')`)
+		mustExec(t, db, `CREATE TABLE users (id bigint PRIMARY KEY, email email)`)
+		s.Manual("a", 1, func(p *Proc) error {
+			rows, err := db.QueryContext(p.Context(), `SELECT email FROM users WHERE id = $1`, 1)
+			if err != nil {
+				return err
+			}
+			return rows.Close()
+		})
+	})
+	if a := stepsOf(events, "a#1"); !hasStep(a, "db:app:public.users#1=r") {
+		t.Errorf("the read by id does not pin row 1; steps:\n  %q", a)
 	}
 }
