@@ -1,6 +1,8 @@
 package detest
 
 import (
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"maps"
 	"strings"
@@ -11,10 +13,10 @@ import (
 	"github.com/k1LoW/detest/db/postgres"
 )
 
-// SeedRow refuses a value SQL would store as another value, which would
-// give the seeded row another key than the one SQL gives it, and takes the
-// stored value and a value of any Go type SQL stores as it is.
-func TestSeedRowRefusesAValueSQLStoresOtherwise(t *testing.T) {
+// SeedRow refuses a key value SQL would store under another key, which
+// would give the seeded row another key than the one a test seeded it by,
+// and takes a value SQL stores under the same key, of whatever Go type.
+func TestSeedRowRefusesAKeyValueSQLStoresOtherwise(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name    string
@@ -26,6 +28,7 @@ func TestSeedRowRefusesAValueSQLStoresOtherwise(t *testing.T) {
 	}{
 		{"mysql int as text with a leading zero", true, `CREATE TABLE t (k int PRIMARY KEY)`, "01", `"01"`, nil},
 		{"mysql int", true, `CREATE TABLE t (k int PRIMARY KEY)`, 1, "", nil},
+		{"mysql bigint unsigned above 2^53", true, `CREATE TABLE t (k bigint unsigned PRIMARY KEY)`, uint64(1<<60 + 1), "", nil},
 		{"mysql datetime as text", true, `CREATE TABLE t (k datetime PRIMARY KEY)`, "2026-01-01 00:00:00", `"2026-01-01 00:00:00"`, nil},
 		{"mysql datetime as a time", true, `CREATE TABLE t (k datetime PRIMARY KEY)`, at, "", nil},
 		{"mysql decimal with a trailing zero", true, `CREATE TABLE t (k decimal(10,2) PRIMARY KEY)`, "1.50", `"1.50"`, nil},
@@ -75,5 +78,252 @@ func TestSeedRowKeyCollidesWithTheSameKeyFromSQL(t *testing.T) {
 	store.SeedRow("t", Row{"k": time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), "v": 0})
 	if _, err := db.Exec(`INSERT INTO t VALUES ('2026-01-01 00:00:00', 1)`); err == nil || !strings.Contains(err.Error(), "duplicate key") {
 		t.Errorf("an insert of the seeded key: got %v, want a duplicate key", err)
+	}
+}
+
+type seedName string
+
+type seedValuer string
+
+func (v seedValuer) Value() (driver.Value, error) { return string(v), nil }
+
+// A seed is refused, or keeps the row an INSERT of the same Go value bound
+// as a parameter keeps: the same key, and each key value of the same Go type
+// and text, as a primary key, a unique column, part of a composite key and
+// the predicate of a partial unique index alike. Each type takes some value,
+// so that refusing everything does not pass.
+func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
+	t.Parallel()
+	jst := time.FixedZone("JST", 9*3600)
+	values := []any{
+		int(1), int64(1), "1", "01", 1.0, 1.5, "1.50", true, "true", "t",
+		"a", []byte("a"), seedName("01"), seedName("a"), uint64(1<<60 + 1), int64(2024), "2024",
+		time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 1, 9, 0, 0, 0, jst),
+		"2026-01-01", "2026-01-01 00:00:00", "2026-01-01T00:00:00Z",
+		"0190a0b0-c0d0-7000-8000-00000000000a", "0190A0B0-C0D0-7000-8000-00000000000A",
+		seedValuer("0190a0b0-c0d0-7000-8000-00000000000a"), "1 day", "24:00:00", `{"a": 1}`, `{"a":1}`,
+	}
+	type shape struct {
+		name, schema, insert string
+		row                  func(v any) Row
+		cols                 []string // the key columns compared
+	}
+	shapes := func(typ string) []shape {
+		return []shape{
+			{"primary key", `CREATE TABLE t (c ` + typ + ` PRIMARY KEY)`, `INSERT INTO t (c) VALUES ($1)`,
+				func(v any) Row { return Row{"c": v} }, []string{"c"}},
+			{"unique", `CREATE TABLE t (id int PRIMARY KEY, c ` + typ + ` UNIQUE)`, `INSERT INTO t (id, c) VALUES (1, $1)`,
+				func(v any) Row { return Row{"id": 1, "c": v} }, []string{"id", "c"}},
+			{"composite key", `CREATE TABLE t (id int, c ` + typ + `, PRIMARY KEY (id, c))`, `INSERT INTO t (id, c) VALUES (1, $1)`,
+				func(v any) Row { return Row{"id": 1, "c": v} }, []string{"id", "c"}},
+		}
+	}
+	for _, srv := range []struct {
+		name    string
+		mysql   bool
+		prelude string
+		types   []string
+	}{
+		{"postgres", false, `CREATE TYPE mood AS ENUM ('a', 'b')`, []string{
+			"int", "smallint", "bigint", "text", "varchar(8)", "char(1)", "uuid", "timestamptz", "timestamp", "date",
+			"numeric(10,2)", "float8", "bool", "bytea", "interval", "mood", "jsonb", "oid"}},
+		{"mysql", true, "", []string{
+			"int", "bigint unsigned", "tinyint", "year", "varchar(16) COLLATE utf8mb4_bin", "char(1) COLLATE utf8mb4_bin",
+			"enum('a','b') COLLATE utf8mb4_bin", "datetime", "timestamp", "date", "decimal(10,2)", "double",
+			"varbinary(16)", "bit(8)", "json"}},
+	} {
+		for _, typ := range srv.types {
+			accepted := 0
+			for _, sh := range shapes(typ) {
+				insert := sh.insert
+				if srv.mysql {
+					insert = strings.ReplaceAll(insert, "$1", "?")
+				}
+				open := func() (*sql.DB, *DB, bool) {
+					s := newSim(t)
+					server := postgres.New()
+					if srv.mysql {
+						server = mysql.New()
+					}
+					db, store := s.DB("app", server)
+					if srv.prelude != "" {
+						mustExec(t, db, srv.prelude)
+					}
+					if _, err := db.Exec(sh.schema); err != nil {
+						return nil, nil, false
+					}
+					return db, store, true
+				}
+				if _, _, ok := open(); !ok {
+					continue // a type the server does not take as a key
+				}
+				for _, v := range values {
+					name := fmt.Sprintf("%s %s %s %T(%v)", srv.name, typ, sh.name, v, v)
+					row := func(seed bool) (Row, error) {
+						db, store, _ := open()
+						if seed {
+							var refused any
+							func() {
+								defer func() { refused = recover() }()
+								store.SeedRow("t", sh.row(v))
+							}()
+							if refused != nil {
+								return nil, fmt.Errorf("%v", refused)
+							}
+						} else if _, err := db.Exec(insert, v); err != nil {
+							return nil, err
+						}
+						rows := store.committed[store.resolve("t")]
+						if len(rows) != 1 {
+							return nil, fmt.Errorf("%d rows", len(rows))
+						}
+						for _, r := range rows {
+							return r, nil
+						}
+						return nil, nil
+					}
+					seeded, refused := row(true)
+					if refused != nil {
+						// A refusal holds only where SQL refuses the value too,
+						// or stores it under another key.
+						written, err := row(false)
+						msg := refused.Error()
+						switch {
+						case err != nil:
+						case strings.Contains(msg, "which SQL cannot store") || strings.Contains(msg, "which database/sql cannot bind"):
+							t.Errorf("%s: refused as unstorable, which SQL stores as %T %q: %v", name, written["c"], keyString(written["c"]), refused)
+						default:
+							if bound, err := driver.DefaultParameterConverter.ConvertValue(v); err == nil && seedSameKey(bound, written["c"]) {
+								t.Errorf("%s: refused, though SQL stores it under the same key as %T %q: %v", name, written["c"], keyString(written["c"]), refused)
+							}
+						}
+						continue
+					}
+					accepted++
+					written, err := row(false)
+					if err != nil {
+						t.Errorf("%s: seeded as %T %q, which SQL refuses: %v", name, seeded["c"], keyString(seeded["c"]), err)
+						continue
+					}
+					if seeded.Key() != written.Key() {
+						t.Errorf("%s: seeded key %q, SQL writes key %q", name, seeded.Key(), written.Key())
+					}
+					for _, c := range sh.cols {
+						if fmt.Sprintf("%T", seeded[c]) != fmt.Sprintf("%T", written[c]) || keyString(seeded[c]) != keyString(written[c]) {
+							t.Errorf("%s: column %s seeded as %T %q, SQL writes %T %q", name, c, seeded[c], keyString(seeded[c]), written[c], keyString(written[c]))
+						}
+					}
+				}
+			}
+			if accepted == 0 {
+				t.Errorf("%s %s: no value is taken", srv.name, typ)
+			}
+		}
+	}
+}
+
+// The predicate column of a partial unique index takes part in the key, so
+// a seed of it keeps the value SQL keeps.
+func TestSeedRowKeepsThePredicateOfAPartialUniqueIndex(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		live    any
+		refused bool
+	}{{true, false}, {"true", false}, {"t", true}} {
+		s := newSim(t)
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE t (id int PRIMARY KEY, u int, live bool)`)
+		mustExec(t, db, `CREATE UNIQUE INDEX t_u ON t (u) WHERE live`)
+		func() {
+			defer func() {
+				if rec := recover(); (rec != nil) != tc.refused {
+					t.Errorf("SeedRow of live %#v: got %v, want refused %v", tc.live, rec, tc.refused)
+				}
+			}()
+			store.SeedRow("t", Row{"id": 1, "u": 7, "live": tc.live})
+		}()
+		if !tc.refused {
+			if _, err := db.Exec(`INSERT INTO t VALUES (2, 7, true)`); err == nil {
+				t.Errorf("SeedRow of live %#v: an insert of the same u beside it is taken", tc.live)
+			}
+		}
+	}
+}
+
+// The refusal names the Go value to seed, and seeding it is taken.
+func TestSeedRowRefusalNamesAValueToSeed(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		mysql  bool
+		typ    string
+		given  any
+		named  string // the value in the refusal
+		advice any    // that value in Go
+	}{
+		{"postgres int", false, "int", "01", "int64(1)", int64(1)},
+		{"postgres bytea", false, "bytea", "abc", `[]byte("abc")`, []byte("abc")},
+		{"postgres uuid", false, "uuid", "0190A0B0-C0D0-7000-8000-00000000000A", `"0190a0b0-c0d0-7000-8000-00000000000a"`, "0190a0b0-c0d0-7000-8000-00000000000a"},
+		{"postgres interval", false, "interval", "1 day", `"24:00:00"`, "24:00:00"},
+		{"mysql datetime", true, "datetime", "2026-01-01 00:00:00", "the time.Time 2026-01-01T00:00:00Z", at},
+		{"mysql decimal", true, "decimal(10,2)", "1.50", "float64(1.5)", 1.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := func(v any) (refused any) {
+				s := newSim(t)
+				srv := postgres.New()
+				if tc.mysql {
+					srv = mysql.New()
+				}
+				db, store := s.DB("app", srv)
+				mustExec(t, db, `CREATE TABLE t (k `+tc.typ+` PRIMARY KEY)`)
+				defer func() { refused = recover() }()
+				store.SeedRow("t", Row{"k": v})
+				return nil
+			}
+			if rec := seed(tc.given); rec == nil || !strings.Contains(fmt.Sprint(rec), "which SQL stores as "+tc.named+";") {
+				t.Fatalf("SeedRow of %v: got %v, want a refusal naming %s", tc.given, rec, tc.named)
+			}
+			if rec := seed(tc.advice); rec != nil {
+				t.Errorf("SeedRow of the value the refusal names: %v", rec)
+			}
+		})
+	}
+}
+
+// A row read back from Peek seeds again as it is, its key values being in
+// the form SQL stores them.
+func TestSeedRowTakesARowReadBack(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mysql  bool
+		schema string
+		k      any
+	}{
+		{"postgres int", false, `(k int PRIMARY KEY, v int)`, 1},
+		{"postgres uuid", false, `(k uuid PRIMARY KEY, v int)`, "0190a0b0-c0d0-7000-8000-00000000000a"},
+		{"postgres timestamptz", false, `(k timestamptz PRIMARY KEY, v int)`, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"mysql binary", true, `(k varbinary(16) PRIMARY KEY, v int)`, []byte("ab")},
+		{"mysql datetime", true, `(k datetime PRIMARY KEY, v int)`, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSim(t)
+			srv := postgres.New()
+			if tc.mysql {
+				srv = mysql.New()
+			}
+			db, store := s.DB("app", srv)
+			mustExec(t, db, `CREATE TABLE t `+tc.schema)
+			mustExec(t, db, `CREATE TABLE u `+tc.schema)
+			store.SeedRow("t", Row{"k": tc.k, "v": 0})
+			back := store.Peek("t")[0]
+			delete(back, "_key")
+			store.SeedRow("u", back)
+			if got := store.Peek("u")[0].Key(); got != store.Peek("t")[0].Key() {
+				t.Errorf("the row read back seeds with key %q, want %q", got, store.Peek("t")[0].Key())
+			}
+		})
 	}
 }

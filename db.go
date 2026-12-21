@@ -3,6 +3,7 @@ package detest
 import (
 	"cmp"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"maps"
@@ -324,13 +325,14 @@ func (db *DB) Ignore(tables ...string) {
 
 var defaultSearchPath = []string{"public"}
 
-// SeedRow inserts a committed row during Seed. It panics on a value SQL
-// would store as another value, such as "01" in an integer column or a
-// datetime written as text, so that the row has the key SQL gives it.
+// SeedRow inserts a committed row during Seed. A value of a key column is
+// stored as SQL stores the same Go value, and one whose key SQL would change,
+// such as "01" in an integer column or a datetime written as text, panics
+// with the value to seed, so that the row has the key SQL gives it.
 func (db *DB) SeedRow(table string, row Row) {
 	table = db.resolve(table)
-	row = db.typedRow(table, row).clone()
-	if err := db.seedStored(table, row); err != nil {
+	row, err := db.seedStored(table, row.clone())
+	if err != nil {
 		panic(err)
 	}
 	if err := db.assignKey(table, row); err != nil {
@@ -943,53 +945,135 @@ func (db *DB) assignKey(table string, row Row) error {
 	return nil
 }
 
-// seedStored refuses a value of a key column of row, of the primary key or
-// a unique constraint, that a SQL write would store as another value, such
-// as '01' in an integer column or an upper case uuid. SeedRow keys and keeps
-// a row as given, so such a row would have another key than the one SQL
-// gives it, and SQL could write its key again beside it. Other columns are
-// left as given, as a Go bool in a tinyint or bytes in a text column compare
-// as what SQL stores. Storing
-// the value as SQL does instead would change the key a test passes to
-// Tx.Delete or Tx.Get for a row it seeded. Each column is checked alone, as
-// the pin of a statement converts its value (depStored), so that a column
-// checkTypes refuses, such as a time, does not let the others through. A
-// value checkTypes refuses is kept as given, as SQL neither writes it nor
-// pins it to a row, and so is any row of a table with a constrained domain
-// column, every write to which checkTypes refuses.
-func (db *DB) seedStored(table string, row Row) error {
+// seedStored returns row as SeedRow keeps it: each value of a key column,
+// of the primary key, a unique constraint or the predicate of a partial
+// unique index, as SQL stores the same Go value bound to it, so that the row
+// has the key and compares as the row SQL writes. The value is bound as
+// database/sql binds it, so that a named string type or a uint64 is the
+// string or int64 SQL sees, and then stored as checkTypes stores it, as the
+// pin of a statement converts its value (depStored). A value checkTypes
+// rewrites to another key, such as '01' in an integer column, is refused
+// rather than stored, as storing it would change the key a test passes to
+// Tx.Delete or Tx.Get for a row it seeded, and so is one SQL cannot store,
+// whose key is unknown. Other columns are kept as given, as a Go bool in a
+// tinyint or bytes in a text column compare as what SQL stores. A table
+// with a constrained domain column, every write to which checkTypes refuses,
+// keeps its rows as given, and statements on it are recorded on the table
+// (depConstrainedDomain).
+func (db *DB) seedStored(table string, row Row) (Row, error) {
 	def := db.defs[table]
 	if def == nil || depConstrainedDomain(def) {
-		return nil
+		return db.typedRow(table, row), nil
 	}
-	keys := slices.Clone(def.pk)
+	var keys []string
+	add := func(e sqlir.Expr) {
+		for _, c := range sqlir.ColumnRefs(e) {
+			keys = append(keys, c.Column)
+		}
+	}
+	keys = append(keys, def.pk...)
 	for _, u := range def.uniques {
 		for _, e := range u.Elems {
-			for _, c := range sqlir.ColumnRefs(e) {
-				keys = append(keys, c.Column)
+			add(e)
+		}
+		if u.Where != nil {
+			add(u.Where)
+		}
+	}
+	refuse := func(col string, given any, what string) error {
+		return fmt.Errorf("detest: SeedRow of %s: column %q is given %s, %s", relname(table), col, seedLiteral(given), what)
+	}
+	for _, col := range def.columns {
+		v, ok := row[col]
+		if !ok || !slices.Contains(keys, col) {
+			continue
+		}
+		bound, err := driver.DefaultParameterConverter.ConvertValue(v)
+		if err != nil {
+			return nil, refuse(col, v, "which database/sql cannot bind: "+err.Error())
+		}
+		row[col] = bound
+	}
+	given := row.clone()
+	if !db.kind.InnoDB() {
+		for _, col := range keys {
+			// A time bound to a parameter is an instant, or the time's own
+			// clock where Postgres types the parameter as a date or a
+			// timestamp, as the evaluation of a parameter takes it.
+			if t, ok := derefValue(row[col]).(time.Time); ok {
+				switch typ := db.baseType(def.types[col]); typ {
+				case "timestamp", "date":
+					row[col] = wallClock(typ, t)
+				default:
+					row[col] = newInstant(t)
+				}
 			}
 		}
 	}
+	row = db.typedRow(table, row)
 	x := db.newTx(nil).evaluator()
 	for _, col := range def.columns {
 		v, ok := row[col]
 		if !ok || !slices.Contains(keys, col) {
 			continue
 		}
+		if !db.kind.InnoDB() && db.baseType(def.types[col]) == "bytea" {
+			// Postgres casts a parameter to the column's type before
+			// checkTypes sees it, and that cast takes text and bytes alone.
+			if _, err := castValue(derefValue(v), "bytea"); err != nil {
+				return nil, refuse(col, v, "which SQL cannot store: "+err.Error())
+			}
+		}
 		stored, err := x.depStored(table, col, v)
 		if err != nil {
-			continue
+			return nil, refuse(col, v, "which SQL cannot store: "+err.Error())
 		}
-		if given, kept := keyString(derefValue(v)), keyString(derefValue(stored)); given != kept {
-			as := fmt.Sprintf("%q", kept)
-			switch derefValue(stored).(type) {
-			case time.Time, instant:
-				as = "the time.Time " + kept // not its text, which would be refused again
-			}
-			return fmt.Errorf("detest: SeedRow of %s: column %q is given %q, which SQL stores as %s; seed that value", relname(table), col, given, as)
+		if !seedSameKey(given[col], stored) {
+			return nil, refuse(col, given[col], "which SQL stores as "+seedLiteral(stored)+"; seed that value")
 		}
+		row[col] = stored
 	}
-	return nil
+	return row, nil
+}
+
+// seedSameKey reports whether a row keyed by the stored value has the key a
+// row keyed by the given one has. Bytes given to a text or binary column,
+// which SQL stores as the text they hold, are the one exception: the
+// row is keyed by that text rather than by fmt's rendering of the bytes,
+// which no test passes to Tx.Delete or Tx.Get, so refusing them would only
+// make such a key unseedable.
+func seedSameKey(given, stored any) bool {
+	if b, ok := derefValue(given).([]byte); ok {
+		if s, ok := derefValue(stored).([]byte); ok {
+			return string(b) == string(s)
+		}
+		return string(b) == keyString(derefValue(stored))
+	}
+	return keyString(derefValue(given)) == keyString(derefValue(stored))
+}
+
+// seedLiteral is v written as the Go value a test seeds to get it.
+func seedLiteral(v any) string {
+	switch t := unscaled(derefValue(v)).(type) {
+	case nil:
+		return "nil"
+	case time.Time:
+		return "the time.Time " + t.Format(time.RFC3339Nano)
+	case instant:
+		return "the time.Time " + t.UTC().Format(time.RFC3339Nano)
+	case []byte:
+		return fmt.Sprintf("[]byte(%q)", t)
+	case string:
+		return fmt.Sprintf("%q", t)
+	case bool:
+		return fmt.Sprint(t)
+	case int64:
+		return fmt.Sprintf("int64(%d)", t)
+	case float64:
+		return fmt.Sprintf("float64(%v)", t)
+	}
+	// uuids, enum labels and intervals are seeded as their text.
+	return fmt.Sprintf("%q", keyString(derefValue(v)))
 }
 
 // DB declares a database on a server of kind s, such as postgres.New(), and
