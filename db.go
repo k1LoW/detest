@@ -324,10 +324,15 @@ func (db *DB) Ignore(tables ...string) {
 
 var defaultSearchPath = []string{"public"}
 
-// SeedRow inserts a committed row during Seed.
+// SeedRow inserts a committed row during Seed. It panics on a value SQL
+// would store as another value, such as "01" in an integer column or a
+// datetime written as text, so that the row has the key SQL gives it.
 func (db *DB) SeedRow(table string, row Row) {
 	table = db.resolve(table)
 	row = db.typedRow(table, row).clone()
+	if err := db.seedStored(table, row); err != nil {
+		panic(err)
+	}
 	if err := db.assignKey(table, row); err != nil {
 		panic(err)
 	}
@@ -935,6 +940,55 @@ func (db *DB) assignKey(table string, row Row) error {
 		vals[i] = v
 	}
 	row["_key"] = encodeKey(vals)
+	return nil
+}
+
+// seedStored refuses a value of a key column of row, of the primary key or
+// a unique constraint, that a SQL write would store as another value, such
+// as '01' in an integer column or an upper case uuid. SeedRow keys and keeps
+// a row as given, so such a row would have another key than the one SQL
+// gives it, and SQL could write its key again beside it. Other columns are
+// left as given, as a Go bool in a tinyint or bytes in a text column compare
+// as what SQL stores. Storing
+// the value as SQL does instead would change the key a test passes to
+// Tx.Delete or Tx.Get for a row it seeded. Each column is checked alone, as
+// the pin of a statement converts its value (depStored), so that a column
+// checkTypes refuses, such as a time, does not let the others through. A
+// value checkTypes refuses is kept as given, as SQL neither writes it nor
+// pins it to a row, and so is any row of a table with a constrained domain
+// column, every write to which checkTypes refuses.
+func (db *DB) seedStored(table string, row Row) error {
+	def := db.defs[table]
+	if def == nil || depConstrainedDomain(def) {
+		return nil
+	}
+	keys := slices.Clone(def.pk)
+	for _, u := range def.uniques {
+		for _, e := range u.Elems {
+			for _, c := range sqlir.ColumnRefs(e) {
+				keys = append(keys, c.Column)
+			}
+		}
+	}
+	x := db.newTx(nil).evaluator()
+	for _, col := range def.columns {
+		v, ok := row[col]
+		if !ok || !slices.Contains(keys, col) {
+			continue
+		}
+		stored, err := x.depStored(table, col, v)
+		if err != nil {
+			continue
+		}
+		if given, kept := keyString(derefValue(v)), keyString(derefValue(stored)); given != kept {
+			as := fmt.Sprintf("%q", kept)
+			switch derefValue(stored).(type) {
+			case time.Time, instant:
+				as = "the time.Time " + kept // not its text, which would be refused again
+			}
+			return fmt.Errorf("detest: SeedRow of %s: column %q is given %q, which SQL stores as %s; seed that value", relname(table), col, given, as)
+		}
+	}
 	return nil
 }
 

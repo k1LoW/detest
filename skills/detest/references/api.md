@@ -125,4 +125,4 @@ Without `Errors`, the app sees `*detest.DBError`, which matches `detest.ErrUniqu
 
 ## Hand-written model API
 
-`store.Tx(p, func(tx *detest.Tx) error)`, `tx.Get`, `tx.GetForUpdate`, `tx.Insert`, `tx.Update`, `tx.CAS`, `tx.UpdateWhere`, `tx.Delete`, `tx.Enqueue(q, msg)` (on commit), `store.SeedRow`, `store.Peek`. Use these for fakes of other systems, not to replace the code under test.
+`store.Tx(p, func(tx *detest.Tx) error)`, `tx.Get`, `tx.GetForUpdate`, `tx.Insert`, `tx.Update`, `tx.CAS`, `tx.UpdateWhere`, `tx.Delete`, `tx.Enqueue(q, msg)` (on commit), `store.SeedRow` (it panics on a key value SQL stores as another value, such as `"01"` in an integer column or an upper case uuid, so seed the stored value), `store.Peek`. Use these for fakes of other systems, not to replace the code under test.
