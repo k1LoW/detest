@@ -590,7 +590,10 @@ scan:
 		var next Row
 		for _, r := range rows {
 			v := keyOf(r, cols)
-			if rg.contains(v) || !rg.hasHi || greater(rg.hi, v) {
+			// A key below the range can equal a bound of the equality prefix
+			// alone, such as (1) for a = 1 AND b > 5, so it is told apart by
+			// the low bound first, as bounds in lockRange does.
+			if rg.contains(v) || !rg.hasHi || rg.hasLo && !greater(v, rg.lo) || greater(rg.hi, v) {
 				continue
 			}
 			if next == nil || greater(keyOf(next, cols), v) {

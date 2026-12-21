@@ -4148,7 +4148,7 @@ func TestMySQLUniqueNullKeyLocksTheGap(t *testing.T) {
 // there and bounds the gaps a search of that index locks, as any other key
 // does. A search for (1, 5) beside (2, NULL) locks the gap up to (2, NULL)
 // alone, and one for b > 5 in a = 1 locks (2, NULL) as the record past its
-// range.
+// range, while a key below a range is never the record past it.
 func TestMySQLNullInAnIndexKeyBoundsTheGap(t *testing.T) {
 	const schema = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))"
 	for _, c := range []struct {
@@ -4163,6 +4163,14 @@ func TestMySQLNullInAnIndexKeyBoundsTheGap(t *testing.T) {
 			"SELECT id FROM t WHERE a = 1 AND b > 5 FOR UPDATE", "UPDATE t SET a = 2 WHERE id = 9", false},
 		{"an insert of a NULL key below the range", "INSERT INTO t VALUES (9, 2, 0), (20, 20, 20)",
 			"SELECT id FROM t WHERE a = 2 AND b = 0 FOR UPDATE", "INSERT INTO t VALUES (10, 2, NULL)", false},
+		// A descending scan locks the gap above the record it starts from,
+		// and a key below its range, NULL or not, is no record past it.
+		{"an insert into the gap a descending scan read", "INSERT INTO t VALUES (9, 1, NULL), (10, 1, 10), (20, 2, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE", "INSERT INTO t VALUES (11, 1, 15)", false},
+		{"a delete of the NULL key below a descending scan", "INSERT INTO t VALUES (9, 1, NULL), (10, 1, 10), (20, 2, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE", "DELETE FROM t WHERE id = 9", true},
+		{"a delete of the key below a descending scan", "INSERT INTO t VALUES (9, 1, 3), (10, 1, 10), (20, 2, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE", "DELETE FROM t WHERE id = 9", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			Explore(t, func(t *testing.T, s *Sim) {
