@@ -946,22 +946,21 @@ func (db *DB) assignKey(table string, row Row) error {
 	return nil
 }
 
-// seedStored returns row as SeedRow keeps it: each value of a key column,
-// of the primary key, a unique constraint or the predicate of a partial
-// unique index, as SQL stores the same Go value bound to it, so that the row
-// has the key and compares as the row SQL writes. The value is bound as
-// detest's driver binds it (bindParam), so that a named string type or a
+// seedStored returns row as SeedRow keeps it, with each value of a key
+// column, of the primary key, a unique constraint or the predicate of a
+// partial unique index, as SQL stores the same Go value bound to it, so that
+// the row has the key and compares as the row SQL writes. The value is bound
+// as detest's driver binds it (bindParam), so that a named string type or a
 // uint64 is the string or int64 SQL sees and a nil slice is NULL, and then
 // stored as checkTypes stores it, as the pin of a statement converts its
-// value (depStored). A value checkTypes
-// rewrites to another key, such as '01' in an integer column, is refused
-// rather than stored, as storing it would change the key a test passes to
-// Tx.Delete or Tx.Get for a row it seeded, and so is one SQL cannot store,
-// whose key is unknown. Other columns are kept as given, as a Go bool in a
-// tinyint or bytes in a text column compare as what SQL stores. A table
-// with a constrained domain column, every write to which checkTypes refuses,
-// keeps its rows as given, and statements on it are recorded on the table
-// (depConstrainedDomain).
+// value (depStored). A value checkTypes rewrites to another key, such as
+// '01' in an integer column, is refused rather than stored, as storing it
+// would change the key a test passes to Tx.Delete or Tx.Get for a row it
+// seeded, and so is one SQL cannot store, whose key is unknown. Other
+// columns are kept as given, as a Go bool in a tinyint or bytes in a text
+// column compare as what SQL stores. A table with a constrained domain
+// column, every write to which checkTypes refuses, keeps its rows as given,
+// and statements on it are recorded on the table (depConstrainedDomain).
 func (db *DB) seedStored(table string, row Row) (Row, error) {
 	def := db.defs[table]
 	if def == nil || depConstrainedDomain(def) {
@@ -979,6 +978,10 @@ func (db *DB) seedStored(table string, row Row) (Row, error) {
 			add(e)
 		}
 		if u.Where != nil {
+			// All of them, though a predicate such as deleted_at IS NULL
+			// reads only nullness. Nullness is known only once the value
+			// is bound, as a sql.NullTime of no time is NULL, so telling
+			// such a column apart would take a third path.
 			add(u.Where)
 		}
 	}
@@ -1090,7 +1093,7 @@ func (r *seedRefusal) storedAs(stored any) *seedRefusal {
 
 // seedSameKey reports whether a row keyed by the stored value has the key a
 // row keyed by the given one has. Bytes given to a text or binary column,
-// which SQL stores as the text they hold, are the one exception: the
+// which SQL stores as the text they hold, are the one exception. The
 // row is keyed by that text rather than by fmt's rendering of the bytes,
 // which no test passes to Tx.Delete or Tx.Get, so refusing them would only
 // make such a key unseedable.
@@ -1104,9 +1107,9 @@ func seedSameKey(given, stored any) bool {
 	return keyString(derefValue(given)) == keyString(derefValue(stored))
 }
 
-// seedAdvice is the Go value a test seeds to get the stored value v: the
-// value itself where a test can write it, and its key text otherwise, as
-// uuids, enum labels and intervals are seeded.
+// seedAdvice is the Go value a test seeds to get the stored value v. That
+// is the value itself where a test can write it, and its key text
+// otherwise, as uuids, enum labels and intervals are seeded.
 func seedAdvice(v any) any {
 	switch t := unscaled(derefValue(v)).(type) {
 	case nil, time.Time, []byte, string, bool, int64, float64:

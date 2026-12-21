@@ -107,10 +107,11 @@ type seedValuer string
 func (v seedValuer) Value() (driver.Value, error) { return string(v), nil }
 
 // A seed is refused, or keeps the row an INSERT of the same Go value bound
-// as a parameter keeps: the same key, and each key value of the same Go type
-// and text, as a primary key, a unique column, part of a composite key and
-// the predicate of a partial unique index alike. Each type takes some value,
-// so that refusing everything does not pass.
+// as a parameter keeps, with the same key and each key value the same, as a
+// primary key, a unique column and part of a composite key alike. A row SQL
+// writes seeds again as Peek reads it back, and the value a refusal names
+// seeds the row SQL writes. Each type takes some value, so that refusing
+// everything does not pass.
 func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 	t.Parallel()
 	jst := time.FixedZone("JST", 9*3600)
@@ -241,9 +242,9 @@ func TestSeedRowKeepsTheRowSQLWrites(t *testing.T) {
 						case seedSameKey(r.given, written["c"]):
 							t.Errorf("%s: refused, though SQL stores it under the same key as %#v: %v", name, written["c"], refused)
 						case !r.advised:
-							// Only these keep more than their key holds: an
-							// interval its days and months, a numeric of no
-							// declared scale its scale.
+							// Only these keep more than their key holds, an
+							// interval its days and months and a numeric of
+							// no declared scale its scale.
 							if typ != "interval" && typ != "numeric" {
 								t.Errorf("%s: the refusal names no value to seed: %v", name, refused)
 							}
@@ -295,6 +296,44 @@ func TestSeedRowKeepsThePredicateOfAPartialUniqueIndex(t *testing.T) {
 			if _, err := db.Exec(`INSERT INTO t VALUES (2, 7, true)`); err == nil {
 				t.Errorf("SeedRow of live %#v: an insert of the same u beside it is taken", tc.live)
 			}
+		}
+	}
+}
+
+// A column the predicate of a partial unique index reads is a key column
+// though the predicate reads only its nullness, and a value bound as NULL,
+// such as a sql.NullTime of no time, keeps the row in the index.
+func TestSeedRowKeepsANullnessPredicate(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		deleted any
+		refused string // the given value in the refusal, or "" when taken
+		indexed bool   // the row is in the index
+	}{
+		{nil, "", true},
+		{sql.NullTime{}, "", true},
+		{at, "", false},
+		{"2026-01-01 00:00:00+00", `"2026-01-01 00:00:00+00"`, false},
+	} {
+		s := newSim(t)
+		db, store := s.DB("app", postgres.New())
+		mustExec(t, db, `CREATE TABLE t (id int PRIMARY KEY, email text, deleted_at timestamptz)`)
+		mustExec(t, db, `CREATE UNIQUE INDEX t_email ON t (email) WHERE deleted_at IS NULL`)
+		err := seedErr(func() { store.SeedRow("t", Row{"id": 1, "email": "a@x", "deleted_at": tc.deleted}) })
+		if tc.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), "is given "+tc.refused+", which SQL stores as the time.Time") {
+				t.Errorf("SeedRow of deleted_at %#v: got %v, want a refusal naming a time.Time", tc.deleted, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("SeedRow of deleted_at %#v: %v", tc.deleted, err)
+			continue
+		}
+		_, err = db.Exec(`INSERT INTO t VALUES (2, 'a@x', NULL)`)
+		if dup := err != nil && strings.Contains(err.Error(), "duplicate key"); dup != tc.indexed {
+			t.Errorf("SeedRow of deleted_at %#v: an insert of the same email beside it got %v, want a duplicate key %v", tc.deleted, err, tc.indexed)
 		}
 	}
 }
