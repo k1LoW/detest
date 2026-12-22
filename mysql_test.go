@@ -4288,7 +4288,8 @@ func TestMySQLCompositeForeignKeyIndex(t *testing.T) {
 }
 
 // A locking search that more than one index serves, none by a unique point
-// lookup, is refused: MySQL's optimizer picks the index by its statistics.
+// lookup of one key, is refused: MySQL's optimizer picks the index by its
+// statistics.
 func TestMySQLAmbiguousIndexSearch(t *testing.T) {
 	s := newSim(t)
 	db, _ := s.DB("app", mysqlBin())
@@ -4302,8 +4303,14 @@ func TestMySQLAmbiguousIndexSearch(t *testing.T) {
 	if _, err := tx.Exec("SELECT id FROM t WHERE a = 1 AND b = 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
 		t.Errorf("two candidate indexes: %v, want unsupported", err)
 	}
+	// An IN list of several unique keys is a range to the optimizer, which
+	// it weighs against the other index.
+	if _, err := tx.Exec("SELECT id FROM t WHERE id IN (1, 2) AND a = 1 LIMIT 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
+		t.Errorf("an IN list of unique keys beside another index: %v, want unsupported", err)
+	}
 	for _, q := range []string{
 		"SELECT id FROM t WHERE id = 1 AND a = 1 FOR UPDATE", // the primary key is a point lookup
+		"SELECT id FROM t WHERE id IN (1, 2) LIMIT 1 FOR UPDATE",
 		"SELECT id FROM t WHERE a = 1 FOR UPDATE",
 	} {
 		if _, err := tx.Exec(q); err != nil {

@@ -1,6 +1,8 @@
 package mysql_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/k1LoW/detest/internal/difftest"
@@ -802,6 +804,44 @@ var cases = []difftest.Case{
 			difftest.S(1, `INSERT INTO t VALUES (4, 7, 4)`),
 			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 2`),
 			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 1`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// A list longer than detest searches as points is still a lookup of
+		// whole unique keys, each locking its record alone. The table is
+		// large enough for MySQL to read the list by its ranges.
+		Name:   "a long IN list on a primary key locks the record that fills its LIMIT alone",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, 10)},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE id IN (`+seqList(100, 170)+`) LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (95, 95)`),
+			difftest.S(1, `INSERT INTO t VALUES (105, 105)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// A row the transaction deleted stays in the index, matching
+		// nothing, and the read goes on to the next value.
+		Name:   "an IN list a LIMIT stops passes a row its own transaction deleted",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`},
+		Seed:   []string{`INSERT INTO t VALUES (5, 5, 50), (10, 10, 100), (20, 20, 200)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(0, `DELETE FROM t WHERE id = 5`),
+			difftest.Q(0, `SELECT v FROM t WHERE id IN (5, 10) LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (5, 10, 20) LIMIT 1 FOR UPDATE`),
+			difftest.S(0, `UPDATE t SET v = 1 WHERE id IN (5, 10, 20) LIMIT 1`),
+			difftest.S(0, `DELETE FROM t WHERE id >= 5 LIMIT 1`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 2 WHERE id = 20`),
 			difftest.S(0, `COMMIT`),
 			difftest.S(1, `COMMIT`),
 		},
@@ -1850,4 +1890,22 @@ func TestDiff(t *testing.T) {
 			difftest.Run(t, backend{}, c)
 		})
 	}
+}
+
+// seqRows is n rows of (id, v), the ids step apart from step.
+func seqRows(n, step int) string {
+	rows := make([]string, n)
+	for i := range rows {
+		rows[i] = fmt.Sprintf("(%d, %d)", (i+1)*step, i+1)
+	}
+	return strings.Join(rows, ", ")
+}
+
+// seqList is the integers from lo up to hi, hi left out.
+func seqList(lo, hi int) string {
+	vals := make([]string, 0, hi-lo)
+	for v := lo; v < hi; v++ {
+		vals = append(vals, fmt.Sprint(v))
+	}
+	return strings.Join(vals, ", ")
 }

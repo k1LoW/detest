@@ -536,6 +536,12 @@ func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSe
 	for _, rg := range ranges {
 		one := sr
 		one.ranges = []valRange{rg}
+		// Past maxSearchKeys searchRange gives the values as ranges of the
+		// first column, not as points, but a value of a whole unique key is
+		// still a point lookup, which locks its record alone.
+		if k := keyOfRange(rg); sr.uniqueIndex && rg.point() && len(k) == len(sr.cols) && !k.hasNull() {
+			one.unique = true
+		}
 		got, done, err := x.lockScanRange(table, alias, where, one, rg, false, stop.n-count, mode, policy)
 		if err != nil || done {
 			return done, err
@@ -639,12 +645,15 @@ scan:
 						return 0, false, err
 					}
 				}
+				// A row tx deleted itself stays in the index for the scan to
+				// pass, matching nothing; any other row gone or moved was
+				// changed by the holder the lock waited for.
 				cur, ok := tx.view(table, r.Key())
-				if !ok || !sameKey(cur, r, cols) {
+				if !ok && !tx.deleted[lk] || ok && !sameKey(cur, r, cols) {
 					continue scan
 				}
-				match := where == nil
-				if !match {
+				match := ok && where == nil
+				if ok && !match {
 					if match, err = x.evalBool(where, newJrow(alias, cur).env(nil)); err != nil {
 						return 0, false, err
 					}
@@ -1156,7 +1165,7 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 				sr.ranges = append(sr.ranges, keyRange(p, r))
 			}
 		}
-		if sr.unique {
+		if sr.unique && len(sr.ranges) == 1 {
 			return sr // MySQL reads a unique point lookup by its index, whatever the others
 		}
 		found = append(found, sr)
