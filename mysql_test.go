@@ -2693,6 +2693,67 @@ func TestMySQLLimitOnAUniquePointLocksTheRecordAlone(t *testing.T) {
 	}
 }
 
+// An IN list over a unique key is read one value after another, in key
+// order or the reverse a descending ORDER BY asks for, and a LIMIT stops the
+// read at the value that fills it, so the record of a value past it is left
+// unlocked. A value with no row, or a row the rest of the WHERE rules out,
+// does not fill the LIMIT, and the read goes on.
+func TestMySQLLimitStopsAnInListAtTheValueItReaches(t *testing.T) {
+	for _, c := range []struct {
+		query string
+		open  bool // the update of 10 goes ahead while the reader holds its locks
+	}{
+		{"SELECT v FROM t WHERE id IN (5, 10) LIMIT 1 FOR UPDATE", true},
+		{"SELECT v FROM t WHERE id IN (10, 5) LIMIT 1 FOR UPDATE", true},
+		{"SELECT v FROM t WHERE code IN ('j', 'e') LIMIT 1 FOR SHARE", true},
+		{"SELECT v FROM t WHERE id IN (5, 10, 20) ORDER BY id DESC LIMIT 1 FOR UPDATE", true},
+		{"UPDATE t SET v = 2 WHERE id IN (10, 5) LIMIT 1", true},
+		{"SELECT v FROM t WHERE id IN (5, 10) LIMIT 2 FOR UPDATE", false},
+		{"SELECT v FROM t WHERE id IN (5, 10) ORDER BY id DESC LIMIT 1 FOR UPDATE", false},
+		{"SELECT v FROM t WHERE id IN (7, 10) LIMIT 1 FOR UPDATE", false},
+		{"SELECT v FROM t WHERE id IN (5, 10) AND code = 'j' LIMIT 1 FOR UPDATE", false},
+	} {
+		t.Run(c.query, func(t *testing.T) {
+			Explore(t, func(t *testing.T, s *Sim) {
+				db, _ := s.DB("app", mysqlBin())
+				mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, code VARCHAR(5), v INT NOT NULL DEFAULT 0, UNIQUE KEY (code))")
+				s.Seed(func() { mustExec(t, db, "INSERT INTO t (id, code) VALUES (5, 'e'), (10, 'j'), (20, 't')") })
+				open, wrote := false, false
+				s.Seed(func() { open, wrote = false, false })
+				s.Manual("reader", 1, func(p *Proc) error {
+					tx, err := db.BeginTx(p.Context(), nil)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback() }()
+					if _, err := tx.Exec(c.query); err != nil {
+						return err
+					}
+					open = true
+					p.Step("holds its locks")
+					open = false
+					return tx.Commit()
+				})
+				s.Manual("writer", 1, func(p *Proc) error {
+					_, err := db.ExecContext(p.Context(), "UPDATE t SET v = 1 WHERE id = 10")
+					wrote = wrote || err == nil && open
+					return err
+				})
+				if c.open {
+					s.Sometimes("an update of 10 while the reader holds its locks", func(*State) bool { return wrote })
+				} else {
+					s.Always(func(*State) error {
+						if wrote {
+							return errors.New("an update of the locked 10 while the reader holds its locks")
+						}
+						return nil
+					})
+				}
+			})
+		})
+	}
+}
+
 func TestMySQLThirtySecondReviewFindings(t *testing.T) {
 	s := newSim(t)
 	db, store := s.DB("app", mysqlBin())

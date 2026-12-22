@@ -739,6 +739,111 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// An IN list is read one value after another in key order, and a
+		// LIMIT stops it at the value that fills it, leaving the rest alone.
+		Name:   "a LIMIT stops an IN list on a primary key at the value it reaches",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (5, 50), (10, 100), (20, 200)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE id IN (10, 5) LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 10`),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 5`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// The values a row fails the rest of the WHERE for are locked too,
+		// and the read goes on to the next one.
+		Name:   "an IN list a LIMIT stops locks the values before the row it takes",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (5, 50), (10, 100), (20, 200)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE id IN (5, 10, 20) AND v = 100 LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 20`),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 5`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// A value with no row locks the gap it would be in, and the read
+		// goes on to the next value.
+		Name:   "an IN list on a unique index locks the gap of a value it misses",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, u INT, v INT NOT NULL, UNIQUE KEY (u))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 20, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE u IN (20, 7, 10) LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 3`),
+			difftest.S(1, `INSERT INTO t VALUES (4, 8, 4)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// A descending ORDER BY reads the values from the highest.
+		Name:   "a descending IN list on a unique index stops at its highest value",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, u INT, v INT NOT NULL, UNIQUE KEY (u))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 20, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE u IN (5, 7, 10) ORDER BY u DESC LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (4, 7, 4)`),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 2`),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 1`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// On a plain index each value is a range, read to the record past
+		// it, whose gap alone is locked, before the next value.
+		Name:   "a LIMIT stops an IN list on a plain index in the value it fills",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 10, 3), (4, 5, 4), (5, 20, 5)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (10, 5) LIMIT 3 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 3`),
+			difftest.S(1, `INSERT INTO t VALUES (6, 10, 6)`),
+			difftest.S(1, `INSERT INTO t VALUES (7, 7, 7)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// A descending ORDER BY reads the values from the highest, and the
+		// rows of each value forward, by the primary key.
+		Name:   "a descending IN list on a plain index reads each value forward",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 10, 3), (4, 5, 4), (5, 20, 5)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (5, 10) ORDER BY a DESC LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 3`),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 2`),
+			difftest.S(1, `INSERT INTO t VALUES (8, 10, 8)`),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 1`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
 		// A limited scan along a unique secondary index locks its records,
 		// so it waits for a foreign key check holding one.
 		Name: "a limited scan on a unique index waits for a check's lock",
