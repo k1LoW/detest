@@ -434,15 +434,23 @@ func scanCompare(cols, pk []string, a, b Row) int {
 }
 
 // inScanOrder puts the rows of a statement whose LIMIT stops the scan, with
-// no ORDER BY, in the order of the index the scan follows, which lockScanTo
+// no ORDER BY or one lockRangesTo reads an IN list in, in the order of the
+// index the scan follows, which lockScanTo
 // locks along, so the rows it takes are the ones MySQL's scan reaches first
 // and, where gaps are locked, the ones whose records and gaps it locked.
 func (x *sqlExec) inScanOrder(table, alias string, where sqlir.Expr, stop *scanStop, rows []jrow) error {
-	if stop == nil || len(stop.order) > 0 || !x.tx.db.kind.InnoDB() {
+	if stop == nil || !x.tx.db.kind.InnoDB() {
 		return nil // the scan follows the index at any isolation level, gap locks or not
 	}
 	sr := x.scanSearch(table, alias, where)
-	if sr.ambiguous {
+	if len(stop.order) > 0 {
+		// Rows the ORDER BY ties come in the order the scan meets them,
+		// which lockRangesTo reads each range of an IN list forward in;
+		// the ORDER BY then sorts them, keeping that order among ties.
+		if _, ok := x.scanRanges(table, alias, sr, stop); !ok || len(sr.ranges) < 2 || sr.ambiguous {
+			return nil
+		}
+	} else if sr.ambiguous {
 		// Which rows LIMIT takes follows the index MySQL's optimizer picks.
 		return x.unsupported("LIMIT over a search that more than one index serves")
 	}
@@ -513,24 +521,9 @@ func (x *sqlExec) lockScanTo(table, alias string, where sqlir.Expr, mode lockMod
 // and only by the one column the keys differ in, which orders the ranges as
 // their keys do.
 func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
-	ranges := slices.Clone(sr.ranges)
-	slices.SortStableFunc(ranges, rangeCompare)
-	// A value an IN list repeats is read once.
-	ranges = slices.CompactFunc(ranges, func(a, b valRange) bool { return rangeCompare(a, b) == 0 })
-	if len(stop.order) == 1 {
-		c, ok := stop.order[0].Expr.(*sqlir.ColumnRef)
-		if !ok || sr.eq != len(sr.cols) || c.Table != "" && !qualifies(c.Table, table, alias) {
-			return false, nil
-		}
-		for i, col := range sr.cols {
-			varies := slices.ContainsFunc(ranges, func(r valRange) bool { return !sameValue(keyOfRange(r)[i], keyOfRange(ranges[0])[i]) })
-			if varies != (col == c.Column) {
-				return false, nil
-			}
-		}
-		if stop.order[0].Desc {
-			slices.Reverse(ranges)
-		}
+	ranges, ok := x.scanRanges(table, alias, sr, stop)
+	if !ok {
+		return false, nil
 	}
 	count := 0
 	for _, rg := range ranges {
@@ -552,6 +545,13 @@ func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSe
 		}
 	}
 	return true, nil
+}
+
+// distinctRanges is ranges in order, a value an IN list repeats once, as
+// MySQL reads it.
+func distinctRanges(ranges []valRange) []valRange {
+	out := slices.SortedStableFunc(slices.Values(ranges), rangeCompare)
+	return slices.CompactFunc(out, func(a, b valRange) bool { return rangeCompare(a, b) == 0 })
 }
 
 // rangeCompare orders the ranges of a search by where they start. Those of
@@ -580,6 +580,29 @@ func keyOfRange(r valRange) ixKey {
 	return k
 }
 
+// scanRanges is the ranges of sr in the order lockRangesTo reads them, and
+// whether it reads them in an order that stop asks for.
+func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop) ([]valRange, bool) {
+	ranges := distinctRanges(sr.ranges)
+	if len(stop.order) == 0 {
+		return ranges, true
+	}
+	c, ok := stop.order[0].Expr.(*sqlir.ColumnRef)
+	if len(stop.order) > 1 || !ok || sr.eq != len(sr.cols) || c.Table != "" && !qualifies(c.Table, table, alias) {
+		return nil, false
+	}
+	for i, col := range sr.cols {
+		varies := slices.ContainsFunc(ranges, func(r valRange) bool { return !sameValue(keyOfRange(r)[i], keyOfRange(ranges[0])[i]) })
+		if varies != (col == c.Column) {
+			return nil, false
+		}
+	}
+	if stop.order[0].Desc {
+		slices.Reverse(ranges)
+	}
+	return ranges, true
+}
+
 // lockScanRange takes the locks of the scan of rg, one range of sr, that
 // stops after n matching rows, and of the gap up to the last record it read.
 // done is false when the range runs out first, with count the rows it
@@ -595,6 +618,16 @@ func (x *sqlExec) lockScanRange(table, alias string, where sqlir.Expr, sr indexS
 	kind := "next-key"
 	if sr.unique {
 		kind = "record"
+	}
+	// A range of the primary key starting at an entry, closed, locks that
+	// entry alone, not the gap before it. MySQL 8.4 takes a next-key lock
+	// on that entry of a unique secondary index all the same.
+	closedStart := func(r Row) bool {
+		if scanIndex != "PRIMARY" || !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
+			return false
+		}
+		c, ok := boundCompare(keyOf(r, cols), rg.lo)
+		return ok && c == 0
 	}
 	var rows []Row
 	var last Row
@@ -622,12 +655,16 @@ scan:
 			lk := lockKey{table, r.Key()}
 			// A unique secondary index's record is locked before the row,
 			// as lockRange locks it.
+			k := kind
+			if closedStart(r) {
+				k = "record"
+			}
 			keys, structs := []lockKey{lk}, []lockStruct{structKey(table, "PRIMARY", mode, "record")}
 			if scanIndex == "PRIMARY" {
-				structs[0] = structKey(table, scanIndex, mode, kind)
+				structs[0] = structKey(table, scanIndex, mode, k)
 			} else {
 				keys = append([]lockKey{x.indexEntry(table, sr, r)}, keys...)
-				structs = append([]lockStruct{structKey(table, scanIndex, mode, kind)}, structs...)
+				structs = append([]lockStruct{structKey(table, scanIndex, mode, k)}, structs...)
 			}
 			skipped := false
 			if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
@@ -724,6 +761,10 @@ scan:
 		gap.hi, gap.hasHi, gap.hiOpen = lv, true, true
 		for _, r := range rows {
 			v := keyOf(r, cols)
+			if rg.contains(v) && closedStart(r) {
+				gap.lo, gap.hasLo, gap.loOpen = v, true, true
+				break
+			}
 			if rg.contains(v) || !rg.hasLo || greater(v, rg.lo) {
 				continue
 			}
@@ -1165,7 +1206,7 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 				sr.ranges = append(sr.ranges, keyRange(p, r))
 			}
 		}
-		if sr.unique && len(sr.ranges) == 1 {
+		if sr.unique && len(distinctRanges(sr.ranges)) == 1 {
 			return sr // MySQL reads a unique point lookup by its index, whatever the others
 		}
 		found = append(found, sr)

@@ -847,6 +847,60 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// A range of a unique key starting closed at an entry locks that
+		// entry alone, not the gap before it, with a LIMIT as without one.
+		Name:   "a limited scan from a closed start on a unique key leaves the gap before it alone",
+		Schema: []string{`CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, PRIMARY KEY (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 1, 0), (1, 5, 0), (2, 5, 0), (3, 1, 0)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (1, 2) AND b >= 5 LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT v FROM t WHERE a = 3 AND b >= 1 LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (1, 4, 0)`),
+			difftest.S(1, `INSERT INTO t VALUES (2, 9, 0)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// On a unique secondary index the entry a closed range starts at is
+		// locked with the gap before it.
+		Name:   "a limited scan from a closed start on a unique secondary index locks the gap before it",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, UNIQUE KEY uab (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 1, 40, 3), (4, 2, 10, 4), (5, 2, 20, 5), (6, 3, 10, 6)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (1, 2) AND b >= 20 LIMIT 3 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (9, 2, 15, 9)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// Rows an ORDER BY ties come in the order the scan of their value
+		// meets them, by the primary key, which the LIMIT then takes.
+		Name:   "an ordered IN list on a plain index takes tied rows by the primary key",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`},
+		Seed:   []string{`INSERT INTO t VALUES (100, 10, 100), (10, 10, 10), (9, 10, 9), (4, 5, 4), (2, 5, 2), (500, 20, 500)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (5, 10) ORDER BY a DESC LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT v FROM t WHERE a IN (10, 20) ORDER BY a LIMIT 2 FOR UPDATE`),
+			difftest.S(0, `UPDATE t SET v = 0 WHERE a IN (5, 20) ORDER BY a LIMIT 1`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 100`),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+			difftest.Q(0, `SELECT id, v FROM t ORDER BY id`),
+		},
+	},
+	{
 		// On a plain index each value is a range, read to the record past
 		// it, whose gap alone is locked, before the next value.
 		Name:   "a LIMIT stops an IN list on a plain index in the value it fills",

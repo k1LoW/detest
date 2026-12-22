@@ -4311,6 +4311,7 @@ func TestMySQLAmbiguousIndexSearch(t *testing.T) {
 	for _, q := range []string{
 		"SELECT id FROM t WHERE id = 1 AND a = 1 FOR UPDATE", // the primary key is a point lookup
 		"SELECT id FROM t WHERE id IN (1, 2) LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE id IN (1, 1) AND a = 1 LIMIT 1 FOR UPDATE", // one key, repeated
 		"SELECT id FROM t WHERE a = 1 FOR UPDATE",
 	} {
 		if _, err := tx.Exec(q); err != nil {
