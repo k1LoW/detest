@@ -288,7 +288,9 @@ func (x *sqlExec) searchLocks(table, alias string, where sqlir.Expr) (gaps, seco
 		return true, false
 	}
 	sr := x.searchRange(table, alias, where)
-	return false, sr.index != "" && sr.index != "PRIMARY"
+	// A search more than one index serves may run on a secondary one, and
+	// is refused by checkSearch as at Repeatable Read.
+	return false, sr.ambiguous || sr.index != "" && sr.index != "PRIMARY"
 }
 
 // checkLocking refuses a locking search of table whose locks detest does
@@ -453,6 +455,8 @@ func (x *sqlExec) inScanOrder(table, alias string, where sqlir.Expr, stop *scanS
 	} else if sr.ambiguous {
 		// Which rows LIMIT takes follows the index MySQL's optimizer picks.
 		return x.unsupported("LIMIT over a search that more than one index serves")
+	} else if _, ok := x.scanRanges(table, alias, sr, stop); len(sr.ranges) > 1 && !ok {
+		return nil
 	}
 	// The ranges of an IN list are read in the order of their keys, so the
 	// rows of all of them are in the index's order too.
@@ -529,12 +533,7 @@ func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSe
 	for _, rg := range ranges {
 		one := sr
 		one.ranges = []valRange{rg}
-		// Past maxSearchKeys searchRange gives the values as ranges of the
-		// first column, not as points, but a value of a whole unique key is
-		// still a point lookup, which locks its record alone.
-		if k := keyOfRange(rg); sr.uniqueIndex && rg.point() && len(k) == len(sr.cols) && !k.hasNull() {
-			one.unique = true
-		}
+		one.unique = sr.unique || uniquePoint(sr, rg)
 		got, done, err := x.lockScanRange(table, alias, where, one, rg, false, stop.n-count, mode, policy)
 		if err != nil || done {
 			return done, err
@@ -574,6 +573,43 @@ func boolInt(b bool) int {
 	return 0
 }
 
+// uniquePoint reports a range of sr that is one whole key of a unique
+// index, with no NULL: a point lookup, which locks its record alone. Past
+// maxSearchKeys searchRange gives the values of an IN list as ranges of the
+// first column, so the search is not unique although each value is.
+func uniquePoint(sr indexSearch, rg valRange) bool {
+	k := keyOfRange(rg)
+	return sr.uniqueIndex && rg.point() && len(k) == len(sr.cols) && !k.hasNull()
+}
+
+// clustered reports a search of table's clustered index: the primary key,
+// or without one the first unique index of NOT NULL columns, which InnoDB
+// clusters the rows by instead.
+func (x *sqlExec) clustered(table string, sr indexSearch) bool {
+	if sr.index == "PRIMARY" || sr.index == "" {
+		return true
+	}
+	def := x.tx.db.defs[table]
+	if def == nil || len(def.pk) > 0 || sr.def == nil {
+		return false
+	}
+	for i := range def.uniques {
+		u := &def.uniques[i]
+		if u.Where != nil {
+			continue
+		}
+		whole := len(u.Elems) > 0
+		for _, e := range u.Elems {
+			c, ok := e.(*sqlir.ColumnRef)
+			whole = whole && ok && def.notNull[c.Column]
+		}
+		if whole {
+			return u == sr.def
+		}
+	}
+	return false
+}
+
 // keyOfRange is the key of a range of one key.
 func keyOfRange(r valRange) ixKey {
 	k, _ := r.lo.(ixKey)
@@ -583,12 +619,20 @@ func keyOfRange(r valRange) ixKey {
 // scanRanges is the ranges of sr in the order lockRangesTo reads them, and
 // whether it reads them in an order that stop asks for.
 func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop) ([]valRange, bool) {
+	// InnoDB orders an ENUM or a SET by its members' positions, which the
+	// ranges, ordered by value, do not follow.
+	if def := x.tx.db.defs[table]; def != nil && slices.ContainsFunc(sr.cols, func(c string) bool { t := def.types[c]; return t == "enum" || t == "set" }) {
+		return nil, false
+	}
 	ranges := distinctRanges(sr.ranges)
 	if len(stop.order) == 0 {
 		return ranges, true
 	}
+	// The ORDER BY is taken by the one column the keys differ in, which
+	// orders the ranges as their keys do; a list of one value repeated has
+	// none, and MySQL sorts its rows instead of stopping the scan.
 	c, ok := stop.order[0].Expr.(*sqlir.ColumnRef)
-	if len(stop.order) > 1 || !ok || sr.eq != len(sr.cols) || c.Table != "" && !qualifies(c.Table, table, alias) {
+	if len(stop.order) > 1 || !ok || len(ranges) < 2 || sr.eq != len(sr.cols) || c.Table != "" && !qualifies(c.Table, table, alias) {
 		return nil, false
 	}
 	for i, col := range sr.cols {
@@ -619,11 +663,11 @@ func (x *sqlExec) lockScanRange(table, alias string, where sqlir.Expr, sr indexS
 	if sr.unique {
 		kind = "record"
 	}
-	// A range of the primary key starting at an entry, closed, locks that
-	// entry alone, not the gap before it. MySQL 8.4 takes a next-key lock
-	// on that entry of a unique secondary index all the same.
+	// A range of the clustered index starting at an entry, closed, locks
+	// that entry alone, not the gap before it. MySQL 8.4 takes a next-key
+	// lock on that entry of a unique secondary index all the same.
 	closedStart := func(r Row) bool {
-		if scanIndex != "PRIMARY" || !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
+		if !x.clustered(table, sr) || !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
 			return false
 		}
 		c, ok := boundCompare(keyOf(r, cols), rg.lo)
@@ -651,6 +695,9 @@ scan:
 			return c
 		})
 		count, last = 0, nil
+		// A row another transaction is updating is met in both its versions,
+		// which are one row to the LIMIT.
+		counted := map[string]bool{}
 		for _, r := range in {
 			lk := lockKey{table, r.Key()}
 			// A unique secondary index's record is locked before the row,
@@ -695,7 +742,8 @@ scan:
 						return 0, false, err
 					}
 				}
-				if match {
+				if match && !counted[r.Key()] {
+					counted[r.Key()] = true
 					count++
 					if x.scanned != nil {
 						if err := x.scanned(table, cur); err != nil {
@@ -971,11 +1019,16 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 	g := &gapLock{tx: tx, table: table, cols: cols}
 	for _, rg := range sr.ranges {
 		inRange := func(r Row) bool { return rg.contains(keyOf(r, cols)) }
-		// A range of the primary key starting at an entry, closed, locks that
-		// entry alone, not the gap before it. MySQL 8.4 takes a next-key lock
-		// on that entry of a unique secondary index all the same.
+		point := sr.unique || uniquePoint(sr, rg)
+		kind = "next-key"
+		if point {
+			kind = "record"
+		}
+		// A range of the clustered index starting at an entry, closed, locks
+		// that entry alone, not the gap before it. MySQL 8.4 takes a next-key
+		// lock on that entry of a unique secondary index all the same.
 		closedStart = func(r Row) bool {
-			if index != "PRIMARY" || !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
+			if !x.clustered(table, sr) || !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
 				return false
 			}
 			c, ok := boundCompare(keyOf(r, cols), rg.lo)
@@ -1000,7 +1053,6 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 			}
 			rows = fresh
 		}
-		point := sr.unique
 		if point && slices.ContainsFunc(rows, inRange) {
 			continue // a unique equality search that finds its row locks the row only
 		}
@@ -1216,7 +1268,14 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		return indexSearch{}
 	}
 	sr := found[0]
-	sr.ambiguous = len(found) > 1
+	// Beside a primary key IN list, an equality on a plain index of one
+	// column is not weighed against it: MySQL reads the primary key's
+	// ranges, which bound more key parts, whatever the statistics.
+	pkList := sr.unique && sr.index == "PRIMARY"
+	sr.ambiguous = slices.ContainsFunc(found[1:], func(o indexSearch) bool {
+		plainEquality := o.def == nil && len(o.cols) == 1 && o.eq == 1 && len(o.ranges) == 1
+		return !pkList || !plainEquality
+	})
 	return sr
 }
 

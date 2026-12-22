@@ -2754,6 +2754,44 @@ func TestMySQLLimitStopsAnInListAtTheValueItReaches(t *testing.T) {
 	}
 }
 
+// InnoDB orders an ENUM index by the members' positions, not their names,
+// so an IN list on one is not walked value by value in detest, and a LIMIT
+// does not leave the record of a value it would read first unlocked.
+func TestMySQLLimitOnAnEnumInListLocksEveryValue(t *testing.T) {
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysqlBin())
+		mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, st ENUM('queued', 'failed', 'done') NOT NULL, v INT NOT NULL, KEY (st))")
+		s.Seed(func() { mustExec(t, db, "INSERT INTO t VALUES (1, 'failed', 1), (2, 'queued', 2), (3, 'done', 3)") })
+		open, wrote := false, false
+		s.Seed(func() { open, wrote = false, false })
+		s.Manual("reader", 1, func(p *Proc) error {
+			tx, err := db.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.Exec("SELECT v FROM t WHERE st IN ('queued', 'failed') LIMIT 1 FOR UPDATE"); err != nil {
+				return err
+			}
+			open = true
+			p.Step("holds its locks")
+			open = false
+			return tx.Commit()
+		})
+		s.Manual("writer", 1, func(p *Proc) error {
+			_, err := db.ExecContext(p.Context(), "UPDATE t SET v = 0 WHERE id = 2")
+			wrote = wrote || err == nil && open
+			return err
+		})
+		s.Always(func(*State) error {
+			if wrote {
+				return errors.New("an update of the queued row while the reader holds its locks")
+			}
+			return nil
+		})
+	})
+}
+
 func TestMySQLThirtySecondReviewFindings(t *testing.T) {
 	s := newSim(t)
 	db, store := s.DB("app", mysqlBin())
@@ -4303,15 +4341,26 @@ func TestMySQLAmbiguousIndexSearch(t *testing.T) {
 	if _, err := tx.Exec("SELECT id FROM t WHERE a = 1 AND b = 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
 		t.Errorf("two candidate indexes: %v, want unsupported", err)
 	}
+	// At Read Committed too, where a search by the primary key takes no
+	// index locks: MySQL may read the other index and lock its entries.
+	rc, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rc.Rollback() }()
+	if _, err := rc.Exec("UPDATE t SET b = 2 WHERE a IN (1, 2) AND id > 0"); !errors.As(err, new(*ErrUnsupportedSQL)) {
+		t.Errorf("two candidate indexes at Read Committed: %v, want unsupported", err)
+	}
 	// An IN list of several unique keys is a range to the optimizer, which
-	// it weighs against the other index.
-	if _, err := tx.Exec("SELECT id FROM t WHERE id IN (1, 2) AND a = 1 LIMIT 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
+	// it weighs against a range of the other index.
+	if _, err := tx.Exec("SELECT id FROM t WHERE id IN (1, 2) AND a < 5 LIMIT 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
 		t.Errorf("an IN list of unique keys beside another index: %v, want unsupported", err)
 	}
 	for _, q := range []string{
 		"SELECT id FROM t WHERE id = 1 AND a = 1 FOR UPDATE", // the primary key is a point lookup
 		"SELECT id FROM t WHERE id IN (1, 2) LIMIT 1 FOR UPDATE",
 		"SELECT id FROM t WHERE id IN (1, 1) AND a = 1 LIMIT 1 FOR UPDATE", // one key, repeated
+		"SELECT id FROM t WHERE id IN (1, 2) AND a = 1 FOR UPDATE",         // the primary key's ranges bound more key parts
 		"SELECT id FROM t WHERE a = 1 FOR UPDATE",
 	} {
 		if _, err := tx.Exec(q); err != nil {

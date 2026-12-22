@@ -814,7 +814,7 @@ var cases = []difftest.Case{
 		// large enough for MySQL to read the list by its ranges.
 		Name:   "a long IN list on a primary key locks the record that fills its LIMIT alone",
 		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`},
-		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, 10)},
+		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, func(i int) string { return fmt.Sprintf("(%d, %d)", i*10, i) })},
 		Conns:  2,
 		Steps: []difftest.Step{
 			difftest.S(0, rr),
@@ -822,6 +822,95 @@ var cases = []difftest.Case{
 			difftest.S(1, rr),
 			difftest.S(1, `INSERT INTO t VALUES (95, 95)`),
 			difftest.S(1, `INSERT INTO t VALUES (105, 105)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// Past the keys detest searches as points, each value of a whole
+		// unique key on a secondary index still locks its record alone,
+		// without a LIMIT too.
+		Name:   "a long IN list on a unique secondary index locks the records alone",
+		Schema: []string{`CREATE TABLE t (u INT NOT NULL, id INT PRIMARY KEY, UNIQUE KEY (u))`},
+		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, func(i int) string { return fmt.Sprintf("(%d, %d)", i*10, i) })},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(0, `UPDATE t SET id = id WHERE u IN (`+seqList(100, 170)+`)`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (95, 5000)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// Beside an equality on a plain index of one column, MySQL reads a
+		// primary key IN list by the primary key.
+		Name:   "a primary key IN list beside an equality on a plain index locks by the primary key",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`},
+		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, func(i int) string { return fmt.Sprintf("(%d, %d, 0)", i*10, i*10) })},
+		Conns:  3,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(0, `UPDATE t SET v = 1 WHERE id IN (100, 110) AND a = 100`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (105, 100, 0)`),
+			difftest.S(2, rr),
+			difftest.S(2, `UPDATE t SET v = 2 WHERE id = 110`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
+	{
+		// A row another transaction updated is one row to the LIMIT,
+		// although the read meets it in both its versions, so the read
+		// goes on to lock the gap of the value it misses.
+		Name:   "an IN list a LIMIT stops counts a row another transaction updated once",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (5, 50), (10, 100), (20, 200), (30, 300)`},
+		Conns:  3,
+		Steps: []difftest.Step{
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 60 WHERE id = 5`),
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE id IN (5, 7, 10, 20) LIMIT 2 FOR UPDATE`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, rr),
+			difftest.S(2, `INSERT INTO t VALUES (6, 0)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
+	{
+		// A value an IN list repeats is one range, and an ORDER BY on
+		// another column sorts its rows, which MySQL reads and locks all of.
+		Name:   "a repeated IN value ordered by another column locks every row of it",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`},
+		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, func(i int) string { return fmt.Sprintf("(%d, %d, %d)", i, i%100, i) })},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE a IN (50, 50) ORDER BY v DESC LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 1050`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// Without a primary key InnoDB clusters the rows by the first unique
+		// index of NOT NULL columns, which locks the entry a closed range
+		// starts at alone, as a primary key does.
+		Name:   "a closed range start on a unique key that clusters the table leaves the gap before it alone",
+		Schema: []string{`CREATE TABLE t (u INT NOT NULL, v INT NOT NULL, UNIQUE KEY (u))`},
+		Seed:   []string{`INSERT INTO t VALUES (10, 1), (20, 2), (30, 3), (40, 4)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE u >= 20 AND u <= 25 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (15, 0)`),
 			difftest.S(0, `COMMIT`),
 			difftest.S(1, `COMMIT`),
 		},
@@ -1969,11 +2058,11 @@ func TestDiff(t *testing.T) {
 	}
 }
 
-// seqRows is n rows of (id, v), the ids step apart from step.
-func seqRows(n, step int) string {
+// seqRows is n rows, the ith as row gives it, from 1.
+func seqRows(n int, row func(i int) string) string {
 	rows := make([]string, n)
 	for i := range rows {
-		rows[i] = fmt.Sprintf("(%d, %d)", (i+1)*step, i+1)
+		rows[i] = row(i + 1)
 	}
 	return strings.Join(rows, ", ")
 }
