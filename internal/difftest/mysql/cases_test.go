@@ -936,6 +936,62 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// MySQL checks a unique key of a whole column that may be NULL
+		// before a prefix key or a key on an expression, whose column may be
+		// NULL too, and updates the row the first one finds.
+		Name: "ON DUPLICATE KEY UPDATE takes the row a nullable whole-column key finds before a nullable prefix or expression key",
+		Schema: []string{
+			`CREATE TABLE t (id INT PRIMARY KEY, a INT NULL, s VARCHAR(10) NULL, v INT NOT NULL DEFAULT 0, UNIQUE KEY us (s(3)), UNIQUE KEY ua (a))` + binary,
+			`CREATE TABLE e (id INT PRIMARY KEY, a INT NULL, n INT NULL, v INT NOT NULL DEFAULT 0, UNIQUE KEY ua (a), UNIQUE KEY un ((n + 1)))`,
+		},
+		Seed:  []string{`INSERT INTO t (id, a, s) VALUES (1, 1, 'xxx1'), (2, 2, 'yyy1')`, `INSERT INTO e (id, a, n) VALUES (1, 1, 10), (2, 2, 20)`},
+		Conns: 1,
+		Steps: []difftest.Step{
+			difftest.S(0, `INSERT INTO t (id, a, s) VALUES (3, 1, 'yyy2') ON DUPLICATE KEY UPDATE v = v + 100`),
+			difftest.Q(0, `SELECT id, v FROM t ORDER BY id`),
+			difftest.S(0, `INSERT INTO e (id, a, n) VALUES (3, 1, 20) ON DUPLICATE KEY UPDATE v = v + 100`),
+			difftest.Q(0, `SELECT id, v FROM e ORDER BY id`),
+		},
+	},
+	{
+		// The duplicate checks go in the same order: conn2's insert waits
+		// on conn0's key a first and fails once conn0 commits, so it no
+		// longer waits on conn1's key s when conn1 waits on it.
+		Name:   "an insert waits on a nullable whole-column key before a nullable prefix key",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NULL, s VARCHAR(10) NULL, v INT NOT NULL DEFAULT 0, UNIQUE KEY us (s(3)), UNIQUE KEY ua (a))` + binary},
+		Seed:   []string{`INSERT INTO t (id, a, s) VALUES (100, 100, 'zzz')`},
+		Conns:  3,
+		Steps: []difftest.Step{
+			difftest.S(2, rr),
+			difftest.S(2, `UPDATE t SET v = 1 WHERE id = 100`),
+			difftest.S(0, rr),
+			difftest.S(0, `INSERT INTO t (id, a, s) VALUES (1, 1, 'aaa')`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t (id, a, s) VALUES (2, 2, 'bbb')`),
+			difftest.S(2, `INSERT INTO t (id, a, s) VALUES (3, 1, 'bbb')`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `UPDATE t SET v = 2 WHERE id = 100`),
+			difftest.S(2, `ROLLBACK`),
+			difftest.S(1, `ROLLBACK`),
+		},
+	},
+	{
+		// Dropping the primary key leaves its column NOT NULL, so its
+		// unique key stays ahead of the next one.
+		Name: "a key on a dropped primary key's column stays NOT NULL and ahead",
+		Schema: []string{
+			`CREATE TABLE t (id INT, b INT NOT NULL, v INT NOT NULL DEFAULT 0, PRIMARY KEY (id), UNIQUE KEY uid (id), UNIQUE KEY ub (b))`,
+			`ALTER TABLE t DROP PRIMARY KEY`,
+		},
+		Seed:  []string{`INSERT INTO t (id, b) VALUES (1, 10), (2, 20)`},
+		Conns: 1,
+		Steps: []difftest.Step{
+			difftest.S(0, `INSERT INTO t (id, b) VALUES (1, 20) ON DUPLICATE KEY UPDATE v = v + 100`),
+			difftest.Q(0, `SELECT id, v FROM t ORDER BY id`),
+			difftest.S(0, `INSERT INTO t (id, b) VALUES (NULL, 30)`),
+		},
+	},
+	{
 		// A row the transaction deleted stays in the index, matching
 		// nothing, and the read goes on to the next value.
 		Name:   "an IN list a LIMIT stops passes a row its own transaction deleted",
