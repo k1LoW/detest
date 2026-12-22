@@ -866,18 +866,41 @@ var cases = []difftest.Case{
 	},
 	{
 		// On a unique secondary index the entry a closed range starts at is
-		// locked with the gap before it.
+		// locked with the gap before it, in the range a LIMIT stops in and in
+		// one it runs out of.
 		Name:   "a limited scan from a closed start on a unique secondary index locks the gap before it",
 		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, UNIQUE KEY uab (a, b))`},
 		Seed:   []string{`INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 1, 40, 3), (4, 2, 10, 4), (5, 2, 20, 5), (6, 3, 10, 6)`},
-		Conns:  2,
+		Conns:  3,
 		Steps: []difftest.Step{
 			difftest.S(0, rr),
 			difftest.Q(0, `SELECT v FROM t WHERE a IN (1, 2) AND b >= 20 LIMIT 3 FOR UPDATE`),
 			difftest.S(1, rr),
 			difftest.S(1, `INSERT INTO t VALUES (9, 2, 15, 9)`),
+			difftest.S(2, rr),
+			difftest.S(2, `INSERT INTO t VALUES (10, 1, 15, 10)`),
 			difftest.S(0, `COMMIT`),
 			difftest.S(1, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
+	{
+		// Without a LIMIT too, as #297 describes.
+		Name:   "a search from a closed start on a unique secondary index locks the gap before it",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, u INT NOT NULL, v INT NOT NULL, UNIQUE KEY uab (a, b), UNIQUE KEY (u))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 1, 10, 10, 1), (2, 1, 20, 20, 2), (3, 2, 10, 30, 3), (4, 2, 20, 40, 4), (5, 3, 10, 50, 5)`},
+		Conns:  3,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT v FROM t WHERE a = 2 AND b >= 20 FOR UPDATE`),
+			difftest.Q(0, `SELECT v FROM t WHERE u >= 20 AND u <= 25 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (9, 2, 15, 60, 9)`),
+			difftest.S(2, rr),
+			difftest.S(2, `INSERT INTO t VALUES (10, 9, 9, 15, 10)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, `COMMIT`),
 		},
 	},
 	{

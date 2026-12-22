@@ -971,10 +971,11 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 	g := &gapLock{tx: tx, table: table, cols: cols}
 	for _, rg := range sr.ranges {
 		inRange := func(r Row) bool { return rg.contains(keyOf(r, cols)) }
-		// A range of a unique index starting at an entry, closed, locks that
-		// entry alone, not the gap before it.
+		// A range of the primary key starting at an entry, closed, locks that
+		// entry alone, not the gap before it. MySQL 8.4 takes a next-key lock
+		// on that entry of a unique secondary index all the same.
 		closedStart = func(r Row) bool {
-			if !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
+			if index != "PRIMARY" || !sr.uniqueIndex || !rg.hasLo || rg.loOpen {
 				return false
 			}
 			c, ok := boundCompare(keyOf(r, cols), rg.lo)
