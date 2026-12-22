@@ -4144,6 +4144,75 @@ func TestMySQLUniqueNullKeyLocksTheGap(t *testing.T) {
 	}
 }
 
+// A key with NULL in a column of a secondary index sorts before every value
+// there and bounds the gaps a search of that index locks, as any other key
+// does. A search for (1, 5) beside (2, NULL) locks the gap up to (2, NULL)
+// alone, and one for b > 5 in a = 1 locks (2, NULL) as the record past its
+// range, while a key below a range is never the record past it.
+func TestMySQLNullInAnIndexKeyBoundsTheGap(t *testing.T) {
+	const schema = "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))"
+	for _, c := range []struct {
+		name, seed, query, write string
+		open                     bool // the write goes ahead while the reader holds its locks
+	}{
+		{"an insert past the NULL key", "INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b = 5 FOR UPDATE", "INSERT INTO t VALUES (10, 10, 10)", true},
+		{"an insert below the NULL key", "INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b = 5 FOR UPDATE", "INSERT INTO t VALUES (10, 1, 7)", false},
+		{"an update of the record past the range", "INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20), (30, 30, 30)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 FOR UPDATE", "UPDATE t SET a = 2 WHERE id = 9", false},
+		{"an insert of a NULL key below the range", "INSERT INTO t VALUES (9, 2, 0), (20, 20, 20)",
+			"SELECT id FROM t WHERE a = 2 AND b = 0 FOR UPDATE", "INSERT INTO t VALUES (10, 2, NULL)", false},
+		// A descending scan locks the gap above the record it starts from,
+		// and a key below its range, NULL or not, is no record past it.
+		{"an insert into the gap a descending scan read", "INSERT INTO t VALUES (9, 1, NULL), (10, 1, 10), (20, 2, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE", "INSERT INTO t VALUES (11, 1, 15)", false},
+		{"a delete of the NULL key below a descending scan", "INSERT INTO t VALUES (9, 1, NULL), (10, 1, 10), (20, 2, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE", "DELETE FROM t WHERE id = 9", true},
+		{"a delete of the key below a descending scan", "INSERT INTO t VALUES (9, 1, 3), (10, 1, 10), (20, 2, 20)",
+			"SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE", "DELETE FROM t WHERE id = 9", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			Explore(t, func(t *testing.T, s *Sim) {
+				db, _ := s.DB("app", mysqlBin())
+				mustExec(t, db, schema)
+				s.Seed(func() { mustExec(t, db, c.seed) })
+				open, wrote := false, false
+				s.Seed(func() { open, wrote = false, false })
+				s.Manual("reader", 1, func(p *Proc) error {
+					tx, err := db.BeginTx(p.Context(), nil)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = tx.Rollback() }()
+					if _, err := tx.Exec(c.query); err != nil {
+						return err
+					}
+					open = true
+					p.Step("holds its locks")
+					open = false
+					return tx.Commit()
+				})
+				s.Manual("writer", 1, func(p *Proc) error {
+					_, err := db.ExecContext(p.Context(), c.write)
+					wrote = wrote || err == nil && open
+					return err
+				})
+				if c.open {
+					s.Sometimes("the write while the reader holds its locks", func(*State) bool { return wrote })
+				} else {
+					s.Always(func(*State) error {
+						if wrote {
+							return errors.New("the write went ahead while the reader holds its locks")
+						}
+						return nil
+					})
+				}
+			})
+		})
+	}
+}
+
 // A composite foreign key uses an index that leads with all of its columns,
 // which InnoDB creates when none does.
 func TestMySQLCompositeForeignKeyIndex(t *testing.T) {

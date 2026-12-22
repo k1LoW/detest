@@ -687,6 +687,58 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// A key with NULL in a secondary index sorts before every value there,
+		// so it bounds the gap a search below it locks, and an insert past it
+		// goes ahead.
+		Name:   "a NULL in a secondary index key bounds the gap below it",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE a = 1 AND b = 5 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (10, 10, 10)`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		// The record past a range is the key with NULL when it is the next
+		// in the index, and the search locks it.
+		Name:   "a search locks a NULL secondary index key past its range",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (9, 2, NULL), (20, 20, 20), (30, 30, 30)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE a = 1 AND b > 5 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET a = 2 WHERE id = 9`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// A descending scan starts from the record above its range, and a key
+		// below the range, NULL or not, is none it reads: deleting it goes
+		// ahead, while an insert into the gap the scan read waits.
+		Name:   "a descending limited scan leaves the keys below its range alone",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, KEY ab (a, b))`},
+		Seed:   []string{`INSERT INTO t VALUES (8, 1, 3), (9, 1, NULL), (10, 1, 10), (20, 2, 20)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE a = 1 AND b > 5 ORDER BY b DESC LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `DELETE FROM t WHERE id = 9`),
+			difftest.S(1, `DELETE FROM t WHERE id = 8`),
+			difftest.S(1, `INSERT INTO t VALUES (11, 1, 15)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
 		// A limited scan along a unique secondary index locks its records,
 		// so it waits for a foreign key check holding one.
 		Name: "a limited scan on a unique index waits for a check's lock",
