@@ -781,6 +781,11 @@ func (c *conv) selectStmt(s *ast.SelectStmt) (*sqlir.SelectStmt, error) {
 			}
 		}
 	}
+	if out.Lock != nil && out.Limit != nil && s.SelectStmtOpts != nil && s.CalcFoundRows {
+		// MySQL reads, and locks, every row the search finds to count them,
+		// past where LIMIT stops the scan detest models.
+		return nil, c.unsupported("SQL_CALC_FOUND_ROWS in a locking read with LIMIT")
+	}
 	return out, nil
 }
 

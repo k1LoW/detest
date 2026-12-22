@@ -916,6 +916,26 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// MySQL keeps the unique keys of NOT NULL columns ahead of the
+		// others, and a MODIFY that makes ua's column NOT NULL leaves it
+		// behind ub, which the table is clustered by.
+		Name: "a unique key a MODIFY makes NOT NULL does not cluster the table ahead of the one before it",
+		Schema: []string{
+			`CREATE TABLE t (a INT NULL, b INT NOT NULL, UNIQUE KEY ua (a), UNIQUE KEY ub (b))`,
+			`ALTER TABLE t MODIFY a INT NOT NULL`,
+		},
+		Seed:  []string{`INSERT INTO t VALUES (10, 1), (20, 2), (30, 3), (40, 4)`},
+		Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT a FROM t WHERE a >= 20 AND a <= 25 FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `INSERT INTO t VALUES (15, 5)`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
 		// A row the transaction deleted stays in the index, matching
 		// nothing, and the read goes on to the next value.
 		Name:   "an IN list a LIMIT stops passes a row its own transaction deleted",

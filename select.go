@@ -1377,6 +1377,8 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 	alias := cmp.Or(f.Alias, relname(f.Name))
 	table := x.tx.db.resolve(f.Name)
 	mode := lockModeOf(sel.Lock)
+	x.lockingRead = sel
+	defer func() { x.lockingRead = nil }()
 	if len(sel.Joins) > 0 && x.tx.db.kind.InnoDB() {
 		return nil, x.joinLocks(sel, plan, table, alias, mode)
 	}
@@ -1419,16 +1421,26 @@ func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, table, alias string, where sql
 	if def == nil || sr.index == "" || sr.index == "PRIMARY" {
 		return func() {}
 	}
+	x.pushdown = !x.covers(sel, table, alias, sr.cols)
+	return func() { x.pushdown = false }
+}
+
+// covers reports whether an index on cols, with the primary key its
+// entries end in, holds every column sel reads of table.
+func (x *sqlExec) covers(sel *sqlir.SelectStmt, table, alias string, cols []string) bool {
+	def := x.tx.db.defs[table]
+	if def == nil {
+		return false
+	}
 	covered := !slices.ContainsFunc(sel.Targets, func(t sqlir.Target) bool {
 		return t.Star && (t.Table == "" || qualifies(t.Table, table, alias))
 	})
 	walkNodes(sel, func(n any) {
-		if c, ok := n.(*sqlir.ColumnRef); ok && x.searchedColumn(c, table, alias) && !slices.Contains(sr.cols, c.Column) && !slices.Contains(def.pk, c.Column) {
+		if c, ok := n.(*sqlir.ColumnRef); ok && x.searchedColumn(c, table, alias) && !slices.Contains(cols, c.Column) && !slices.Contains(def.pk, c.Column) {
 			covered = false
 		}
 	})
-	x.pushdown = !covered
-	return func() { x.pushdown = false }
+	return covered
 }
 
 // joinLocks takes the next-key locks of a locking read joining a const table,

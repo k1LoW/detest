@@ -161,6 +161,9 @@ type sqlExec struct {
 	// to the index, so that it finds the range ended without reading, nor
 	// locking, the row past it.
 	pushdown bool
+	// lockingRead is the SELECT whose locking search is being taken, nil
+	// for an UPDATE's or a DELETE's, which read the whole row.
+	lockingRead *sqlir.SelectStmt
 	// scanned is called with each row a locking search of an UPDATE or a
 	// DELETE locks, as it locks it, to write the row then.
 	scanned func(table string, r Row) error

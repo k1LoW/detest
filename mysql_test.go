@@ -4356,14 +4356,44 @@ func TestMySQLAmbiguousIndexSearch(t *testing.T) {
 	if _, err := tx.Exec("SELECT id FROM t WHERE id IN (1, 2) AND a < 5 LIMIT 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
 		t.Errorf("an IN list of unique keys beside another index: %v, want unsupported", err)
 	}
+	// A read that index a holds every column of: MySQL reads index a, by
+	// both a and the primary key its entries end in.
+	for _, q := range []string{
+		"SELECT id FROM t WHERE id IN (1, 2) AND a = 1 FOR UPDATE",
+		"SELECT COUNT(*) FROM t WHERE id IN (1, 2) AND a = 1 FOR UPDATE",
+	} {
+		if _, err := tx.Exec(q); !errors.As(err, new(*ErrUnsupportedSQL)) {
+			t.Errorf("%s: %v, want unsupported", q, err)
+		}
+	}
 	for _, q := range []string{
 		"SELECT id FROM t WHERE id = 1 AND a = 1 FOR UPDATE", // the primary key is a point lookup
 		"SELECT id FROM t WHERE id IN (1, 2) LIMIT 1 FOR UPDATE",
 		"SELECT id FROM t WHERE id IN (1, 1) AND a = 1 LIMIT 1 FOR UPDATE", // one key, repeated
-		"SELECT id FROM t WHERE id IN (1, 2) AND a = 1 FOR UPDATE",         // the primary key's ranges bound more key parts
+		"SELECT b FROM t WHERE id IN (1, 2) AND a = 1 FOR UPDATE",          // the primary key's ranges bound more key parts
+		"UPDATE t SET b = 2 WHERE id IN (1, 2) AND a = 1",
 		"SELECT id FROM t WHERE a = 1 FOR UPDATE",
 	} {
 		if _, err := tx.Exec(q); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+// SQL_CALC_FOUND_ROWS makes MySQL read every row the search finds, past
+// LIMIT, and a locking read locks them all.
+func TestMySQLCalcFoundRowsInALockingReadWithLimit(t *testing.T) {
+	s := newSim(t)
+	db, _ := s.DB("app", mysqlBin())
+	mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+	if _, err := db.Exec("SELECT SQL_CALC_FOUND_ROWS v FROM t WHERE id IN (1, 2) LIMIT 1 FOR UPDATE"); !errors.As(err, new(*ErrUnsupportedSQL)) {
+		t.Errorf("a locking read with LIMIT: %v, want unsupported", err)
+	}
+	for _, q := range []string{
+		"SELECT SQL_CALC_FOUND_ROWS v FROM t WHERE id IN (1, 2) LIMIT 1",
+		"SELECT SQL_CALC_FOUND_ROWS v FROM t WHERE id IN (1, 2) FOR UPDATE",
+	} {
+		if _, err := db.Exec(q); err != nil {
 			t.Errorf("%s: %v", q, err)
 		}
 	}

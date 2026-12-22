@@ -1437,7 +1437,34 @@ func (db *DB) applySchema(st *sqlir.SchemaStmt, tx *Tx) error {
 			return err
 		}
 	}
+	if db.kind.InnoDB() {
+		for _, def := range db.defs {
+			def.sortKeys()
+		}
+	}
 	return nil
+}
+
+// sortKeys orders the unique indexes as MySQL does after each DDL
+// statement: those of NOT NULL columns first, then those with a prefix or
+// an expression, each in the order it had. InnoDB clusters a table without
+// a primary key by the first one of NOT NULL columns, so one that a later
+// MODIFY makes NOT NULL stays behind the ones that were before it.
+func (def *tableDef) sortKeys() {
+	rank := func(u sqlir.UniqueDef) int {
+		r := 0
+		for _, e := range u.Elems {
+			c, ok := e.(*sqlir.ColumnRef)
+			switch {
+			case !ok:
+				r |= 1
+			case !def.notNull[c.Column] && !slices.Contains(def.pk, c.Column):
+				r |= 2
+			}
+		}
+		return r
+	}
+	slices.SortStableFunc(def.uniques, func(a, b sqlir.UniqueDef) int { return cmp.Compare(rank(a), rank(b)) })
 }
 
 // noteDomain records the domain of the qualified name q, by its bare name.

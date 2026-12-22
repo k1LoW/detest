@@ -1270,11 +1270,13 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 	sr := found[0]
 	// Beside a primary key IN list, an equality on a plain index of one
 	// column is not weighed against it: MySQL reads the primary key's
-	// ranges, which bound more key parts, whatever the statistics.
+	// ranges, which bound more key parts, whatever the statistics. Not for
+	// a read the plain index holds every column of, whose entries end in
+	// the primary key, so that its range bounds both.
 	pkList := sr.unique && sr.index == "PRIMARY"
 	sr.ambiguous = slices.ContainsFunc(found[1:], func(o indexSearch) bool {
 		plainEquality := o.def == nil && len(o.cols) == 1 && o.eq == 1 && len(o.ranges) == 1
-		return !pkList || !plainEquality
+		return !pkList || !plainEquality || x.lockingRead != nil && x.covers(x.lockingRead, table, alias, o.cols)
 	})
 	return sr
 }
