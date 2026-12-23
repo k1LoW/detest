@@ -306,7 +306,7 @@ func (c *conv) constraint(ch *sqlir.SchemaChange, k *ast.Constraint) error {
 		if name == "" {
 			name = first
 		}
-		ix := sqlir.IndexDef{Name: name, Columns: cols, Desc: descending(k.Keys)}
+		ix := sqlir.IndexDef{Name: name, Columns: cols, Truncated: len(cols) < len(k.Keys), Desc: descending(k.Keys)}
 		if n := len(cols); n < len(k.Keys) && k.Keys[n].Expr == nil && k.Keys[n].Length > 0 {
 			ix.Prefix = k.Keys[n].Column.Name.L // the part after the whole columns holds a prefix
 		}
