@@ -554,11 +554,24 @@ func (def *tableDef) addConstraint(kind *sqlir.Impl, table string, u sqlir.Uniqu
 
 // dropConstraint removes a unique constraint or index, or the primary key.
 // The rows keep the identity the primary key gave them.
+// dropPK drops the primary key. Its columns stay NOT NULL, as on the
+// servers, which only drop the key.
+func (def *tableDef) dropPK() {
+	if def.notNull == nil {
+		def.notNull = map[string]bool{}
+	}
+	for _, c := range def.pk {
+		def.notNull[c] = true
+	}
+	def.pk, def.pkName = nil, ""
+}
+
 // dropIndex drops the index named name: the primary key, a unique index or
 // another index, never a foreign key or a check of the same name.
 func (def *tableDef) dropIndex(name string) {
 	if def.pkName == name {
-		def.pk, def.pkName, def.pkDeferrable = nil, "", false
+		def.dropPK()
+		def.pkDeferrable = false
 	}
 	def.uniques = slices.DeleteFunc(def.uniques, func(u sqlir.UniqueDef) bool { return u.Name == name })
 	def.indexes = slices.DeleteFunc(def.indexes, func(ix sqlir.IndexDef) bool { return ix.Name == name })
@@ -580,7 +593,7 @@ func (def *tableDef) dropConstraint(name string) bool {
 		}
 	}
 	if def.pkName == name {
-		def.pk, def.pkName = nil, ""
+		def.dropPK()
 		return true
 	}
 	for i, u := range def.uniques {
@@ -1437,7 +1450,48 @@ func (db *DB) applySchema(st *sqlir.SchemaStmt, tx *Tx) error {
 			return err
 		}
 	}
+	if db.kind.InnoDB() {
+		for _, def := range db.defs {
+			def.sortKeys()
+		}
+	}
 	return nil
+}
+
+// sortKeys orders the unique indexes as MySQL does after each DDL
+// statement: those of NOT NULL parts before those with a part that may be
+// NULL, and among each, those of whole columns, then those with an
+// expression, then those with a prefix, each in the order it had. InnoDB
+// clusters a table without a primary key by the first one of NOT NULL
+// whole columns, so one that a later MODIFY makes NOT NULL stays behind the
+// ones that were before it; the duplicate checks go in this order too.
+func (def *tableDef) sortKeys() {
+	nullable := func(col string) bool { return !def.notNull[col] && !slices.Contains(def.pk, col) }
+	rank := func(u sqlir.UniqueDef) int {
+		null, expr, prefix := false, false, false
+		for _, e := range u.Elems {
+			if c, ok := e.(*sqlir.ColumnRef); ok {
+				null = null || nullable(c.Column)
+				continue
+			}
+			if f, ok := e.(*sqlir.FuncCall); ok && f.Name == "left" && len(f.Args) == 2 {
+				if c, ok := f.Args[0].(*sqlir.ColumnRef); ok {
+					null, prefix = null || nullable(c.Column), true
+					continue
+				}
+			}
+			// An expression is taken as NULL only through a column that
+			// may be NULL, as (a + 1) is over a NOT NULL a.
+			expr = true
+			walkNodes(e, func(n any) {
+				if c, ok := n.(*sqlir.ColumnRef); ok && nullable(c.Column) {
+					null = true
+				}
+			})
+		}
+		return boolInt(null)<<2 | boolInt(prefix)<<1 | boolInt(expr)
+	}
+	slices.SortStableFunc(def.uniques, func(a, b sqlir.UniqueDef) int { return cmp.Compare(rank(a), rank(b)) })
 }
 
 // noteDomain records the domain of the qualified name q, by its bare name.
