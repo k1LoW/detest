@@ -260,6 +260,21 @@ func (x *sqlExec) nextKeyLocks(table, alias string, where sqlir.Expr, mode lockM
 	if err := x.checkLocking(table, alias, where); err != nil {
 		return err
 	}
+	if stop != nil && stop.n > 0 && x.unscannedOrder(table, alias, where, stop) {
+		return x.unsupported("a locking read over several ranges with LIMIT and an ORDER BY the index scan may follow")
+	}
+	if stop != nil && stop.n > 0 && unlistedIn(table, alias, where) {
+		return x.unsupported("a locking read with LIMIT over an IN list of values not known before the scan")
+	}
+	if stop != nil && stop.n > 0 && x.truncatedSearch(table, alias, where) {
+		return x.unsupported("a locking read with LIMIT through an index with a prefix or an expression part")
+	}
+	if stop != nil && stop.n > 0 && x.unclusteredSearch(table, alias, where) {
+		return x.unsupported("a locking read with LIMIT of a table with no primary key, other than by the key InnoDB clusters its rows by")
+	}
+	if stop != nil && stop.n > 0 && x.memberSearch(table, alias, where, stop) {
+		return x.unsupported("a locking read with LIMIT through an index with an ENUM or SET part not fixed to one value")
+	}
 	tx.noteTableLock(table, mode)
 	if !gaps {
 		if secondary {
@@ -516,6 +531,298 @@ func (x *sqlExec) lockScanTo(table, alias string, where sqlir.Expr, mode lockMod
 	return done, err
 }
 
+// unscannedOrder reports a search of several ranges with an ORDER BY that
+// lockRangesTo does not read them in and that MySQL may not sort, reading
+// an index in that order and stopping at the LIMIT instead. Locking every
+// range, as MySQL does for an ORDER BY it sorts by, would then lock rows
+// MySQL leaves alone and may return another row. MySQL sorts by plain
+// columns of the table that no index orders its entries by. A key it may
+// drop as constant, such as a literal, an outer query's column or a column
+// a condition may fix, leaves the order to whichever index its optimizer
+// reads, as does an expression a functional index may serve or a key
+// repeated, so those are taken as served rather than modeled. So is any
+// order of a table with no primary key, whose rows InnoDB clusters by a
+// key detest does not end its indexes with.
+func (x *sqlExec) unscannedOrder(table, alias string, where sqlir.Expr, stop *scanStop) bool {
+	if len(stop.order) == 0 {
+		return false
+	}
+	sr := x.scanSearch(table, alias, where)
+	if len(sr.key) == 0 || len(sr.ranges) < 2 {
+		return false
+	}
+	// A unique point lookup of one value repeated reads its one record, as
+	// the lookup of the value alone does.
+	if sr.uniqueIndex && sr.eq == len(sr.cols) && len(distinctRanges(sr.ranges)) < 2 {
+		return false
+	}
+	if _, ok := x.scanRanges(table, alias, sr, stop); ok && len(stop.order) == 1 {
+		return false
+	}
+	def := x.tx.db.defs[table]
+	if def == nil || len(def.pk) == 0 {
+		return true
+	}
+	fixed := x.fixedColumns(table, alias, where)
+	seen := map[string]bool{}
+	for _, k := range stop.order {
+		c, ok := k.Expr.(*sqlir.ColumnRef)
+		if !ok || c.Table != "" && !qualifies(c.Table, table, alias) || fixed[c.Column] || seen[c.Column] {
+			return true
+		}
+		seen[c.Column] = true
+	}
+	return def.ordersBy(fixed, stop.order)
+}
+
+// fixedColumns is the columns of table that where may fix to one value for
+// the scan, which MySQL drops from an ORDER BY. MySQL finds them by rules
+// detest does not follow, such as an equality carried through another
+// column, a NOT it rewrites or BETWEEN of one value, so a column counts
+// unless each conjunct naming it is one MySQL was seen to sort past: a
+// comparison, an inequality or an IN list of several values, with something
+// that reads no column of the table, and IS NOT NULL. Those still count when
+// together they allow one value, as BETWEEN arrives here as the two
+// comparisons, although MySQL sorts past them written out.
+func (x *sqlExec) fixedColumns(table, alias string, where sqlir.Expr) map[string]bool {
+	own := func(c *sqlir.ColumnRef) bool { return c.Table == "" || qualifies(c.Table, table, alias) }
+	readsOwn := func(e sqlir.Expr) bool { return slices.ContainsFunc(sqlir.BlockColumnRefs(e), own) }
+	column := func(e sqlir.Expr) *sqlir.ColumnRef {
+		if c, ok := e.(*sqlir.ColumnRef); ok && own(c) {
+			return c
+		}
+		return nil
+	}
+	sorted := func(e sqlir.Expr) *sqlir.ColumnRef {
+		switch e := e.(type) {
+		case *sqlir.BinaryExpr:
+			if !slices.Contains([]string{"<", "<=", ">", ">=", "<>", "!="}, e.Op) {
+				return nil
+			}
+			if c := column(e.L); c != nil && !readsOwn(e.R) {
+				return c
+			}
+			if c := column(e.R); c != nil && !readsOwn(e.L) {
+				return c
+			}
+		case *sqlir.InExpr:
+			if c := column(e.X); c != nil && e.Sub == nil && (e.Not || len(e.List) > 1) && !slices.ContainsFunc(e.List, readsOwn) {
+				return c
+			}
+		case *sqlir.IsNull:
+			if c := column(e.X); c != nil && e.Not {
+				return c
+			}
+		}
+		return nil
+	}
+	fixed := map[string]bool{}
+	conjuncts := splitAnd(where)
+	ranged := map[string]bool{}
+	for _, e := range conjuncts {
+		if c := sorted(e); c != nil {
+			ranged[c.Column] = true
+			continue
+		}
+		for _, c := range sqlir.BlockColumnRefs(e) {
+			if own(c) {
+				fixed[c.Column] = true
+			}
+		}
+	}
+	unsigned := func(col string) bool {
+		def := x.tx.db.defs[table]
+		return def != nil && strings.HasPrefix(def.types[col], "uint")
+	}
+	for col := range ranged {
+		rs, ok := x.columnRanges(col, alias, table, conjuncts)
+		if !ok {
+			continue
+		}
+		if len(distinctRanges(rs)) == 1 && rs[0].point() {
+			fixed[col] = true
+		}
+		// MySQL folds an upper bound of 0 on an unsigned column into an
+		// equality, although it sorts past n < 1.
+		if unsigned(col) && slices.ContainsFunc(rs, func(r valRange) bool {
+			if !r.hasHi {
+				return false
+			}
+			c, ok := boundCompare(r.hi, int64(0))
+			return ok && c <= 0
+		}) {
+			fixed[col] = true
+		}
+	}
+	return fixed
+}
+
+// unlistedIn reports an IN on a column of table whose values are not known
+// before the scan, a subquery or an expression of columns, which
+// searchRange does not read as ranges, so that a scan detest takes for the
+// whole primary key is ranges of an index on MySQL.
+func unlistedIn(table, alias string, where sqlir.Expr) bool {
+	return slices.ContainsFunc(splitAnd(where), func(e sqlir.Expr) bool {
+		in, ok := e.(*sqlir.InExpr)
+		if !ok || in.Not {
+			return false
+		}
+		if c, ok := in.X.(*sqlir.ColumnRef); !ok || c.Table != "" && !qualifies(c.Table, table, alias) {
+			return false
+		}
+		return in.Sub != nil || slices.ContainsFunc(in.List, func(v sqlir.Expr) bool {
+			return len(sqlir.ColumnRefs(v)) > 0 || len(sqlir.Selects(v)) > 0
+		})
+	})
+}
+
+// truncatedSearch reports a search of an index with a part after its whole
+// columns, a prefix or an expression, whose entries follow that part before
+// the primary key, an order detest's walk of the index does not take.
+func (x *sqlExec) truncatedSearch(table, alias string, where sqlir.Expr) bool {
+	def := x.tx.db.defs[table]
+	if def == nil {
+		return false
+	}
+	sr := x.scanSearch(table, alias, where)
+	if sr.def != nil {
+		return slices.ContainsFunc(sr.def.Elems, func(e sqlir.Expr) bool { _, ok := e.(*sqlir.ColumnRef); return !ok })
+	}
+	if slices.ContainsFunc(def.indexes, func(ix sqlir.IndexDef) bool { return ix.Truncated && plainIndex(ix) == sr.index }) {
+		return true
+	}
+	// searchRange takes no index that an expression leads, which MySQL
+	// searches by a condition on the same expression. detest keeps no
+	// expression of a plain index to match it with, so any condition on an
+	// expression of the table's columns is taken as one.
+	led := slices.ContainsFunc(def.indexes, func(ix sqlir.IndexDef) bool { return len(ix.Columns) == 0 && ix.Prefix == "" }) ||
+		slices.ContainsFunc(def.uniques, func(u sqlir.UniqueDef) bool {
+			if len(u.Elems) == 0 {
+				return false
+			}
+			_, ok := u.Elems[0].(*sqlir.ColumnRef)
+			return !ok
+		})
+	readsOwn := func(e sqlir.Expr) bool {
+		return slices.ContainsFunc(sqlir.BlockColumnRefs(e), func(c *sqlir.ColumnRef) bool { return c.Table == "" || qualifies(c.Table, table, alias) })
+	}
+	searched := func(side, other sqlir.Expr) bool {
+		_, plain := side.(*sqlir.ColumnRef)
+		return !plain && readsOwn(side) && (other == nil || !readsOwn(other))
+	}
+	return led && slices.ContainsFunc(splitAnd(where), func(e sqlir.Expr) bool {
+		switch e := e.(type) {
+		case *sqlir.BinaryExpr:
+			if !slices.Contains([]string{"=", "<=>", "<", "<=", ">", ">=", "<>", "!="}, e.Op) {
+				return false
+			}
+			return searched(e.L, e.R) || searched(e.R, e.L)
+		case *sqlir.InExpr:
+			return searched(e.X, nil) && !slices.ContainsFunc(e.List, readsOwn)
+		}
+		return false
+	})
+}
+
+// unclusteredSearch reports a search of a table with no primary key that is
+// neither a unique point lookup nor a search of the key InnoDB clusters the
+// rows by. InnoDB ends each entry of a secondary index with that key, or a
+// hidden row id, and scans the whole table in its order, neither of which
+// orders the rows as detest's walk does.
+func (x *sqlExec) unclusteredSearch(table, alias string, where sqlir.Expr) bool {
+	def := x.tx.db.defs[table]
+	if def == nil || len(def.pk) > 0 {
+		return false
+	}
+	sr := x.scanSearch(table, alias, where)
+	if sr.unique && len(distinctRanges(sr.ranges)) < 2 {
+		return false
+	}
+	return sr.def == nil || !x.clustered(table, sr)
+}
+
+// memberSearch reports a search through an index with an ENUM or a SET
+// part that the search does not fix to one value, with no ORDER BY or one
+// naming such a column. InnoDB orders those entries by the members'
+// positions, which detest's walk of the index, by value, does not follow,
+// and locking the whole range instead would lock rows the scan stops
+// before. An ORDER BY of other columns is sorted, and locks it all.
+func (x *sqlExec) memberSearch(table, alias string, where sqlir.Expr, stop *scanStop) bool {
+	def := x.tx.db.defs[table]
+	if def == nil {
+		return false
+	}
+	member := func(c string) bool { t := def.types[c]; return t == "enum" || t == "set" }
+	if len(stop.order) > 0 && !slices.ContainsFunc(stop.order, func(k sqlir.OrderKey) bool {
+		c, ok := k.Expr.(*sqlir.ColumnRef)
+		return ok && member(c.Column)
+	}) {
+		return false
+	}
+	sr := x.scanSearch(table, alias, where)
+	if len(sr.key) == 0 {
+		return false
+	}
+	if slices.ContainsFunc(sr.cols[min(sr.eq, len(sr.cols)):], member) {
+		return true
+	}
+	return len(distinctRanges(sr.ranges)) > 1 && slices.ContainsFunc(sr.cols, member)
+}
+
+// ordersBy reports whether an index of def holds its entries in the order of
+// keys, plain columns, once the columns fixed are passed over: each key in
+// turn, all ascending or all descending, the primary key ending every
+// secondary index. An index with a descending part may serve either
+// direction of any key, as detest does not track which part it is.
+func (def *tableDef) ordersBy(fixed map[string]bool, keys []sqlir.OrderKey) bool {
+	serves := func(cols []string, desc bool) bool {
+		i := 0
+		for _, col := range cols {
+			if i == len(keys) {
+				break
+			}
+			if c, _ := keys[i].Expr.(*sqlir.ColumnRef); c != nil && c.Column == col {
+				if !desc && keys[i].Desc != keys[0].Desc {
+					return false
+				}
+				i++
+			} else if !fixed[col] {
+				break
+			}
+		}
+		return i == len(keys)
+	}
+	if len(def.pk) > 0 && serves(def.pk, false) {
+		return true
+	}
+	for _, ix := range def.indexes {
+		cols := ix.Columns
+		if !ix.Truncated {
+			cols = append(slices.Clone(cols), def.pk...)
+		}
+		if serves(cols, ix.Desc) {
+			return true
+		}
+	}
+	for _, u := range def.uniques {
+		var cols []string
+		for _, e := range u.Elems {
+			c, ok := e.(*sqlir.ColumnRef)
+			if !ok {
+				break
+			}
+			cols = append(cols, c.Column)
+		}
+		if len(cols) == len(u.Elems) {
+			cols = append(cols, def.pk...)
+		}
+		if serves(cols, false) {
+			return true
+		}
+	}
+	return false
+}
+
 // lockRangesTo takes the locks of a search of several ranges, an IN list,
 // that stops after stop.n matching rows. InnoDB reads the ranges one after
 // another in the order of their keys, the reverse for a descending ORDER BY,
@@ -630,7 +937,7 @@ func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop
 	}
 	// The ORDER BY is taken by the one column the keys differ in, which
 	// orders the ranges as their keys do; a list of one value repeated has
-	// none, and MySQL sorts its rows instead of stopping the scan.
+	// none, and unscannedOrder refuses it where an index serves the order.
 	c, ok := stop.order[0].Expr.(*sqlir.ColumnRef)
 	if len(stop.order) > 1 || !ok || len(ranges) < 2 || sr.eq != len(sr.cols) || c.Table != "" && !qualifies(c.Table, table, alias) {
 		return nil, false

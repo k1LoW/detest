@@ -920,6 +920,28 @@ func ordersByAlias(sel *sqlir.SelectStmt) bool {
 	return false
 }
 
+// ordersByOwnColumnAlias reports whether ORDER BY names a select alias of a
+// column of table, which MySQL may follow an index of. An alias of an
+// expression or of an outer query's column is sorted by or is constant.
+func ordersByOwnColumnAlias(sel *sqlir.SelectStmt, table, alias string) bool {
+	if !ordersByAlias(sel) {
+		return false
+	}
+	for _, k := range sel.OrderBy {
+		c, ok := k.Expr.(*sqlir.ColumnRef)
+		if !ok || c.Table != "" {
+			continue
+		}
+		for _, t := range sel.Targets {
+			r, ok := t.Expr.(*sqlir.ColumnRef)
+			if ok && strings.EqualFold(t.Alias, c.Column) && (r.Table == "" || qualifies(r.Table, table, alias)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // readsOwnItem reports whether r is qualified with an item of sel's FROM.
 func readsOwnItem(sel *sqlir.SelectStmt, r *sqlir.ColumnRef) bool {
 	if r.Table == "" {
@@ -1384,6 +1406,18 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 	}
 	if !slices.Contains(plan.targets, alias) {
 		return nil, nil // FOR UPDATE OF names other tables
+	}
+	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(x.scanSearch(table, alias, sel.Where).ranges) > 1) {
+		// MySQL may follow an index in the order the alias names, or in
+		// none for an alias of a constant, and stop at the LIMIT, where
+		// detest, not resolving the alias, locks the whole search.
+		return nil, x.unsupported("a locking read with LIMIT ordered by a select alias")
+	}
+	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (sel.Distinct || len(sel.GroupBy) > 0 || len(windowsOf(sel)) > 0) {
+		// MySQL may read the groups in the order of an index and stop at
+		// the group the LIMIT fills, or stop a window that needs no more
+		// rows, where detest locks the whole search.
+		return nil, x.unsupported("a locking read with LIMIT and DISTINCT, GROUP BY or a window function")
 	}
 	var stop *scanStop
 	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 && !ordersByAlias(sel) {

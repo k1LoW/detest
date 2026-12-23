@@ -368,6 +368,9 @@ type IndexDef struct {
 	// Prefix is the column whose first characters the part after Columns
 	// holds, as name(3) does.
 	Prefix string
+	// Truncated is an index with a part after Columns, a prefix or an
+	// expression, which orders its entries before the primary key does.
+	Truncated bool
 	// Desc is an index with a descending part, which orders its keys
 	// otherwise than detest's gap locks do.
 	Desc bool

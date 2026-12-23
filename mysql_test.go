@@ -6066,3 +6066,132 @@ func TestColumnNamesOfViewsMySQL(t *testing.T) {
 		}
 	}
 }
+
+// MySQL may read the ranges of an IN list in an ORDER BY of the index's
+// columns that detest does not read them in, and stop at the LIMIT, so such
+// a locking read is refused rather than locking every range.
+func TestMySQLLockingReadOverRangesInAnOrderNotScanned(t *testing.T) {
+	s := newSim(t)
+	db, _ := s.DB("app", mysqlBin())
+	mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, KEY kab (a, b))")
+	mustExec(t, db, "CREATE TABLE u (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, w INT NOT NULL, KEY (a), KEY (w))")
+	mustExec(t, db, "INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 2, 10, 3), (4, 3, 10, 4), (5, 3, 20, 5), (6, 4, 10, 6)")
+	mustExec(t, db, "INSERT INTO u VALUES (1, 10, 1, 1), (2, 5, 2, 2), (3, 10, 3, 3), (4, 5, 4, 4), (5, 20, 5, 5)")
+	mustExec(t, db, "CREATE TABLE m (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, w INT NOT NULL, x INT NOT NULL, KEY (a), KEY kwx (w, x DESC))")
+	mustExec(t, db, "CREATE TABLE nb (id INT PRIMARY KEY, a INT NOT NULL, b INT NULL, v INT NOT NULL, KEY kab (a, b))")
+	mustExec(t, db, "CREATE TABLE n (k INT NOT NULL, a INT NOT NULL, v INT NOT NULL, UNIQUE KEY (k), KEY (a))")
+	mustExec(t, db, "CREATE TABLE p (id INT PRIMARY KEY, a INT NOT NULL, s VARCHAR(20) NOT NULL, v INT NOT NULL, KEY kas (a, s(3)))")
+	mustExec(t, db, "CREATE TABLE e (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, KEY kae (a, (0 - b)))")
+	mustExec(t, db, "CREATE TABLE pu (id INT PRIMARY KEY, a INT NOT NULL, s VARCHAR(20) NOT NULL, UNIQUE KEY kas (a, s(3)))")
+	mustExec(t, db, "CREATE TABLE q (id INT PRIMARY KEY, a INT NOT NULL, n INT UNSIGNED NOT NULL, v INT NOT NULL, KEY kan (a, n))")
+	mustExec(t, db, "CREATE TABLE en (id INT PRIMARY KEY, a INT NOT NULL, s ENUM('z', 'y', 'x') NOT NULL, v INT NOT NULL, KEY (s), KEY kas (a, s))")
+	mustExec(t, db, "CREATE TABLE f (id INT PRIMARY KEY, b INT NOT NULL, v INT NOT NULL, KEY kf ((b + 0)))")
+	for _, iso := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelReadCommitted} {
+		testUnscannedOrder(t, db, iso)
+	}
+}
+
+func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
+	t.Helper()
+	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: iso})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a, b LIMIT 1 FOR UPDATE",
+		"SELECT v FROM u WHERE a IN (5, 10) ORDER BY a DESC, id DESC LIMIT 1 FOR UPDATE",
+		"UPDATE u SET v = 0 WHERE a IN (5, 10) ORDER BY a, id LIMIT 1",
+		"DELETE FROM u WHERE a IN (5, 10) ORDER BY a DESC, id DESC LIMIT 1",
+		"SELECT v FROM u WHERE a IN (5, 10) ORDER BY id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM u WHERE a IN (5, 10) ORDER BY w LIMIT 1 FOR UPDATE",
+		"SELECT a AS x, v FROM t WHERE a IN (1, 3) ORDER BY x DESC LIMIT 1 FOR UPDATE",
+		"SELECT 1 AS x, v FROM t WHERE a IN (1, 3) ORDER BY x LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 1) ORDER BY a LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY NULL LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY 'x', a DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v * 2 LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND v = 1 ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b = ? ORDER BY b DESC, a LIMIT 1 FOR UPDATE",
+		"SELECT v FROM m WHERE a IN (5, 10) ORDER BY w, x DESC LIMIT 1 FOR UPDATE",
+		"SELECT (SELECT t.v FROM t WHERE t.a IN (1, 3) ORDER BY u.id LIMIT 1 FOR UPDATE) FROM u WHERE id = 1",
+		"SELECT v FROM t WHERE a IN (1, 3) AND v = -1 ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND v IN (1) ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN ((SELECT a FROM u WHERE id = 2), (SELECT a FROM u WHERE id = 1)) ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT DISTINCT a FROM t WHERE a IN (1, 3) ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT a, COUNT(*) FROM t WHERE a IN (1, 3) GROUP BY a LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE a IN (1, 3) AND b = 10 AND v = b ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE a IN (1, 3) AND v = 10 AND b = v ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b BETWEEN 10 AND 10 ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND NOT (b <> 10) ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM nb WHERE a IN (1, 3) AND b IS NULL ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM u WHERE a IN (5, 10) ORDER BY a, a LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a DESC, a LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE a IN (5, 10) ORDER BY a, k LIMIT 1 FOR UPDATE",
+		"SELECT v, ROW_NUMBER() OVER () FROM t WHERE a IN (1, 3) ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT id, ROW_NUMBER() OVER () FROM t WHERE a IN (1, 3) LIMIT 1 FOR UPDATE",
+		"SELECT id FROM p WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
+		"SELECT id FROM p WHERE a = 1 LIMIT 1 FOR UPDATE",
+		"SELECT id FROM e WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE a IN ((SELECT a FROM u WHERE id = 1), (SELECT a FROM u WHERE id = 2)) LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE a IN (SELECT a FROM u) LIMIT 1 FOR UPDATE",
+		"SELECT id FROM pu WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE a IN (5, 10) LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE a IN (5, 10) ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE a = 5 LIMIT 1 FOR UPDATE",
+		"UPDATE n SET v = 0 WHERE a = 5 LIMIT 1",
+		"SELECT k FROM n WHERE v > 0 LIMIT 1 FOR UPDATE",
+		"SELECT v FROM q WHERE a IN (1, 3) AND n <= 0 ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM q WHERE a IN (1, 3) AND 0 >= n ORDER BY a DESC, id DESC LIMIT 1 FOR UPDATE",
+		"SELECT id FROM en WHERE s IN ('x', 'z') LIMIT 1 FOR UPDATE",
+		"UPDATE en SET v = 0 WHERE s IN ('x', 'z') LIMIT 1",
+		"SELECT id FROM en WHERE a = 1 LIMIT 1 FOR UPDATE",
+		"SELECT id FROM en WHERE s >= 'y' LIMIT 1 FOR UPDATE",
+		"SELECT id FROM en WHERE a = 1 ORDER BY s DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM f WHERE b + 0 IN (10, 20) LIMIT 1 FOR UPDATE",
+		"SELECT v FROM f WHERE b + 0 = 10 LIMIT 1 FOR UPDATE",
+	} {
+		if _, err := tx.Exec(q, 10); !errors.As(err, new(*ErrUnsupportedSQL)) {
+			t.Errorf("%s: %s: %v, want unsupported", iso, q, err)
+		}
+	}
+	for _, q := range []string{
+		"SELECT v FROM u WHERE a IN (5, 10) ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a, b DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY b LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a, v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b = 10 ORDER BY a DESC LIMIT 1 FOR UPDATE",
+		"SELECT a AS x, v FROM t WHERE a IN (1, 3) ORDER BY x DESC FOR UPDATE",
+		"SELECT DISTINCT a FROM t WHERE a IN (1, 3) FOR UPDATE",
+		"SELECT COUNT(*) FROM t WHERE a IN (1, 3) LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (-1, 3) ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1 + 2, 1) ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE id = 4 AND v IN (-4, 4) ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE id IN (5, 5) ORDER BY id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND v <= 4 ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b >= 10 ORDER BY b LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b > 9 AND b < 11 ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b IN (10, 20) ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) AND b <> 10 ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE k = 5 LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE k IN (5, 10) ORDER BY k DESC LIMIT 1 FOR UPDATE",
+		"SELECT v FROM n WHERE a = 5 FOR UPDATE",
+		"SELECT v FROM q WHERE a IN (1, 3) AND n < 1 ORDER BY a, id LIMIT 1 FOR UPDATE",
+		"SELECT id FROM en WHERE s IN ('x', 'z') ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT id FROM en WHERE s = 'x' LIMIT 1 FOR UPDATE",
+		"SELECT id FROM en WHERE s IN ('x', 'z') FOR UPDATE",
+		"SELECT id FROM en WHERE a = 1 ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT v FROM f WHERE b IN (10, 20) LIMIT 1 FOR UPDATE",
+		"SELECT v FROM f WHERE b = 10 OR b = 20 LIMIT 1 FOR UPDATE",
+		"SELECT v FROM f WHERE b = v + 1 LIMIT 1 FOR UPDATE",
+		"SELECT v FROM q WHERE a IN (1, 3) AND n >= 1 ORDER BY a, id LIMIT 1 FOR UPDATE",
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			t.Errorf("%s: %s: %v", iso, q, err)
+		}
+	}
+}
