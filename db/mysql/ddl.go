@@ -298,7 +298,7 @@ func (c *conv) constraint(ch *sqlir.SchemaChange, k *ast.Constraint) error {
 		}
 		ch.Constraints = append(ch.Constraints, sqlir.UniqueDef{Name: name, Elems: elems})
 	case ast.ConstraintKey, ast.ConstraintIndex:
-		_, cols, first, err := c.keyColumns(k.Keys)
+		elems, cols, first, err := c.keyColumns(k.Keys)
 		if err != nil {
 			return err
 		}
@@ -309,6 +309,11 @@ func (c *conv) constraint(ch *sqlir.SchemaChange, k *ast.Constraint) error {
 		ix := sqlir.IndexDef{Name: name, Columns: cols, Truncated: len(cols) < len(k.Keys), Desc: descending(k.Keys)}
 		if n := len(cols); n < len(k.Keys) && k.Keys[n].Expr == nil && k.Keys[n].Length > 0 {
 			ix.Prefix = k.Keys[n].Column.Name.L // the part after the whole columns holds a prefix
+		}
+		for i, key := range k.Keys {
+			if key.Expr != nil {
+				ix.Exprs = append(ix.Exprs, elems[i])
+			}
 		}
 		ch.Indexes = append(ch.Indexes, ix)
 	case ast.ConstraintForeignKey:

@@ -1214,6 +1214,46 @@ var cases = []difftest.Case{
 		},
 	},
 	{
+		// Repeatable Read refuses a search by a row constructor on an
+		// index's leading column, or by an expression an index holds, which
+		// MySQL reads as ranges of the index. A row constructor on columns
+		// no index leads, and an expression no index holds beside a search
+		// of another index, lock what MySQL locks, as does a row constructor
+		// at Read Committed, which takes no gaps.
+		Name: "a locking search by a row constructor or an expression no index reads locks what MySQL locks",
+		Schema: []string{
+			`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, KEY kab (a, b))`,
+			`CREATE TABLE w (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, UNIQUE KEY (a, b))`,
+			`CREATE TABLE fu (id INT PRIMARY KEY, email VARCHAR(50) NOT NULL, org INT NOT NULL, deleted INT, n INT NOT NULL, UNIQUE KEY ((LOWER(email))), KEY (org)) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+		},
+		Seed: []string{
+			`INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 2, 10, 3), (4, 3, 10, 4), (5, 3, 20, 5), (6, 4, 10, 6)`,
+			`INSERT INTO w VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 2, 10, 3), (4, 3, 10, 4), (5, 3, 20, 5), (6, 4, 10, 6)`,
+			`INSERT INTO fu VALUES (1, 'a@example.com', 1, NULL, 0), (2, 'b@example.com', 2, NULL, 0), (3, 'c@example.com', 1, 1, 0)`,
+		},
+		Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE (b, v) IN ((10, 1), (20, 5)) FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = v WHERE id = 6`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, rr),
+			difftest.S(0, `UPDATE fu SET n = 1 WHERE org = 1 AND COALESCE(deleted, 0) = 0`),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE fu SET n = n WHERE id = 2`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, rc),
+			difftest.Q(0, `SELECT v FROM w WHERE (a, b) IN ((1, 10), (3, 20)) FOR UPDATE`),
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE w SET v = v WHERE id = 2`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
 		// On a plain index each value is a range, read to the record past
 		// it, whose gap alone is locked, before the next value.
 		Name:   "a LIMIT stops an IN list on a plain index in the value it fills",

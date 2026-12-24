@@ -371,6 +371,9 @@ type IndexDef struct {
 	// Truncated is an index with a part after Columns, a prefix or an
 	// expression, which orders its entries before the primary key does.
 	Truncated bool
+	// Exprs is the index's parts that are expressions, such as (b + 0),
+	// which MySQL searches by a condition on the same expression.
+	Exprs []Expr
 	// Desc is an index with a descending part, which orders its keys
 	// otherwise than detest's gap locks do.
 	Desc bool
