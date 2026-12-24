@@ -6195,3 +6195,62 @@ func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 		}
 	}
 }
+
+func TestMySQLLockingSearchByARowConstructorOrAnIndexedExpression(t *testing.T) {
+	s := newSim(t)
+	db, _ := s.DB("app", mysqlBin())
+	mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, KEY kab (a, b))")
+	mustExec(t, db, "CREATE TABLE w (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, UNIQUE KEY (a, b))")
+	mustExec(t, db, "CREATE TABLE f (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, KEY kf ((b + 0)), KEY kaf (a, (v * 2)))")
+	mustExec(t, db, "CREATE TABLE fl (id INT PRIMARY KEY, code VARCHAR(20) NOT NULL, v INT NOT NULL, UNIQUE KEY ((LEFT(code, 2))))")
+	mustExec(t, db, "CREATE TABLE fu (id INT PRIMARY KEY, email VARCHAR(50) NOT NULL, name VARCHAR(20) NOT NULL, org INT NOT NULL, deleted INT, n INT NOT NULL, UNIQUE KEY ((LOWER(email))), KEY (org))")
+	mustExec(t, db, "CREATE TABLE pe (id INT PRIMARY KEY, email VARCHAR(255) NOT NULL, name VARCHAR(20) NOT NULL, n INT NOT NULL, UNIQUE KEY (email(191)))")
+	mustExec(t, db, "INSERT INTO t VALUES (1, 1, 10, 1), (2, 1, 20, 2), (3, 2, 10, 3), (4, 3, 10, 4), (5, 3, 20, 5), (6, 4, 10, 6)")
+	refused := []string{
+		"SELECT id FROM w WHERE (a, b) IN ((1, 10), (3, 20)) FOR UPDATE",
+		"SELECT id FROM t WHERE (a, b) IN ((1, 10), (3, 20)) FOR UPDATE",
+		"UPDATE t SET v = 0 WHERE (a, b) = (1, 10)",
+		"SELECT id FROM t WHERE id IN (1, 4) AND (a, b) IN ((1, 10), (3, 10)) FOR UPDATE",
+		"SELECT v FROM f WHERE b + 0 IN (10, 20) FOR UPDATE",
+		"SELECT v FROM f AS x WHERE x.b + 0 = 10 FOR UPDATE",
+		"SELECT v FROM f WHERE b + 0 IS NULL FOR UPDATE",
+		"SELECT v FROM f WHERE NOT (b + 0 <> 10) FOR UPDATE",
+		"SELECT v FROM f WHERE a = 1 AND v * 2 = 4 FOR UPDATE",
+		"UPDATE fl SET v = 0 WHERE LEFT(code, 2) = 'aa'",
+		"DELETE FROM fu WHERE LOWER(email) = 'a@example.com'",
+	}
+	accepted := []string{
+		"SELECT id FROM t WHERE (b, v) IN ((10, 1), (20, 2)) FOR UPDATE",
+		"SELECT id FROM t WHERE id = 4 AND (a, b) = (3, 10) FOR UPDATE",
+		"UPDATE fu SET n = 1 WHERE org = 1 AND COALESCE(deleted, 0) = 0",
+		"UPDATE fu SET n = 1 WHERE LOWER(name) = 'a'",
+		"UPDATE pe SET n = 1 WHERE LOWER(name) = 'a'",
+		"SELECT v FROM f WHERE b = 10 FOR UPDATE",
+	}
+	for _, iso := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelSerializable, sql.LevelReadCommitted} {
+		tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: iso})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range refused {
+			_, err := tx.Exec(q)
+			if got, want := errors.As(err, new(*ErrUnsupportedSQL)), iso != sql.LevelReadCommitted; got != want {
+				t.Errorf("%s: %s: %v, want unsupported %v", iso, q, err, want)
+			}
+		}
+		for _, q := range accepted {
+			if _, err := tx.Exec(q); err != nil {
+				t.Errorf("%s: %s: %v", iso, q, err)
+			}
+		}
+		for _, q := range []string{
+			"SELECT id FROM w WHERE (a, b) IN ((1, 10), (3, 20)) LIMIT 1 FOR UPDATE",
+			"UPDATE fl SET v = 0 WHERE LEFT(code, 2) IN ('zz', 'ab') LIMIT 1",
+		} {
+			if _, err := tx.Exec(q); !errors.As(err, new(*ErrUnsupportedSQL)) {
+				t.Errorf("%s: %s: %v, want unsupported", iso, q, err)
+			}
+		}
+		_ = tx.Rollback()
+	}
+}

@@ -263,6 +263,12 @@ func (x *sqlExec) nextKeyLocks(table, alias string, where sqlir.Expr, mode lockM
 	if stop != nil && stop.n > 0 && x.unscannedOrder(table, alias, where, stop) {
 		return x.unsupported("a locking read over several ranges with LIMIT and an ORDER BY the index scan may follow")
 	}
+	if gaps && x.unreadOnIndex(table, alias, where) {
+		return x.unsupported("a locking search by a row constructor or an expression an index holds")
+	}
+	if stop != nil && stop.n > 0 && x.unreadOnIndex(table, alias, where) {
+		return x.unsupported("a locking read with LIMIT by a row constructor or an expression an index holds")
+	}
 	if stop != nil && stop.n > 0 && unlistedIn(table, alias, where) {
 		return x.unsupported("a locking read with LIMIT over an IN list of values not known before the scan")
 	}
@@ -676,6 +682,80 @@ func unlistedIn(table, alias string, where sqlir.Expr) bool {
 	})
 }
 
+// unreadOnIndex reports a search that searchRange does not read as ranges
+// but MySQL does: a row constructor holding the leading column of an index,
+// which MySQL reads as keys of the index, or an expression an index holds,
+// which it searches the index by. detest takes either for a scan of the
+// whole primary key and locks every row and gap. A unique point lookup
+// beside it reads its one record either way.
+func (x *sqlExec) unreadOnIndex(table, alias string, where sqlir.Expr) bool {
+	def := x.tx.db.defs[table]
+	if def == nil || where == nil {
+		return false
+	}
+	if sr := x.searchRange(table, alias, where); sr.unique && len(distinctRanges(sr.ranges)) < 2 {
+		return false
+	}
+	if x.expressionSearch(table, alias, where) {
+		return true
+	}
+	leading := def.leadingColumns()
+	row := func(e sqlir.Expr) bool {
+		r, ok := e.(*sqlir.RowExpr)
+		return ok && slices.ContainsFunc(r.Items, func(i sqlir.Expr) bool {
+			c, ok := i.(*sqlir.ColumnRef)
+			return ok && leading[c.Column] && (c.Table == "" || qualifies(c.Table, table, alias))
+		})
+	}
+	return slices.ContainsFunc(splitAnd(where), func(e sqlir.Expr) bool {
+		switch e := e.(type) {
+		case *sqlir.BinaryExpr:
+			return slices.Contains([]string{"=", "<=>", "<", "<=", ">", ">=", "<>", "!="}, e.Op) && (row(e.L) || row(e.R))
+		case *sqlir.InExpr:
+			return !e.Not && row(e.X)
+		}
+		return false
+	})
+}
+
+// expressionSearch reports a WHERE holding an expression that an index of
+// table holds as a part, such as b + 0 for KEY ((b + 0)). searchRange takes
+// no such part, which MySQL searches by a condition on the expression. A
+// prefix of a unique key is kept as LEFT(col, n), as a functional part on
+// LEFT is, so a condition on that LEFT is taken as one too.
+func (x *sqlExec) expressionSearch(table, alias string, where sqlir.Expr) bool {
+	def := x.tx.db.defs[table]
+	if def == nil || where == nil {
+		return false
+	}
+	var parts []sqlir.Expr
+	for _, ix := range def.indexes {
+		parts = append(parts, ix.Exprs...)
+	}
+	for _, u := range def.uniques {
+		for _, e := range u.Elems {
+			if _, ok := e.(*sqlir.ColumnRef); !ok {
+				parts = append(parts, e)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(sqlir.Exprs(where), func(e sqlir.Expr) bool {
+		if _, ok := e.(*sqlir.ColumnRef); ok {
+			return false
+		}
+		own := sqlir.CloneExpr(e)
+		for _, c := range sqlir.ColumnRefs(own) {
+			if c.Table != "" && qualifies(c.Table, table, alias) {
+				c.Table = ""
+			}
+		}
+		return slices.ContainsFunc(parts, func(p sqlir.Expr) bool { return reflect.DeepEqual(own, p) })
+	})
+}
+
 // truncatedSearch reports a search of an index with a part after its whole
 // columns, a prefix or an expression, whose entries follow that part before
 // the primary key, an order detest's walk of the index does not take.
@@ -691,37 +771,7 @@ func (x *sqlExec) truncatedSearch(table, alias string, where sqlir.Expr) bool {
 	if slices.ContainsFunc(def.indexes, func(ix sqlir.IndexDef) bool { return ix.Truncated && plainIndex(ix) == sr.index }) {
 		return true
 	}
-	// searchRange takes no index that an expression leads, which MySQL
-	// searches by a condition on the same expression. detest keeps no
-	// expression of a plain index to match it with, so any condition on an
-	// expression of the table's columns is taken as one.
-	led := slices.ContainsFunc(def.indexes, func(ix sqlir.IndexDef) bool { return len(ix.Columns) == 0 && ix.Prefix == "" }) ||
-		slices.ContainsFunc(def.uniques, func(u sqlir.UniqueDef) bool {
-			if len(u.Elems) == 0 {
-				return false
-			}
-			_, ok := u.Elems[0].(*sqlir.ColumnRef)
-			return !ok
-		})
-	readsOwn := func(e sqlir.Expr) bool {
-		return slices.ContainsFunc(sqlir.BlockColumnRefs(e), func(c *sqlir.ColumnRef) bool { return c.Table == "" || qualifies(c.Table, table, alias) })
-	}
-	searched := func(side, other sqlir.Expr) bool {
-		_, plain := side.(*sqlir.ColumnRef)
-		return !plain && readsOwn(side) && (other == nil || !readsOwn(other))
-	}
-	return led && slices.ContainsFunc(splitAnd(where), func(e sqlir.Expr) bool {
-		switch e := e.(type) {
-		case *sqlir.BinaryExpr:
-			if !slices.Contains([]string{"=", "<=>", "<", "<=", ">", ">=", "<>", "!="}, e.Op) {
-				return false
-			}
-			return searched(e.L, e.R) || searched(e.R, e.L)
-		case *sqlir.InExpr:
-			return searched(e.X, nil) && !slices.ContainsFunc(e.List, readsOwn)
-		}
-		return false
-	})
+	return x.expressionSearch(table, alias, where)
 }
 
 // unclusteredSearch reports a search of a table with no primary key that is
@@ -1673,6 +1723,25 @@ func (x *sqlExec) prefixSearch(table, alias string, where sqlir.Expr) error {
 	return nil
 }
 
+// leadingColumns is the columns that lead an index of def.
+func (def *tableDef) leadingColumns() map[string]bool {
+	leading := map[string]bool{}
+	if len(def.pk) > 0 {
+		leading[def.pk[0]] = true
+	}
+	for _, u := range def.uniques {
+		if c, ok := u.Elems[0].(*sqlir.ColumnRef); ok {
+			leading[c.Column] = true
+		}
+	}
+	for _, ix := range def.indexes {
+		if len(ix.Columns) > 0 {
+			leading[ix.Columns[0]] = true
+		}
+	}
+	return leading
+}
+
 // likePrefix is the literal start of a LIKE pattern, before its first
 // wildcard, with backslash escapes undone, and whether it has a wildcard.
 func likePrefix(p string) (string, bool) {
@@ -1718,20 +1787,7 @@ func (x *sqlExec) unequalOnIndex(table, alias string, where sqlir.Expr) bool {
 	if def == nil || where == nil {
 		return false
 	}
-	leading := map[string]bool{}
-	if len(def.pk) > 0 {
-		leading[def.pk[0]] = true
-	}
-	for _, u := range def.uniques {
-		if c, ok := u.Elems[0].(*sqlir.ColumnRef); ok {
-			leading[c.Column] = true
-		}
-	}
-	for _, ix := range def.indexes {
-		if len(ix.Columns) > 0 {
-			leading[ix.Columns[0]] = true
-		}
-	}
+	leading := def.leadingColumns()
 	isLeading := func(e sqlir.Expr) bool {
 		c, ok := e.(*sqlir.ColumnRef)
 		return ok && leading[c.Column] && (c.Table == "" || qualifies(c.Table, table, alias))
