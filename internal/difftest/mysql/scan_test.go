@@ -67,6 +67,15 @@ var scanCases = []difftest.Case{
 		difftest.Q(0, `SELECT v FROM t WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1 FOR UPDATE`), 10, 8, 9),
 	stopped("a descending limited scan takes rows its ORDER BY ties from the end of the primary key", rr, tiedSeed,
 		difftest.Q(0, `SELECT v FROM t WHERE a >= 10 AND a <= 15 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 9, 7, 8),
+	// A write with a LIMIT takes the tied rows in the same order.
+	stopped("a limited update takes rows its ORDER BY ties in the order of the primary key", rr, tiedSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1`), 10, 8, 9),
+	stopped("a descending limited update takes rows its ORDER BY ties from the end of the primary key", rr, tiedSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a >= 10 AND a <= 15 ORDER BY a DESC LIMIT 1`), 9, 7, 8),
+	stopped("a limited delete takes rows its ORDER BY ties in the order of the primary key", rr, tiedSeed,
+		difftest.S(0, `DELETE FROM t WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1`), 10, 8, 9),
+	stopped("read committed takes the rows an update's ORDER BY ties in the order of the primary key", rc, tiedSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1`), 10, 8, 9),
 	{
 		// The queue two workers take jobs from. The first locks one job
 		// and the second passes it over and takes the next.
