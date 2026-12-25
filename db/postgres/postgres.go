@@ -1539,9 +1539,11 @@ func (c *pgConv) orderKeys(list []*pg.Node) ([]sqlir.OrderKey, error) {
 		k := sqlir.OrderKey{Expr: e, Desc: sb.SortbyDir == pg.SortByDir_SORTBY_DESC}
 		if sb.SortbyDir == pg.SortByDir_SORTBY_USING {
 			// < sorts as ASC does and > as DESC does, NULLs included.
+			// An operator of the same name in another schema is another
+			// operator.
 			var op string
-			if len(sb.UseOp) > 0 {
-				op = sb.UseOp[len(sb.UseOp)-1].GetString_().GetSval()
+			if n := len(sb.UseOp); n == 1 || n == 2 && sb.UseOp[0].GetString_().GetSval() == "pg_catalog" {
+				op = sb.UseOp[n-1].GetString_().GetSval()
 			}
 			if op != "<" && op != ">" {
 				return nil, c.unsupported("ORDER BY ... USING an operator other than < and >")

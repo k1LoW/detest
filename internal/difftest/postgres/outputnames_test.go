@@ -126,6 +126,7 @@ var outputNameCases = []difftest.Case{
 			difftest.Q(0, `SELECT id FROM t ORDER BY v USING > LIMIT 1`),
 			difftest.Q(0, `SELECT -v AS v, id FROM t ORDER BY v USING > LIMIT 1 FOR UPDATE`),
 			difftest.Q(0, `SELECT -v AS v, id FROM t ORDER BY v USING < LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT id FROM t ORDER BY v USING OPERATOR(pg_catalog.>) LIMIT 1`),
 			difftest.S(0, `COMMIT`),
 		},
 	},

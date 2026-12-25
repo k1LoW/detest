@@ -1703,6 +1703,7 @@ func TestOutputNameAndPositionFormsAreUnsupported(t *testing.T) {
 		`SELECT t.*, u.id AS id FROM t JOIN t AS u ON u.id = t.id ORDER BY id`,
 		`SELECT t.*, u.a FROM t JOIN t AS u ON u.id = t.id ORDER BY a`,
 		`SELECT id FROM t ORDER BY a USING <=`,
+		`SELECT id FROM t ORDER BY a USING OPERATOR(public.>)`,
 		`SELECT a FROM generate_series(1, 2) AS s(a, a)`,
 		`SELECT s.a FROM (SELECT 1 AS a, 2 AS a, 3 AS a) s`,
 		`SELECT a AS x, b AS x, id AS x FROM t ORDER BY x`,
