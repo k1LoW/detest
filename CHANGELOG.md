@@ -1,5 +1,25 @@
 # Changelog
 
+## [v0.15.0](https://github.com/k1LoW/detest/compare/v0.14.0...v0.15.0) - 2026-12-25
+
+### New Features 🎉
+- feat: add MaxLostCommits to apply a commit and still fail it by @k1LoW in https://github.com/k1LoW/detest/pull/268
+### Fix bug 🐛
+- fix: enforce a capped pool's limit in detest so the scheduler picks its waiters by @k1LoW in https://github.com/k1LoW/detest/pull/271
+- fix: make PartialOrder see the RWMutex and lock steps it took as commuting by @k1LoW in https://github.com/k1LoW/detest/pull/281
+- fix!: store a SeedRow key value as SQL stores the same Go value by @k1LoW in https://github.com/k1LoW/detest/pull/287
+- fix: lock a unique point lookup's record alone when it has a LIMIT by @k1LoW in https://github.com/k1LoW/detest/pull/288
+### Dependency Updates ⬆️
+- build(deps): bump github.com/klauspost/compress from 1.18.7 to 1.20.2 by @dependabot[bot] in https://github.com/k1LoW/detest/pull/272
+### Other Changes
+- fix: never sleep a step that chose within it under PartialOrder by @k1LoW in https://github.com/k1LoW/detest/pull/279
+- fix: key a row PartialOrder pins by its value as the column stores it by @k1LoW in https://github.com/k1LoW/detest/pull/282
+- fix: bound InnoDB gap locks by secondary index keys holding NULL by @k1LoW in https://github.com/k1LoW/detest/pull/290
+- fix: stop a locking read over an IN list at the value its LIMIT fills by @k1LoW in https://github.com/k1LoW/detest/pull/291
+- fix: refuse a locking read over several ranges in an order an index may serve by @k1LoW in https://github.com/k1LoW/detest/pull/312
+- fix: refuse a locking search by a row constructor or an indexed expression by @k1LoW in https://github.com/k1LoW/detest/pull/319
+- test: seed fewer rows in the long IN list case on a unique index by @k1LoW in https://github.com/k1LoW/detest/pull/321
+
 ## [v0.14.0](https://github.com/k1LoW/detest/compare/v0.13.0...v0.14.0) - 2026-12-02
 
 ### New Features 🎉
