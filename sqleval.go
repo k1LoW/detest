@@ -160,6 +160,9 @@ func (x *sqlExec) evalRaw(e sqlir.Expr, en *env) (any, error) {
 			}
 			return !b, nil
 		case "-":
+			if derefValue(val) == nil {
+				return nil, nil
+			}
 			if n, ok := val.(scaledNum); ok {
 				if i, ok := n.v.(int64); ok && i != math.MinInt64 {
 					return scaledNum{-i, n.scale}, nil

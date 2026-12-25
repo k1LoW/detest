@@ -1353,14 +1353,17 @@ func (x *sqlExec) scan(sel *sqlir.SelectStmt, outer *env) ([]jrow, error) {
 	return out, nil
 }
 
-func (x *sqlExec) order(keys []sqlir.OrderKey, rows []jrow, outer *env) error {
+// order sorts rows by keys, each evaluated as its counterpart in by, which a
+// locking read resolves the output columns in. The collation of a key is
+// noted under the statement's own expression, so keys stays as written.
+func (x *sqlExec) order(keys, by []sqlir.OrderKey, rows []jrow, outer *env) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	vals := make([][]any, len(rows))
 	for i, r := range rows {
 		vals[i] = make([]any, len(keys))
-		for j, k := range keys {
+		for j, k := range by {
 			v, err := x.eval(k.Expr, r.env(outer))
 			if err != nil {
 				return x.unsupportedExpr(err, "in ORDER BY")
@@ -1377,11 +1380,47 @@ func (x *sqlExec) order(keys []sqlir.OrderKey, rows []jrow, outer *env) error {
 		idx[i] = i
 	}
 	sort.SliceStable(idx, func(a, b int) bool { return orderedBefore(keys, colls, vals[idx[a]], vals[idx[b]]) })
+	for i := 1; i < len(idx); i++ {
+		p, q := idx[i-1], idx[i]
+		if orderedBefore(keys, colls, vals[p], vals[q]) || orderedBefore(keys, colls, vals[q], vals[p]) {
+			continue
+		}
+		if err := x.shadowedTie(keys, by, rows[p], rows[q], outer); err != nil {
+			return err
+		}
+	}
 	sorted := make([]jrow, len(rows))
 	for i, j := range idx {
 		sorted[i] = rows[j]
 	}
 	copy(rows, sorted)
+	return nil
+}
+
+// shadowedTie refuses two rows that a sort by an output column ties and the
+// input column of the same name orders. The server returns them as the index
+// its optimizer picks reads them, which detest's scan does not follow.
+func (x *sqlExec) shadowedTie(keys, by []sqlir.OrderKey, a, b jrow, outer *env) error {
+	for j, k := range keys {
+		r, ok := k.Expr.(*sqlir.ColumnRef)
+		if !ok || by[j].Expr == k.Expr {
+			continue
+		}
+		if c, ok := by[j].Expr.(*sqlir.ColumnRef); ok && c.Column == r.Column {
+			continue // the column of the name, which shadows none
+		}
+		va, err := x.eval(k.Expr, a.env(outer))
+		if err != nil {
+			return err
+		}
+		vb, err := x.eval(k.Expr, b.env(outer))
+		if err != nil {
+			return err
+		}
+		if !sameValue(va, vb) {
+			return x.unsupported("a locking read ordered by an output column that ties rows the column it shadows orders")
+		}
+	}
 	return nil
 }
 
@@ -2528,7 +2567,7 @@ func (x *sqlExec) lockJoinedReads(from []sqlir.TableRef, c jrow) (jrow, bool, er
 // and returns its LIMIT, or -1 without one. The limit counts the rows written,
 // which a candidate re-checked after a lock wait may no longer be.
 func (x *sqlExec) writeLimit(cands []jrow, order []sqlir.OrderKey, limit sqlir.Expr) (int, error) {
-	if err := x.order(order, cands, nil); err != nil {
+	if err := x.order(order, order, cands, nil); err != nil {
 		return 0, err
 	}
 	if limit == nil {

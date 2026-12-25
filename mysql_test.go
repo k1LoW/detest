@@ -6113,6 +6113,12 @@ func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY NULL LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY 'x', a DESC LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v * 2 LIMIT 1 FOR UPDATE",
+		"SELECT -v AS a FROM t WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
+		"SELECT v AS x FROM t WHERE a IN (1, 3) ORDER BY x LIMIT 1 FOR UPDATE",
+		"SELECT -id AS id FROM t WHERE id IN (1, 3) ORDER BY id DESC LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE id IN (1, 3) ORDER BY -id LIMIT 1 FOR UPDATE",
+		"UPDATE t SET v = 0 WHERE id IN (1, 3) ORDER BY -id LIMIT 1",
+		"DELETE FROM t WHERE id IN (1, 3) ORDER BY -id LIMIT 1",
 		"SELECT v FROM t WHERE a IN (1, 3) AND v = 1 ORDER BY v LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) AND b = ? ORDER BY b DESC, a LIMIT 1 FOR UPDATE",
 		"SELECT v FROM m WHERE a IN (5, 10) ORDER BY w, x DESC LIMIT 1 FOR UPDATE",
@@ -6152,6 +6158,8 @@ func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 		"SELECT id FROM en WHERE a = 1 ORDER BY s DESC LIMIT 1 FOR UPDATE",
 		"SELECT v FROM f WHERE b + 0 IN (10, 20) LIMIT 1 FOR UPDATE",
 		"SELECT v FROM f WHERE b + 0 = 10 LIMIT 1 FOR UPDATE",
+		"SELECT 1 AS a, v FROM t ORDER BY a FOR UPDATE",
+		"SELECT v FROM t ORDER BY (1) FOR UPDATE",
 	} {
 		if _, err := tx.Exec(q, 10); !errors.As(err, new(*ErrUnsupportedSQL)) {
 			t.Errorf("%s: %s: %v, want unsupported", iso, q, err)

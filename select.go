@@ -956,6 +956,62 @@ func readsOwnItem(sel *sqlir.SelectStmt, r *sqlir.ColumnRef) bool {
 	})
 }
 
+// lockOrder is the ORDER BY of a locking read with each key that names or
+// numbers an output column replaced by what the column holds. A locking read
+// sorts its rows before it computes the select list, so it has no output row
+// to read such a key from, as outputValue does. MySQL names a column without
+// an alias by its text, which targetName follows only for a column reference.
+func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) ([]sqlir.OrderKey, error) {
+	if len(sel.OrderBy) == 0 {
+		return nil, nil
+	}
+	keys := slices.Clone(sel.OrderBy)
+	ocols := x.outputCols(sel, rows)
+	for i, k := range keys {
+		n := -1
+		switch v := k.Expr.(type) {
+		case *sqlir.ColumnRef:
+			if v.Table == "" {
+				n = slices.IndexFunc(ocols, func(c outCol) bool { return c.key == v.Column })
+			}
+			if n >= 0 && x.tx.db.kind.InnoDB() && ocols[n].col == "" {
+				t := sel.Targets[ocols[n].target]
+				if _, column := t.Expr.(*sqlir.ColumnRef); t.Alias == "" && !column {
+					n = -1
+				}
+			}
+		case *sqlir.Const:
+			p, ok := v.Value.(int64)
+			if !ok {
+				continue
+			}
+			// MySQL's parser refuses a position, but not one in parentheses,
+			// which an InnoDB scan's LIMIT would not follow.
+			if x.tx.db.kind.InnoDB() {
+				return nil, x.unsupported("a locking read ordered by a position")
+			}
+			if p >= 1 && int(p) <= len(ocols) {
+				n = int(p) - 1
+			}
+		}
+		if n < 0 {
+			continue
+		}
+		if c := ocols[n]; c.alias != "" || c.col != "" {
+			keys[i].Expr = &sqlir.ColumnRef{Table: c.alias, Column: c.col}
+		} else {
+			e := sel.Targets[c.target].Expr
+			if slices.ContainsFunc(sqlir.FuncCalls(e), func(f *sqlir.FuncCall) bool { return effectFuncs[f.Name] }) {
+				// The select list would compute it again, to other values
+				// than the rows were sorted by.
+				return nil, x.unsupported("a locking read ordered by a volatile output column")
+			}
+			keys[i].Expr = e
+		}
+	}
+	return keys, nil
+}
+
 // stopAt is where a scan with LIMIT stops: after the rows LIMIT and OFFSET
 // take together. It is nil without a LIMIT.
 func (x *sqlExec) stopAt(order []sqlir.OrderKey, limit, offset sqlir.Expr) (*scanStop, error) {
@@ -1299,11 +1355,19 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 		}
 		return x.compute(sel, locked, outer)
 	}
-	if err := x.order(sel.OrderBy, rows, outer); err != nil {
-		return nil, nil, err
-	}
 	offset, limit, err := x.offsetLimit(sel, outer)
 	if err != nil {
+		return nil, nil, err
+	}
+	by := sel.OrderBy
+	// A LIMIT of 0 reads no row, so the output columns are not computed for
+	// it, as a subquery among them may lock what it reads.
+	if limit != 0 {
+		if by, err = x.lockOrder(sel, rows); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := x.order(sel.OrderBy, by, rows, outer); err != nil {
 		return nil, nil, err
 	}
 	locked, err := x.lockRows(sel, plan, rows, offset, limit, outer)

@@ -2,6 +2,7 @@ package mysql_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2294,12 +2295,91 @@ var cases = []difftest.Case{
 }
 
 func TestDiff(t *testing.T) {
-	for _, c := range cases {
+	for _, c := range slices.Concat(cases, orderKeyCases()) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
 		})
 	}
+}
+
+// orderKeyWait runs query in a transaction of isolation level begin and then,
+// on another connection, updates row id, which waits only when the read locked
+// it.
+func orderKeyWait(name, begin string, schema []string, seed, query string, id int) difftest.Case {
+	return difftest.Case{
+		Name:   name,
+		Schema: schema,
+		Seed:   []string{seed},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, begin),
+			difftest.Q(0, query),
+			difftest.S(1, fmt.Sprintf(`UPDATE t SET v = v + 1 WHERE id = %d`, id)),
+			difftest.S(0, `COMMIT`),
+		},
+	}
+}
+
+// orderKeyCases are the locking reads whose ORDER BY has to be read as the
+// server reads it, from the select list, to pick the row.
+func orderKeyCases() []difftest.Case {
+	plain := []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`}
+	plainSeed := `INSERT INTO t VALUES ` + seqRows(300, func(i int) string { return fmt.Sprintf("(%d, %d)", i, 1000-i) })
+	var out []difftest.Case
+	add := func(name, begin string, schema []string, seed, query string, ids ...int) {
+		for _, id := range ids {
+			out = append(out, orderKeyWait(fmt.Sprintf("%s, updating %d", name, id), begin, schema, seed, query, id))
+		}
+	}
+	add("an alias over a column sorts a range", rr, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 299, 50)
+	add("an alias over a column sorts a range without a LIMIT", rr, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC FOR UPDATE`, 299, 50)
+	add("an alias over a column sorts a serializable plain read", ser, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1`, 299, 50)
+	join := []string{
+		`CREATE TABLE o (id INT PRIMARY KEY)`,
+		`CREATE TABLE i (id INT PRIMARY KEY, order_id INT NOT NULL, KEY (order_id))`,
+	}
+	for _, c := range []struct {
+		name         string
+		schema, seed []string
+		query        string
+	}{
+		{
+			"ORDER BY names a column of a join selected without an alias", join,
+			[]string{`INSERT INTO o VALUES (7)`, `INSERT INTO i VALUES (1, 7), (2, 7), (3, 7)`},
+			`SELECT i.id FROM o JOIN i ON i.order_id = o.id WHERE o.id = 7 ORDER BY id DESC FOR UPDATE`,
+		},
+		{
+			"ORDER BY TRUE is a constant, not a position", plain,
+			[]string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)`},
+			`SELECT v AS prio, id FROM t ORDER BY (TRUE) LIMIT 1 FOR UPDATE`,
+		},
+	} {
+		out = append(out, difftest.Case{
+			Name:   c.name,
+			Schema: c.schema,
+			Seed:   c.seed,
+			Conns:  1,
+			Steps:  []difftest.Step{difftest.S(0, rr), difftest.Q(0, c.query), difftest.S(0, `COMMIT`)},
+		})
+	}
+	// The subquery locks what it reads, which a LIMIT of 0 never does.
+	out = append(out, difftest.Case{
+		Name:   "a serializable read with LIMIT 0 computes no output column",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY)`, `CREATE TABLE u (id INT PRIMARY KEY, x INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1)`, `INSERT INTO u VALUES (1, 1)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, ser),
+			difftest.Q(0, `SELECT id, (SELECT MAX(x) FROM u) AS v FROM t ORDER BY v LIMIT 0`),
+			difftest.S(1, `UPDATE u SET x = x + 1 WHERE id = 1`),
+			difftest.S(0, `COMMIT`),
+		},
+	})
+	return out
 }
 
 // seqRows is n rows, the ith as row gives it, from 1.

@@ -11,6 +11,7 @@ import (
 	"github.com/k1LoW/detest/internal/sqlir"
 	tidb "github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	mysqlflag "github.com/pingcap/tidb/pkg/parser/mysql"
 
 	// The parser needs an implementation of literal and parameter nodes; the
 	// test driver is the one meant for using the parser on its own, and its
@@ -822,6 +823,10 @@ func (c *conv) orderBy(o *ast.OrderByClause) ([]sqlir.OrderKey, error) {
 		if err != nil {
 			return nil, err
 		}
+		if b, ok := booleanLiteral(it.Expr); ok {
+			// An integer here is a position, which TRUE, 1 elsewhere, is not.
+			e = &sqlir.Const{Value: b}
+		}
 		k := sqlir.OrderKey{Expr: e, Desc: it.Desc, Nulls: sqlir.NullsFirst}
 		if it.Desc {
 			k.Nulls = sqlir.NullsLast
@@ -829,6 +834,22 @@ func (c *conv) orderBy(o *ast.OrderByClause) ([]sqlir.OrderKey, error) {
 		out = append(out, k)
 	}
 	return out, nil
+}
+
+// booleanLiteral is TRUE or FALSE, in parentheses or not.
+func booleanLiteral(n ast.ExprNode) (value, ok bool) {
+	for {
+		p, parens := n.(*ast.ParenthesesExpr)
+		if !parens {
+			break
+		}
+		n = p.Expr
+	}
+	v, ok := n.(*test_driver.ValueExpr)
+	if !ok || v.Type.GetFlag()&mysqlflag.IsBooleanFlag == 0 {
+		return false, false
+	}
+	return v.GetInt64() != 0, true
 }
 
 func (c *conv) limit(l *ast.Limit) (count, offset sqlir.Expr, err error) {
