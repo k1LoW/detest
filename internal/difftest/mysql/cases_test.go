@@ -2294,8 +2294,27 @@ var cases = []difftest.Case{
 	},
 }
 
+// outerKeyCases are locking subqueries ordered by a column of the outer query,
+// which MySQL sorts by rather than dropping it as a constant.
+func outerKeyCases() []difftest.Case {
+	var out []difftest.Case
+	for _, c := range []struct{ name, query string }{
+		{"column", `SELECT (SELECT t.v FROM t WHERE t.id <= 6 ORDER BY u.w LIMIT 1 FOR UPDATE) FROM u WHERE u.w = 7`},
+		{"column before a key", `SELECT (SELECT t.v FROM t WHERE t.id <= 6 ORDER BY u.w, t.id LIMIT 1 FOR UPDATE) FROM u WHERE u.w = 7`},
+		{"alias", `SELECT (SELECT u.w AS x FROM t WHERE t.id <= 6 ORDER BY x LIMIT 1 FOR UPDATE) FROM u WHERE u.w = 7`},
+	} {
+		d := orderKeyWait("a locking subquery ordered by an outer "+c.name, rr, []string{
+			`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`,
+			`CREATE TABLE u (id INT PRIMARY KEY, w INT NOT NULL)`,
+		}, `INSERT INTO t VALUES `+seqRows(6, func(i int) string { return fmt.Sprintf("(%d, %d)", i, i*10) }), c.query, 4)
+		d.Seed = append(d.Seed, `INSERT INTO u VALUES (1, 7), (2, 8)`)
+		out = append(out, d)
+	}
+	return out
+}
+
 func TestDiff(t *testing.T) {
-	for _, c := range slices.Concat(cases, orderKeyCases()) {
+	for _, c := range slices.Concat(cases, orderKeyCases(), outerKeyCases()) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
@@ -2322,7 +2341,7 @@ func orderKeyWait(name, begin string, schema []string, seed, query string, id in
 }
 
 // orderKeyCases are the locking reads whose ORDER BY has to be read as the
-// server reads it, from the select list or by sorting, to pick the row.
+// server reads it, from the select list or as a constant, to pick the row.
 func orderKeyCases() []difftest.Case {
 	plain := []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`}
 	plainSeed := `INSERT INTO t VALUES ` + seqRows(300, func(i int) string { return fmt.Sprintf("(%d, %d)", i, 1000-i) })
@@ -2335,28 +2354,26 @@ func orderKeyCases() []difftest.Case {
 			out = append(out, orderKeyWait(fmt.Sprintf("%s, updating %d", name, id), begin, schema, seed, query, id))
 		}
 	}
-	add("an alias over a column sorts an IN list", rr, plain, plainSeed,
-		`SELECT -id AS id FROM t WHERE id IN (50, 100, 200) ORDER BY id DESC LIMIT 1 FOR UPDATE`, 200, 120)
-	add("an arithmetic key sorts an IN list", rr, plain, plainSeed,
-		`SELECT id FROM t WHERE id IN (50, 100, 200) ORDER BY -id DESC LIMIT 1 FOR UPDATE`, 200, 120)
-	add("an alias of an expression is a later key of an IN list", rr, plain, plainSeed,
-		`SELECT id, -v AS w FROM t WHERE id IN (50, 100, 200) ORDER BY id, w LIMIT 1 FOR UPDATE`, 200, 120)
 	add("an alias over a column sorts a range", rr, plain, plainSeed,
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 299, 50)
 	add("an alias over a column sorts a range without a LIMIT", rr, plain, plainSeed,
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC FOR UPDATE`, 299, 50)
 	add("an alias over a column sorts a serializable plain read", ser, plain, plainSeed,
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1`, 299, 50)
-	add("an arithmetic key sorts an IN list on a secondary index", rr, keyed, keyedSeed,
-		`SELECT id FROM t WHERE k IN (50, 100, 200) ORDER BY v * 2 LIMIT 1 FOR UPDATE`, 100, 120)
-	add("an alias over an indexed column sorts an IN list on that index", rr, keyed, keyedSeed,
-		`SELECT -v AS k, id FROM t WHERE k IN (50, 100, 200) ORDER BY k LIMIT 1 FOR UPDATE`, 100, 120)
 	add("an alias of a constant ties a range of a secondary index", rr, keyed, constSeed,
 		`SELECT 1 AS id, v FROM t WHERE k >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 1)
 	add("an alias of a constant ties a range of the primary key", rr, keyed, constSeed,
 		`SELECT 1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 1)
 	add("an ORDER BY NULL stops a range of the primary key at its LIMIT", rr, keyed, constSeed,
 		`SELECT v FROM t WHERE id >= 1 ORDER BY NULL LIMIT 1 FOR UPDATE`, 200)
+	add("a negative constant alias is dropped from the order", rr, plain, plainSeed,
+		`SELECT -1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 2)
+	add("a sum of constants is dropped from the order", rr, plain, plainSeed,
+		`SELECT 1 + 1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 2)
+	add("a key after a constant orders the scan", rr, plain, plainSeed,
+		`SELECT -1 AS p, id FROM t WHERE id >= 1 ORDER BY p, id DESC LIMIT 1 FOR UPDATE`, 300, 2)
+	add("a negative constant ties a range of a secondary index", rr, keyed, keyedSeed,
+		`SELECT id, -1 AS p FROM t WHERE k BETWEEN 200 AND 205 ORDER BY p LIMIT 1 FOR UPDATE`, 200, 205)
 	return out
 }
 

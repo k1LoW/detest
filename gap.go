@@ -545,11 +545,10 @@ func (x *sqlExec) lockScanTo(table, alias string, where sqlir.Expr, mode lockMod
 // columns of the table that no index orders its entries by. A key it may
 // drop as constant, such as a literal, an outer query's column or a column
 // a condition may fix, leaves the order to whichever index its optimizer
-// reads, as does an expression other than those sortedExpr reports, which
-// a functional index may serve, or a key repeated, so those are taken as
-// served rather than modeled. So is any order of a table with no primary
-// key, whose rows InnoDB clusters by a key detest does not end its indexes
-// with.
+// reads, as does an expression a functional index may serve or a key
+// repeated, so those are taken as served rather than modeled. So is any
+// order of a table with no primary key, whose rows InnoDB clusters by a
+// key detest does not end its indexes with.
 func (x *sqlExec) unscannedOrder(table, alias string, where sqlir.Expr, stop *scanStop) bool {
 	if len(stop.order) == 0 {
 		return false
@@ -572,54 +571,14 @@ func (x *sqlExec) unscannedOrder(table, alias string, where sqlir.Expr, stop *sc
 	}
 	fixed := x.fixedColumns(table, alias, where)
 	seen := map[string]bool{}
-	computed := false
 	for _, k := range stop.order {
-		if x.sortedExpr(k.Expr, def, table, alias, fixed) {
-			computed = true
-			continue
-		}
 		c, ok := k.Expr.(*sqlir.ColumnRef)
 		if !ok || c.Table != "" && !qualifies(c.Table, table, alias) || fixed[c.Column] || seen[c.Column] {
 			return true
 		}
 		seen[c.Column] = true
 	}
-	return !computed && def.ordersBy(fixed, stop.order)
-}
-
-// sortedExpr reports an ORDER BY key that MySQL can only sort by, arithmetic
-// over columns of the table that where does not fix, on a table with no
-// functional index. Other expressions are left out, as MySQL may fold one to
-// a constant, such as IS NULL of a NOT NULL column, and drop the key.
-func (x *sqlExec) sortedExpr(e sqlir.Expr, def *tableDef, table, alias string, fixed map[string]bool) bool {
-	if slices.ContainsFunc(def.indexes, func(ix sqlir.IndexDef) bool { return len(ix.Exprs) > 0 }) {
-		return false
-	}
-	for _, u := range def.uniques {
-		if slices.ContainsFunc(u.Elems, func(e sqlir.Expr) bool { _, ok := e.(*sqlir.ColumnRef); return !ok }) {
-			return false
-		}
-	}
-	reads := false
-	var arith func(e sqlir.Expr) bool
-	arith = func(e sqlir.Expr) bool {
-		switch e := e.(type) {
-		case *sqlir.Const, *sqlir.Param:
-			return true
-		case *sqlir.ColumnRef:
-			reads = true
-			return x.searchedColumn(e, table, alias) && !fixed[e.Column]
-		case *sqlir.UnaryExpr:
-			return e.Op == "-" && arith(e.X)
-		case *sqlir.BinaryExpr:
-			return slices.Contains([]string{"+", "-", "*"}, e.Op) && arith(e.L) && arith(e.R)
-		}
-		return false
-	}
-	if _, ok := e.(*sqlir.ColumnRef); ok {
-		return false
-	}
-	return arith(e) && reads
+	return def.ordersBy(fixed, stop.order)
 }
 
 // fixedColumns is the columns of table that where may fix to one value for

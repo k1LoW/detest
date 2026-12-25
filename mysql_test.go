@@ -6091,6 +6091,36 @@ func TestMySQLLockingReadOverRangesInAnOrderNotScanned(t *testing.T) {
 	}
 }
 
+// A constant ORDER BY key that detest cannot drop as MySQL does is refused.
+func TestMySQLLockingReadWithLimitOrderedByAConstant(t *testing.T) {
+	s := newSim(t)
+	db, _ := s.DB("app", mysqlBin())
+	mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL, KEY (k))")
+	mustExec(t, db, "INSERT INTO t VALUES (1, 10, 2), (2, 20, 1)")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"SELECT CONCAT('a', 'b') AS id, v FROM t WHERE id >= 1 ORDER BY id LIMIT 1 FOR UPDATE",
+		"SELECT (SELECT 1) AS p, id FROM t WHERE id >= 1 ORDER BY p LIMIT 1 FOR UPDATE",
+		"SELECT id, 1 AS k FROM t ORDER BY k LIMIT 1 FOR UPDATE",
+		"SELECT id, 1 AS v FROM t ORDER BY v LIMIT 1 FOR UPDATE",
+		"SELECT *, 1 AS p FROM t ORDER BY p LIMIT 1 FOR UPDATE",
+	} {
+		rows, err := tx.Query(q)
+		if err == nil {
+			_ = rows.Close()
+		}
+		// The last reads v, which KEY (k) does not hold.
+		covered := q != "SELECT *, 1 AS p FROM t ORDER BY p LIMIT 1 FOR UPDATE"
+		if errors.As(err, new(*ErrUnsupportedSQL)) != covered {
+			t.Errorf("%s: %v, want unsupported %v", q, err, covered)
+		}
+	}
+}
+
 func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 	t.Helper()
 	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: iso})
@@ -6112,10 +6142,13 @@ func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 		"SELECT v FROM t WHERE a IN (1, 1) ORDER BY a LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY NULL LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY 'x', a DESC LIMIT 1 FOR UPDATE",
-		"SELECT v FROM f WHERE id IN (1, 3) ORDER BY b + 0 LIMIT 1 FOR UPDATE",
-		"SELECT v FROM t WHERE a IN (1, 3) AND v = 1 ORDER BY v + 1 LIMIT 1 FOR UPDATE",
-		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v IS NULL LIMIT 1 FOR UPDATE",
+		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v * 2 LIMIT 1 FOR UPDATE",
+		"SELECT -v AS a FROM t WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
 		"SELECT v AS x FROM t WHERE a IN (1, 3) ORDER BY x LIMIT 1 FOR UPDATE",
+		"SELECT -id AS id FROM t WHERE id IN (1, 3) ORDER BY id DESC LIMIT 1 FOR UPDATE",
+		"SELECT id FROM t WHERE id IN (1, 3) ORDER BY -id LIMIT 1 FOR UPDATE",
+		"UPDATE t SET v = 0 WHERE id IN (1, 3) ORDER BY -id LIMIT 1",
+		"DELETE FROM t WHERE id IN (1, 3) ORDER BY -id LIMIT 1",
 		"SELECT v FROM t WHERE a IN (1, 3) AND v = 1 ORDER BY v LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) AND b = ? ORDER BY b DESC, a LIMIT 1 FOR UPDATE",
 		"SELECT v FROM m WHERE a IN (5, 10) ORDER BY w, x DESC LIMIT 1 FOR UPDATE",
@@ -6163,8 +6196,6 @@ func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 	for _, q := range []string{
 		"SELECT v FROM u WHERE a IN (5, 10) ORDER BY a DESC LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v LIMIT 1 FOR UPDATE",
-		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY v * 2 LIMIT 1 FOR UPDATE",
-		"SELECT -v AS a FROM t WHERE a IN (1, 3) ORDER BY a LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a, b DESC LIMIT 1 FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY a FOR UPDATE",
 		"SELECT v FROM t WHERE a IN (1, 3) ORDER BY b LIMIT 1 FOR UPDATE",
