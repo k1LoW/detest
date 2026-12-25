@@ -6158,6 +6158,8 @@ func testUnscannedOrder(t *testing.T, db *sql.DB, iso sql.IsolationLevel) {
 		"SELECT id FROM en WHERE a = 1 ORDER BY s DESC LIMIT 1 FOR UPDATE",
 		"SELECT v FROM f WHERE b + 0 IN (10, 20) LIMIT 1 FOR UPDATE",
 		"SELECT v FROM f WHERE b + 0 = 10 LIMIT 1 FOR UPDATE",
+		"SELECT 1 AS a, v FROM t ORDER BY a FOR UPDATE",
+		"SELECT v FROM t ORDER BY (1) FOR UPDATE",
 	} {
 		if _, err := tx.Exec(q, 10); !errors.As(err, new(*ErrUnsupportedSQL)) {
 			t.Errorf("%s: %s: %v, want unsupported", iso, q, err)

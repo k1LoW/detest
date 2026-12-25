@@ -956,18 +956,16 @@ func readsOwnItem(sel *sqlir.SelectStmt, r *sqlir.ColumnRef) bool {
 	})
 }
 
-// lockOrder is the ORDER BY of a locking read with each key that names an
-// output column replaced by what the column holds, and whether it replaced
-// any. A locking read sorts its rows before it computes the select list, so it
-// has no output row to read such a key from, as outputValue does. MySQL's
-// keys are replaced only for an explicit alias, as a column without one is
-// named otherwise than targetName names it, and its parser refuses positions.
-func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) ([]sqlir.OrderKey, bool) {
+// lockOrder is the ORDER BY of a locking read with each key that names or
+// numbers an output column replaced by what the column holds. A locking read
+// sorts its rows before it computes the select list, so it has no output row
+// to read such a key from, as outputValue does. MySQL names a column without
+// an alias by its text, which targetName follows only for a column reference.
+func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) ([]sqlir.OrderKey, error) {
 	if len(sel.OrderBy) == 0 {
-		return nil, false
+		return nil, nil
 	}
 	keys := slices.Clone(sel.OrderBy)
-	replaced := false
 	ocols := x.outputCols(sel, rows)
 	for i, k := range keys {
 		n := -1
@@ -976,22 +974,42 @@ func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) ([]sqlir.OrderKe
 			if v.Table == "" {
 				n = slices.IndexFunc(ocols, func(c outCol) bool { return c.key == v.Column })
 			}
+			if n >= 0 && x.tx.db.kind.InnoDB() && ocols[n].col == "" {
+				t := sel.Targets[ocols[n].target]
+				if _, column := t.Expr.(*sqlir.ColumnRef); t.Alias == "" && !column {
+					n = -1
+				}
+			}
 		case *sqlir.Const:
-			if p, ok := v.Value.(int64); ok && p >= 1 && int(p) <= len(ocols) {
+			p, ok := v.Value.(int64)
+			if !ok {
+				continue
+			}
+			// MySQL's parser refuses a position, but not one in parentheses,
+			// which an InnoDB scan's LIMIT would not follow.
+			if x.tx.db.kind.InnoDB() {
+				return nil, x.unsupported("a locking read ordered by a position")
+			}
+			if p >= 1 && int(p) <= len(ocols) {
 				n = int(p) - 1
 			}
 		}
-		if n < 0 || x.tx.db.kind.InnoDB() && sel.Targets[ocols[n].target].Alias == "" {
+		if n < 0 {
 			continue
 		}
 		if c := ocols[n]; c.alias != "" || c.col != "" {
 			keys[i].Expr = &sqlir.ColumnRef{Table: c.alias, Column: c.col}
 		} else {
-			keys[i].Expr = sel.Targets[c.target].Expr
+			e := sel.Targets[c.target].Expr
+			if slices.ContainsFunc(sqlir.FuncCalls(e), func(f *sqlir.FuncCall) bool { return effectFuncs[f.Name] }) {
+				// The select list would compute it again, to other values
+				// than the rows were sorted by.
+				return nil, x.unsupported("a locking read ordered by a volatile output column")
+			}
+			keys[i].Expr = e
 		}
-		replaced = true
 	}
-	return keys, replaced
+	return keys, nil
 }
 
 // stopAt is where a scan with LIMIT stops: after the rows LIMIT and OFFSET
@@ -1337,19 +1355,19 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 		}
 		return x.compute(sel, locked, outer)
 	}
-	if err := x.order(sel.OrderBy, sel.OrderBy, rows, outer); err != nil {
+	offset, limit, err := x.offsetLimit(sel, outer)
+	if err != nil {
 		return nil, nil, err
 	}
-	// The sort by the output columns comes second, so that rows they tie, all
-	// of them for an alias of a constant, keep the order of the keys as
-	// written rather than the one the scan gave them.
-	if by, ok := x.lockOrder(sel, rows); ok {
-		if err := x.order(sel.OrderBy, by, rows, outer); err != nil {
+	by := sel.OrderBy
+	// A LIMIT of 0 reads no row, so the output columns are not computed for
+	// it, as a subquery among them may lock what it reads.
+	if limit != 0 {
+		if by, err = x.lockOrder(sel, rows); err != nil {
 			return nil, nil, err
 		}
 	}
-	offset, limit, err := x.offsetLimit(sel, outer)
-	if err != nil {
+	if err := x.order(sel.OrderBy, by, rows, outer); err != nil {
 		return nil, nil, err
 	}
 	locked, err := x.lockRows(sel, plan, rows, offset, limit, outer)

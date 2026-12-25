@@ -129,6 +129,46 @@ var outputNameCases = []difftest.Case{
 			difftest.S(0, `COMMIT`),
 		},
 	},
+	{
+		// Sorting and computing the output again would draw the sequence
+		// twice.
+		Name:   "a locking read sorted by an output name computes a volatile key once",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY)`, `CREATE SEQUENCE s`},
+		Seed:   []string{`INSERT INTO t VALUES (1), (2), (3)`},
+		Conns:  1,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT -id AS x, id FROM t ORDER BY nextval('s') DESC, x LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT nextval('s')`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a locking read sorts by an output column that negates a NULL",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, n int)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 5), (2, NULL), (3, 1)`},
+		Conns:  1,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT id, -n AS n FROM t ORDER BY n, id FOR UPDATE`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name: "ORDER BY names a column that only a qualified * gives",
+		Schema: []string{
+			`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`,
+			`CREATE TABLE u (id int PRIMARY KEY, tid int NOT NULL)`,
+		},
+		Seed:  []string{`INSERT INTO t VALUES (1, 30), (2, 20)`, `INSERT INTO u VALUES (5, 1), (4, 2)`},
+		Conns: 1,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT t.* FROM t JOIN u ON u.tid = t.id ORDER BY id LIMIT 1 FOR UPDATE OF t`),
+			difftest.Q(0, `SELECT u.* FROM t JOIN u ON u.tid = t.id ORDER BY id`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
 }
 
 func TestDiffOutputNames(t *testing.T) {

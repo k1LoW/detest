@@ -1380,11 +1380,47 @@ func (x *sqlExec) order(keys, by []sqlir.OrderKey, rows []jrow, outer *env) erro
 		idx[i] = i
 	}
 	sort.SliceStable(idx, func(a, b int) bool { return orderedBefore(keys, colls, vals[idx[a]], vals[idx[b]]) })
+	for i := 1; i < len(idx); i++ {
+		p, q := idx[i-1], idx[i]
+		if orderedBefore(keys, colls, vals[p], vals[q]) || orderedBefore(keys, colls, vals[q], vals[p]) {
+			continue
+		}
+		if err := x.shadowedTie(keys, by, rows[p], rows[q], outer); err != nil {
+			return err
+		}
+	}
 	sorted := make([]jrow, len(rows))
 	for i, j := range idx {
 		sorted[i] = rows[j]
 	}
 	copy(rows, sorted)
+	return nil
+}
+
+// shadowedTie refuses two rows that a sort by an output column ties and the
+// input column of the same name orders. The server returns them as the index
+// its optimizer picks reads them, which detest's scan does not follow.
+func (x *sqlExec) shadowedTie(keys, by []sqlir.OrderKey, a, b jrow, outer *env) error {
+	for j, k := range keys {
+		r, ok := k.Expr.(*sqlir.ColumnRef)
+		if !ok || by[j].Expr == k.Expr {
+			continue
+		}
+		if c, ok := by[j].Expr.(*sqlir.ColumnRef); ok && c.Column == r.Column {
+			continue // the column of the name, which shadows none
+		}
+		va, err := x.eval(k.Expr, a.env(outer))
+		if err != nil {
+			return err
+		}
+		vb, err := x.eval(k.Expr, b.env(outer))
+		if err != nil {
+			return err
+		}
+		if !sameValue(va, vb) {
+			return x.unsupported("a locking read ordered by an output column that ties rows the column it shadows orders")
+		}
+	}
 	return nil
 }
 

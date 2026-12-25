@@ -2338,16 +2338,44 @@ func orderKeyCases() []difftest.Case {
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC FOR UPDATE`, 299, 50)
 	add("an alias over a column sorts a serializable plain read", ser, plain, plainSeed,
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1`, 299, 50)
-	// Every row ties, so the rows stay in the order of the column the alias
-	// shadows, which is the order of the primary key MySQL reads them in.
+	join := []string{
+		`CREATE TABLE o (id INT PRIMARY KEY)`,
+		`CREATE TABLE i (id INT PRIMARY KEY, order_id INT NOT NULL, KEY (order_id))`,
+	}
+	for _, c := range []struct {
+		name         string
+		schema, seed []string
+		query        string
+	}{
+		{
+			"ORDER BY names a column of a join selected without an alias", join,
+			[]string{`INSERT INTO o VALUES (7)`, `INSERT INTO i VALUES (1, 7), (2, 7), (3, 7)`},
+			`SELECT i.id FROM o JOIN i ON i.order_id = o.id WHERE o.id = 7 ORDER BY id DESC FOR UPDATE`,
+		},
+		{
+			"ORDER BY TRUE is a constant, not a position", plain,
+			[]string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)`},
+			`SELECT v AS prio, id FROM t ORDER BY (TRUE) LIMIT 1 FOR UPDATE`,
+		},
+	} {
+		out = append(out, difftest.Case{
+			Name:   c.name,
+			Schema: c.schema,
+			Seed:   c.seed,
+			Conns:  1,
+			Steps:  []difftest.Step{difftest.S(0, rr), difftest.Q(0, c.query), difftest.S(0, `COMMIT`)},
+		})
+	}
+	// The subquery locks what it reads, which a LIMIT of 0 never does.
 	out = append(out, difftest.Case{
-		Name:   "rows an alias of a constant ties keep the order of the column it shadows",
-		Schema: plain,
-		Seed:   []string{`INSERT INTO t VALUES (9, 1), (10, 2), (11, 3)`},
-		Conns:  1,
+		Name:   "a serializable read with LIMIT 0 computes no output column",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY)`, `CREATE TABLE u (id INT PRIMARY KEY, x INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1)`, `INSERT INTO u VALUES (1, 1)`},
+		Conns:  2,
 		Steps: []difftest.Step{
-			difftest.S(0, rr),
-			difftest.Q(0, `SELECT 1 AS id, v FROM t WHERE id >= 9 ORDER BY id FOR UPDATE`),
+			difftest.S(0, ser),
+			difftest.Q(0, `SELECT id, (SELECT MAX(x) FROM u) AS v FROM t ORDER BY v LIMIT 0`),
+			difftest.S(1, `UPDATE u SET x = x + 1 WHERE id = 1`),
 			difftest.S(0, `COMMIT`),
 		},
 	})
