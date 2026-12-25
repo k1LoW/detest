@@ -6,7 +6,7 @@ detest finds concurrency bugs in application code. It runs the code under test o
 
 This sets the standard a simulated database is held to.
 
-- It is not a database. It does not need a planner, an index, a storage format or a wire protocol, and it does not need to run every statement the server accepts.
+- It is not a database. It does not need a storage format or a wire protocol, and it does not need to run every statement the server accepts.
 - A difference from the real server matters only when it can change an outcome the application observes during its concurrent execution, such as which rows a statement reads or locks, whether it blocks, which error it gets, or how many rows it affects. Such a difference makes detest report a bug the application does not have, or pass a schedule that breaks production. Both defeat its purpose, and neither is noticed, because the result looks like any other.
 - A difference that cannot change any such outcome is invisible to the purpose. Code written to remove it only grows the engine and the search.
 
@@ -65,7 +65,7 @@ Anything that would change the outcome if detest ran it with other semantics tha
 
 Anything that cannot change the outcome under the assumptions above. Prefer the simplest implementation, and prefer the one that keeps migrations and dumps loading. For example:
 
-- Plain indexes are parsed and dropped. detest has no planner, so an index changes nothing it computes. Unique, partial and expression indexes are kept, because they constrain.
+- Plain indexes are parsed and dropped for PostgreSQL, which locks the rows a statement matches however it reads them, so an index changes nothing detest computes. Unique, partial and expression indexes are kept, because they constrain. InnoDB locks the index records a statement scans, so MySQL keeps its plain indexes too.
 - DDL details that leave the schema the processes see unchanged, such as `ENGINE=`, `ADD COLUMN ... AFTER`, `AUTO_INCREMENT=n` on `CREATE TABLE`, `RENAME` across databases, `LOCK TABLES` in a dump, `TRUNCATE` inside a transaction, and `USE`. They are accepted and ignored, because rejecting them makes the schema impossible to build.
 - DDL inside a transaction and its implicit commit, metadata locks, and the state left by a DDL statement that fails halfway. A failed DDL statement fails the test's setup, so what it leaves behind is not checked at all.
 - Types detest does not check accept any value. The checks it does make, such as a uuid parsing or an integer fitting its width, are the ones that decide an application's error path.
