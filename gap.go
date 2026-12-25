@@ -339,26 +339,13 @@ scan:
 		}
 		r := slices.MinFunc(in, func(a, b Row) int { return keyCompare(keyOf(a, sr.key), keyOf(b, sr.key)) })
 		seen[r.Key()+"\x00"+encodeKey(keyOf(r, sr.key))] = true
-		lk := lockKey{table, r.Key()}
-		keys := []lockKey{x.indexEntry(table, sr, r), lk}
-		structs := []lockStruct{structKey(table, sr.index, mode, "record"), structKey(table, "PRIMARY", mode, "record")}
-		if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
-			if policy.SkipLocked {
-				x.skip(lk)
-				continue scan
-			}
-			if policy.NoWait {
-				return tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
-			}
+		keys, structs := x.recordKeys(table, sr, r, mode, "record", true)
+		taken, skipped, err := x.lockKeys(table, r, keys, structs, mode, policy)
+		if err != nil {
+			return err
 		}
-		var taken []lockKey
-		for i, k := range keys {
-			if _, held := tx.db.locks[k][tx]; !held {
-				taken = append(taken, k)
-			}
-			if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-				return err
-			}
+		if skipped {
+			continue scan
 		}
 		cur, ok := tx.view(table, r.Key())
 		match := ok && inRange(cur)
@@ -402,6 +389,50 @@ func plainEntry(table, index string, key []string, r Row) lockKey {
 // index, for an entry no unique value names.
 func entryLock(table, index string, k ixKey) lockKey {
 	return lockKey{table: "\x00index\x00" + table + "\x00" + index, key: encodeKey(k)}
+}
+
+// recordKeys is the locks of r's record in the index sr searches, in the
+// order InnoDB takes them, each with the struct InnoDB keeps for it. kind is
+// the lock on the searched index's record. A search of the primary key locks
+// the row by it. A search of a secondary index locks that index's record
+// first and then, with withRow, the row on the primary key, which InnoDB
+// goes to from the secondary record.
+func (x *sqlExec) recordKeys(table string, sr indexSearch, r Row, mode lockMode, kind string, withRow bool) ([]lockKey, []lockStruct) {
+	row := lockKey{table, r.Key()}
+	index := cmp.Or(sr.index, "PRIMARY")
+	if index == "PRIMARY" {
+		return []lockKey{row}, []lockStruct{structKey(table, index, mode, kind)}
+	}
+	keys, structs := []lockKey{x.indexEntry(table, sr, r)}, []lockStruct{structKey(table, index, mode, kind)}
+	if withRow {
+		keys = append(keys, row)
+		structs = append(structs, structKey(table, "PRIMARY", mode, "record"))
+	}
+	return keys, structs
+}
+
+// lockKeys takes the locks recordKeys gave for r, one after another, and
+// returns those tx did not hold before. When another transaction holds one
+// of them, NOWAIT fails and SKIP LOCKED passes the record over, taking
+// none, and reports it skipped.
+func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockStruct, mode lockMode, policy *sqlir.LockClause) (taken []lockKey, skipped bool, err error) {
+	tx := x.tx
+	if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
+		if policy.SkipLocked {
+			x.skip(lockKey{table, r.Key()})
+			return nil, true, nil
+		}
+		return nil, false, tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
+	}
+	for i, k := range keys {
+		if _, held := tx.db.locks[k][tx]; !held {
+			taken = append(taken, k)
+		}
+		if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
+			return nil, false, err
+		}
+	}
+	return taken, false, nil
 }
 
 // checkSearch refuses a locking search whose locks depend on a choice of
@@ -991,10 +1022,7 @@ func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop
 func (x *sqlExec) lockScanRange(table, alias string, where sqlir.Expr, sr indexSearch, rg valRange, desc bool, n int, mode lockMode, policy *sqlir.LockClause) (count int, done bool, err error) {
 	tx := x.tx
 	cols := sr.key
-	// The scan's next-key locks are on the index it follows, and a row it
-	// reads through a secondary index is locked on the primary key too;
-	// each lock's struct is recorded as it is taken.
-	scanIndex := cmp.Or(sr.index, "PRIMARY")
+	// The scan's next-key locks are on the index it follows.
 	kind := "next-key"
 	if sr.unique {
 		kind = "record"
@@ -1042,29 +1070,12 @@ scan:
 			if closedStart(r) {
 				k = "record"
 			}
-			keys, structs := []lockKey{lk}, []lockStruct{structKey(table, "PRIMARY", mode, "record")}
-			if scanIndex == "PRIMARY" {
-				structs[0] = structKey(table, scanIndex, mode, k)
-			} else {
-				keys = append([]lockKey{x.indexEntry(table, sr, r)}, keys...)
-				structs = append([]lockStruct{structKey(table, scanIndex, mode, k)}, structs...)
-			}
-			skipped := false
-			if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
-				switch {
-				case policy.SkipLocked:
-					skipped = true
-					x.skip(lk)
-				case policy.NoWait:
-					return 0, false, tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
-				}
+			keys, structs := x.recordKeys(table, sr, r, mode, k, true)
+			var skipped bool
+			if _, skipped, err = x.lockKeys(table, r, keys, structs, mode, policy); err != nil {
+				return 0, false, err
 			}
 			if !skipped {
-				for i, k := range keys {
-					if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-						return 0, false, err
-					}
-				}
 				// A row tx deleted itself stays in the index for the scan to
 				// pass, matching nothing; any other row gone or moved was
 				// changed by the holder the lock waited for.
@@ -1124,19 +1135,9 @@ scan:
 			gap.hi, gap.hasHi, gap.hiOpen = keyOf(next, cols), true, true
 			// The record the scan reads past its end is the searched index's,
 			// and its row's too unless the read pushes its condition down.
-			keys := []lockKey{{table, next.Key()}}
-			structs := []lockStruct{structKey(table, scanIndex, mode, "next-key")}
-			if scanIndex != "PRIMARY" {
-				keys = []lockKey{x.indexEntry(table, sr, next)}
-				if !x.pushdown {
-					keys = append(keys, lockKey{table, next.Key()})
-					structs = append(structs, structKey(table, "PRIMARY", mode, "record"))
-				}
-			}
-			for i, k := range keys {
-				if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-					return 0, false, err
-				}
+			keys, structs := x.recordKeys(table, sr, next, mode, "next-key", !x.pushdown)
+			if _, _, err := x.lockKeys(table, next, keys, structs, mode, nil); err != nil {
+				return 0, false, err
 			}
 		} else {
 			gap.hasHi = false
@@ -1297,34 +1298,12 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 		} else if closedStart(r) {
 			k = "record"
 		}
-		row := lockKey{table, r.Key()}
-		keys, structs := []lockKey{row}, []lockStruct{structKey(table, index, mode, k)}
-		if index != "PRIMARY" {
-			// The searched index's record comes first, then the row on the
-			// primary key, which InnoDB also reads for the record past the
-			// range before it finds the range ended, unless the read pushes
-			// its condition down to the index (x.pushdown).
-			keys, structs = []lockKey{x.indexEntry(table, sr, r)}, structs[:1]
-			if matched || !x.pushdown {
-				keys = append(keys, row)
-				structs = append(structs, structKey(table, "PRIMARY", mode, "record"))
-			}
-		}
-		if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(lk lockKey) bool { return tx.heldByOther(lk, mode) }) {
-			if policy.SkipLocked {
-				x.skip(lockKey{table, r.Key()})
-				return nil
-			}
-			if policy.NoWait {
-				return tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
-			}
-		}
-		for i, lk := range keys {
-			if err := tx.lockModeAs(lk, mode, structs[i]); err != nil {
-				return err
-			}
-		}
-		return nil
+		// The row of the record past the range is read too, before InnoDB
+		// finds the range ended, unless the read pushes its condition down
+		// to the index (x.pushdown).
+		keys, structs := x.recordKeys(table, sr, r, mode, k, matched || !x.pushdown)
+		_, _, err := x.lockKeys(table, r, keys, structs, mode, policy)
+		return err
 	}
 	lockRows := func(pick func(Row) bool) error {
 		for _, r := range rows {
