@@ -1248,14 +1248,14 @@ func (x *sqlExec) evalSetOp(sel *sqlir.SelectStmt, outer *env) ([]string, []Row,
 // skips are locked as well. On InnoDB the first table's search takes its
 // next-key locks first, and an aggregate is computed over the rows locked.
 func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) ([]string, []Row, error) {
-	var stop *scanStop // where the range locks stopped, which the rows follow
+	var path *accessPath // the search a LIMIT stopped, whose order the rows follow
 	var err error
 	if x.tx.db.kind.InnoDB() {
 		// A locking read reads the latest rows, also as a subquery of a
 		// plain read that reads a snapshot.
 		defer func(c bool) { x.consistent = c }(x.consistent)
 		x.consistent = false
-		if stop, err = x.rangeLocks(sel, plan); err != nil {
+		if path, err = x.rangeLocks(sel, plan); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1284,11 +1284,8 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 	if rows, err = x.where(sel, rows, outer); err != nil {
 		return nil, nil, err
 	}
-	if stop != nil {
-		f := sel.From
-		if err := x.inScanOrder(x.tx.db.resolve(f.Name), cmp.Or(f.Alias, relname(f.Name)), sel.Where, stop, rows); err != nil {
-			return nil, nil, err
-		}
+	if err := x.inScanOrder(path, rows); err != nil {
+		return nil, nil, err
 	}
 	if isAggregate(sel) || sel.Distinct || len(sel.DistinctOn) > 0 || len(windowsOf(sel)) > 0 {
 		// planLocking lets these through on InnoDB only, which locks the
@@ -1391,7 +1388,7 @@ rows:
 // Which table MySQL reads first is its optimizer's choice, except when the
 // first one is a const table, looked up by a unique key, which it reads
 // before the others; a locking join of any other shape is refused.
-func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, error) {
+func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath, error) {
 	f := sel.From
 	if f == nil || f.Name == "" || x.isCTE(f.Name) {
 		return nil, nil
@@ -1407,7 +1404,8 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 	if !slices.Contains(plan.targets, alias) {
 		return nil, nil // FOR UPDATE OF names other tables
 	}
-	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(x.scanSearch(table, alias, sel.Where).ranges) > 1) {
+	p := x.accessPath(table, alias, sel.Where, nil)
+	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(p.scan.ranges) > 1) {
 		// MySQL may follow an index in the order the alias names, or in
 		// none for an alias of a constant, and stop at the LIMIT, where
 		// detest, not resolving the alias, locks the whole search.
@@ -1419,15 +1417,17 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 		// rows, where detest locks the whole search.
 		return nil, x.unsupported("a locking read with LIMIT and DISTINCT, GROUP BY or a window function")
 	}
-	var stop *scanStop
 	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 && !ordersByAlias(sel) {
 		var err error
-		if stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
+		if p.stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
 			return nil, err
 		}
 	}
-	defer x.pushDown(sel, table, alias, sel.Where)()
-	return stop, x.nextKeyLocks(table, alias, sel.Where, mode, sel.Lock, stop)
+	defer x.pushDown(sel, p)()
+	if err := x.lockPath(p, mode, sel.Lock); err != nil || p.stop == nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // anyRow is a row of table with a value of its type in each column, for a
@@ -1446,16 +1446,16 @@ func (x *sqlExec) anyRow(table string) Row {
 	return r
 }
 
-// pushDown sets x.pushdown for a locking read's search of table by where,
+// pushDown sets x.pushdown for a locking read's search of a table by p,
 // when it goes through a secondary index that does not hold every column
 // the read uses of table, and returns the function that clears it.
-func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, table, alias string, where sqlir.Expr) func() {
-	sr := x.searchRange(table, alias, where)
-	def := x.tx.db.defs[table]
+func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, p *accessPath) func() {
+	sr := p.search
+	def := x.tx.db.defs[p.table]
 	if def == nil || sr.index == "" || sr.index == "PRIMARY" {
 		return func() {}
 	}
-	x.pushdown = !x.covers(sel, table, alias, sr.cols)
+	x.pushdown = !x.covers(sel, p.table, p.alias, sr.cols)
 	return func() { x.pushdown = false }
 }
 
@@ -1492,7 +1492,8 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 	if sel.Limit != nil || sel.Offset != nil {
 		return x.unsupported("a locking read joining tables with LIMIT or OFFSET, which stop MySQL's nested loop partway")
 	}
-	sr := x.searchRange(table, alias, sel.Where)
+	p := x.accessPath(table, alias, sel.Where, nil)
+	sr := p.search
 	if !sr.unique || len(sr.ranges) != 1 {
 		return x.unsupported("a locking read joining tables whose first table is not looked up by one value of a unique key, so MySQL's optimizer chooses which table it reads first")
 	}
@@ -1537,7 +1538,7 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 	locksJoined := slices.Contains(plan.targets, jalias)
 	// Checked before anything is locked, as a refused statement must leave
 	// the transaction as it was.
-	if err := x.checkLocking(table, alias, sel.Where); err != nil {
+	if err := x.checkPath(p); err != nil {
 		return err
 	}
 	if locksJoined {
@@ -1552,14 +1553,14 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 		}
 		for _, r := range rows {
 			x.searchOuter = &searchOuter{table: jtable, alias: jalias, env: newJrow(alias, r).env(nil)}
-			if err := x.checkLocking(jtable, jalias, where); err != nil {
+			if err := x.checkPath(x.accessPath(jtable, jalias, where, nil)); err != nil {
 				return err
 			}
 		}
 	}
 	x.searchOuter = nil
 	if slices.Contains(plan.targets, alias) {
-		if err := x.nextKeyLocks(table, alias, sel.Where, mode, sel.Lock, nil); err != nil {
+		if err := x.lockPath(p, mode, sel.Lock); err != nil {
 			return err
 		}
 	}
@@ -1572,8 +1573,9 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 	}
 	for _, r := range rows {
 		x.searchOuter = &searchOuter{table: jtable, alias: jalias, env: newJrow(alias, r).env(nil)}
-		clear := x.pushDown(sel, jtable, jalias, where)
-		err := x.nextKeyLocks(jtable, jalias, where, mode, sel.Lock, nil)
+		jp := x.accessPath(jtable, jalias, where, nil)
+		clear := x.pushDown(sel, jp)
+		err := x.lockPath(jp, mode, sel.Lock)
 		clear()
 		if err != nil {
 			return err
