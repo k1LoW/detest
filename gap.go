@@ -284,7 +284,9 @@ func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClaus
 	tx.noteTableLock(table, mode)
 	if !p.gaps {
 		if p.secondary {
-			return x.recordLocks(p, mode, policy)
+			// Read Committed has no gap locks, so a search through a
+			// secondary index locks the entries it reads and their rows.
+			return x.newScan(p, mode, policy).run()
 		}
 		return nil
 	}
@@ -309,62 +311,6 @@ func (x *sqlExec) checkPath(p *accessPath) error {
 		return x.checkSearch(p)
 	}
 	return nil
-}
-
-// recordLocks takes the locks a locking search through a secondary index
-// takes at Read Committed, which has no gap locks: the index's record and
-// the row of each entry in the searched range, both waited for, then
-// released again for a row WHERE does not take, as InnoDB releases them,
-// leaving their structs.
-func (x *sqlExec) recordLocks(p *accessPath, mode lockMode, policy *sqlir.LockClause) error {
-	tx := x.tx
-	table, alias, where, sr := p.table, p.alias, p.where, p.search
-	inRange := func(r Row) bool {
-		return slices.ContainsFunc(sr.ranges, func(rg valRange) bool { return rg.contains(keyOf(r, sr.key)) })
-	}
-	// The scan goes along the index, and starts over after each entry, as a
-	// wait may let another transaction move an entry into the range or out
-	// of it; an entry seen once is not locked again.
-	seen := map[string]bool{}
-scan:
-	for {
-		var in []Row
-		for _, r := range tx.lockingRows(table) {
-			if inRange(r) && x.inIndex(table, sr, r) && !seen[r.Key()+"\x00"+encodeKey(keyOf(r, sr.key))] {
-				in = append(in, r)
-			}
-		}
-		if len(in) == 0 {
-			return nil
-		}
-		r := slices.MinFunc(in, func(a, b Row) int { return keyCompare(keyOf(a, sr.key), keyOf(b, sr.key)) })
-		seen[r.Key()+"\x00"+encodeKey(keyOf(r, sr.key))] = true
-		keys, structs := x.recordKeys(table, sr, r, mode, "record", true)
-		taken, skipped, err := x.lockKeys(table, r, keys, structs, mode, policy)
-		if err != nil {
-			return err
-		}
-		if skipped {
-			continue scan
-		}
-		cur, ok := tx.view(table, r.Key())
-		match := ok && inRange(cur)
-		if match && where != nil {
-			var err error
-			if match, err = x.evalBool(where, newJrow(alias, cur).env(nil)); err != nil {
-				return err
-			}
-		}
-		if !match && len(taken) > 0 {
-			tx.locks = slices.DeleteFunc(tx.locks, func(k lockKey) bool { return slices.Contains(taken, k) })
-			tx.releaseLocks(taken)
-		}
-		if match && x.scanned != nil {
-			if err := x.scanned(table, cur); err != nil {
-				return err
-			}
-		}
-	}
 }
 
 // indexEntry is the lock key of r's record in the secondary index sr
