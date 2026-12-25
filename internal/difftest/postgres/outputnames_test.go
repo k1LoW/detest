@@ -24,6 +24,98 @@ var outputNameCases = []difftest.Case{
 			difftest.Q(0, `SELECT id::text, count(*) FROM q GROUP BY id ORDER BY id`),
 		},
 	},
+	{
+		Name:   "a locking read sorts by an alias over a column, updating 50",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10), (50, 5), (100, 4), (200, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT -id AS id FROM t WHERE id IN (50, 100, 200) ORDER BY id DESC LIMIT 1 FOR UPDATE`),
+			difftest.S(1, `UPDATE t SET v = v + 1 WHERE id = 50`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a locking read sorts by an alias over a column, updating 200",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10), (50, 5), (100, 4), (200, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT -id AS id FROM t WHERE id IN (50, 100, 200) ORDER BY id DESC LIMIT 1 FOR UPDATE`),
+			difftest.S(1, `UPDATE t SET v = v + 1 WHERE id = 200`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a locking read sorts by a position, updating 200",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10), (50, 5), (100, 4), (200, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT id, v FROM t ORDER BY 2 LIMIT 1 FOR UPDATE`),
+			difftest.S(1, `UPDATE t SET v = v + 1 WHERE id = 200`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a locking read sorts by a position in a star, updating 200",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10), (50, 5), (100, 4), (200, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT * FROM t ORDER BY 2 LIMIT 1 FOR UPDATE`),
+			difftest.S(1, `UPDATE t SET v = v + 1 WHERE id = 200`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a locking read sorts by a name an output column takes from its expression, updating 200",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10), (50, 5), (100, 4), (200, 3)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT id::text FROM t ORDER BY id LIMIT 3 FOR UPDATE`),
+			difftest.S(1, `UPDATE t SET v = v + 1 WHERE id = 200`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name: "a locking join sorts by an output column, updating 3",
+		Schema: []string{
+			`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`,
+			`CREATE TABLE u (id int PRIMARY KEY, tid int NOT NULL)`,
+		},
+		Seed: []string{
+			`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10), (50, 5), (100, 4), (200, 3)`,
+			`INSERT INTO u VALUES (1, 3), (2, 2), (3, 1)`,
+		},
+		Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT t.id FROM u JOIN t ON t.id = u.tid ORDER BY id DESC LIMIT 1 FOR UPDATE OF t`),
+			difftest.S(1, `UPDATE t SET v = v + 1 WHERE id = 3`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		// The row is picked by the version the snapshot sees and returned as
+		// it is once locked.
+		Name:   "a locking read sorts by an alias before it waits",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.S(0, `UPDATE t SET v = 99 WHERE id = 1`),
+			difftest.Q(1, `SELECT -v AS v, id FROM t ORDER BY v LIMIT 1 FOR UPDATE`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
 }
 
 func TestDiffOutputNames(t *testing.T) {

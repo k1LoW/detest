@@ -1353,14 +1353,17 @@ func (x *sqlExec) scan(sel *sqlir.SelectStmt, outer *env) ([]jrow, error) {
 	return out, nil
 }
 
-func (x *sqlExec) order(keys []sqlir.OrderKey, rows []jrow, outer *env) error {
+// order sorts rows by keys, each evaluated as its counterpart in by, which a
+// locking read resolves the output columns in. The collation of a key is
+// noted under the statement's own expression, so keys stays as written.
+func (x *sqlExec) order(keys, by []sqlir.OrderKey, rows []jrow, outer *env) error {
 	if len(keys) == 0 {
 		return nil
 	}
 	vals := make([][]any, len(rows))
 	for i, r := range rows {
 		vals[i] = make([]any, len(keys))
-		for j, k := range keys {
+		for j, k := range by {
 			v, err := x.eval(k.Expr, r.env(outer))
 			if err != nil {
 				return x.unsupportedExpr(err, "in ORDER BY")
@@ -2528,7 +2531,7 @@ func (x *sqlExec) lockJoinedReads(from []sqlir.TableRef, c jrow) (jrow, bool, er
 // and returns its LIMIT, or -1 without one. The limit counts the rows written,
 // which a candidate re-checked after a lock wait may no longer be.
 func (x *sqlExec) writeLimit(cands []jrow, order []sqlir.OrderKey, limit sqlir.Expr) (int, error) {
-	if err := x.order(order, cands, nil); err != nil {
+	if err := x.order(order, order, cands, nil); err != nil {
 		return 0, err
 	}
 	if limit == nil {

@@ -2,6 +2,7 @@ package mysql_test
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2294,12 +2295,69 @@ var cases = []difftest.Case{
 }
 
 func TestDiff(t *testing.T) {
-	for _, c := range cases {
+	for _, c := range slices.Concat(cases, orderKeyCases()) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
 		})
 	}
+}
+
+// orderKeyWait runs query in a transaction of isolation level begin and then,
+// on another connection, updates row id, which waits only when the read locked
+// it.
+func orderKeyWait(name, begin string, schema []string, seed, query string, id int) difftest.Case {
+	return difftest.Case{
+		Name:   name,
+		Schema: schema,
+		Seed:   []string{seed},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, begin),
+			difftest.Q(0, query),
+			difftest.S(1, fmt.Sprintf(`UPDATE t SET v = v + 1 WHERE id = %d`, id)),
+			difftest.S(0, `COMMIT`),
+		},
+	}
+}
+
+// orderKeyCases are the locking reads whose ORDER BY has to be read as the
+// server reads it, from the select list or by sorting, to pick the row.
+func orderKeyCases() []difftest.Case {
+	plain := []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`}
+	plainSeed := `INSERT INTO t VALUES ` + seqRows(300, func(i int) string { return fmt.Sprintf("(%d, %d)", i, 1000-i) })
+	keyed := []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL, KEY (k))`}
+	keyedSeed := `INSERT INTO t VALUES ` + seqRows(300, func(i int) string { return fmt.Sprintf("(%d, %d, %d)", i, 1000-i, i) })
+	constSeed := `INSERT INTO t VALUES (1, 30, 9), (2, 20, 8), (3, 10, 7), (50, 5, 6), (100, 4, 5), (200, 3, 4)`
+	var out []difftest.Case
+	add := func(name, begin string, schema []string, seed, query string, ids ...int) {
+		for _, id := range ids {
+			out = append(out, orderKeyWait(fmt.Sprintf("%s, updating %d", name, id), begin, schema, seed, query, id))
+		}
+	}
+	add("an alias over a column sorts an IN list", rr, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id IN (50, 100, 200) ORDER BY id DESC LIMIT 1 FOR UPDATE`, 200, 120)
+	add("an arithmetic key sorts an IN list", rr, plain, plainSeed,
+		`SELECT id FROM t WHERE id IN (50, 100, 200) ORDER BY -id DESC LIMIT 1 FOR UPDATE`, 200, 120)
+	add("an alias of an expression is a later key of an IN list", rr, plain, plainSeed,
+		`SELECT id, -v AS w FROM t WHERE id IN (50, 100, 200) ORDER BY id, w LIMIT 1 FOR UPDATE`, 200, 120)
+	add("an alias over a column sorts a range", rr, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 299, 50)
+	add("an alias over a column sorts a range without a LIMIT", rr, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC FOR UPDATE`, 299, 50)
+	add("an alias over a column sorts a serializable plain read", ser, plain, plainSeed,
+		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1`, 299, 50)
+	add("an arithmetic key sorts an IN list on a secondary index", rr, keyed, keyedSeed,
+		`SELECT id FROM t WHERE k IN (50, 100, 200) ORDER BY v * 2 LIMIT 1 FOR UPDATE`, 100, 120)
+	add("an alias over an indexed column sorts an IN list on that index", rr, keyed, keyedSeed,
+		`SELECT -v AS k, id FROM t WHERE k IN (50, 100, 200) ORDER BY k LIMIT 1 FOR UPDATE`, 100, 120)
+	add("an alias of a constant ties a range of a secondary index", rr, keyed, constSeed,
+		`SELECT 1 AS id, v FROM t WHERE k >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 1)
+	add("an alias of a constant ties a range of the primary key", rr, keyed, constSeed,
+		`SELECT 1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 1)
+	add("an ORDER BY NULL stops a range of the primary key at its LIMIT", rr, keyed, constSeed,
+		`SELECT v FROM t WHERE id >= 1 ORDER BY NULL LIMIT 1 FOR UPDATE`, 200)
+	return out
 }
 
 // seqRows is n rows, the ith as row gives it, from 1.

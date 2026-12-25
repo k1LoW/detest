@@ -956,6 +956,58 @@ func readsOwnItem(sel *sqlir.SelectStmt, r *sqlir.ColumnRef) bool {
 	})
 }
 
+// lockOrder is the ORDER BY of a locking read with each key that names or
+// numbers an output column replaced by what the column holds. A locking read
+// sorts its rows before it computes the select list, so it has no output row
+// to read such a key from, as outputValue does.
+func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) []sqlir.OrderKey {
+	keys := slices.Clone(sel.OrderBy)
+	if len(keys) == 0 {
+		return nil
+	}
+	ocols := x.outputCols(sel, rows)
+	for i, k := range keys {
+		n := -1
+		switch v := k.Expr.(type) {
+		case *sqlir.ColumnRef:
+			if v.Table == "" {
+				n = slices.IndexFunc(ocols, func(c outCol) bool { return c.key == v.Column })
+			}
+		case *sqlir.Const:
+			if p, ok := v.Value.(int64); ok && p >= 1 && int(p) <= len(ocols) {
+				n = int(p) - 1
+			}
+		}
+		if n < 0 {
+			continue
+		}
+		if c := ocols[n]; c.alias != "" || c.col != "" {
+			keys[i].Expr = &sqlir.ColumnRef{Table: c.alias, Column: c.col}
+		} else {
+			keys[i].Expr = sel.Targets[c.target].Expr
+		}
+	}
+	return keys
+}
+
+// scanOrder is lockOrder as a scan of one range follows it, without the keys
+// that read no column of the table, which MySQL drops as constant.
+func (x *sqlExec) scanOrder(sel *sqlir.SelectStmt, table, alias string) []sqlir.OrderKey {
+	keys := x.lockOrder(sel, nil)
+	if len(x.scanSearch(table, alias, sel.Where).ranges) > 1 {
+		return keys
+	}
+	return slices.DeleteFunc(keys, func(k sqlir.OrderKey) bool {
+		switch e := k.Expr.(type) {
+		case *sqlir.Const, *sqlir.Param:
+			return true
+		case *sqlir.ColumnRef:
+			return !x.searchedColumn(e, table, alias)
+		}
+		return false
+	})
+}
+
 // stopAt is where a scan with LIMIT stops: after the rows LIMIT and OFFSET
 // take together. It is nil without a LIMIT.
 func (x *sqlExec) stopAt(order []sqlir.OrderKey, limit, offset sqlir.Expr) (*scanStop, error) {
@@ -1299,7 +1351,7 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 		}
 		return x.compute(sel, locked, outer)
 	}
-	if err := x.order(sel.OrderBy, rows, outer); err != nil {
+	if err := x.order(sel.OrderBy, x.lockOrder(sel, rows), rows, outer); err != nil {
 		return nil, nil, err
 	}
 	offset, limit, err := x.offsetLimit(sel, outer)
@@ -1407,10 +1459,10 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 	if !slices.Contains(plan.targets, alias) {
 		return nil, nil // FOR UPDATE OF names other tables
 	}
-	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(x.scanSearch(table, alias, sel.Where).ranges) > 1) {
-		// MySQL may follow an index in the order the alias names, or in
-		// none for an alias of a constant, and stop at the LIMIT, where
-		// detest, not resolving the alias, locks the whole search.
+	if sel.Limit != nil && x.tx.db.kind.InnoDB() && ordersByOwnColumnAlias(sel, table, alias) {
+		// MySQL may follow an index in the order of the column the alias
+		// names and stop at the LIMIT, also with no WHERE, where detest
+		// locks the whole table.
 		return nil, x.unsupported("a locking read with LIMIT ordered by a select alias")
 	}
 	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (sel.Distinct || len(sel.GroupBy) > 0 || len(windowsOf(sel)) > 0) {
@@ -1420,9 +1472,9 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 		return nil, x.unsupported("a locking read with LIMIT and DISTINCT, GROUP BY or a window function")
 	}
 	var stop *scanStop
-	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 && !ordersByAlias(sel) {
+	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 {
 		var err error
-		if stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
+		if stop, err = x.stopAt(x.scanOrder(sel, table, alias), sel.Limit, sel.Offset); err != nil {
 			return nil, err
 		}
 	}
