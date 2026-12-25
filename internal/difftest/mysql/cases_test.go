@@ -829,10 +829,13 @@ var cases = []difftest.Case{
 	{
 		// Past the keys detest searches as points, each value of a whole
 		// unique key on a secondary index still locks its record alone,
-		// without a LIMIT too.
+		// without a LIMIT too. MySQL reads the list by its ranges from some
+		// 400 rows on. The table is not much larger, since detest checks a
+		// unique index against every row, and a seed that takes longer than
+		// the stall watchdog waits fails the run under the race detector.
 		Name:   "a long IN list on a unique secondary index locks the records alone",
 		Schema: []string{`CREATE TABLE t (u INT NOT NULL, id INT PRIMARY KEY, UNIQUE KEY (u))`},
-		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(2000, func(i int) string { return fmt.Sprintf("(%d, %d)", i*10, i) })},
+		Seed:   []string{`INSERT INTO t VALUES ` + seqRows(700, func(i int) string { return fmt.Sprintf("(%d, %d)", i*10, i) })},
 		Conns:  2,
 		Steps: []difftest.Step{
 			difftest.S(0, rr),
