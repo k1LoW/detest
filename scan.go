@@ -22,16 +22,44 @@ type scan struct {
 	p      *accessPath
 	mode   lockMode
 	policy *sqlir.LockClause // a locking read's NOWAIT or SKIP LOCKED
-	read   map[string]bool   // the entries read
+
+	// steps is the ranges of the search, grouped as the scan reads them.
+	// A scan that stops at a LIMIT reads one range after another, as which
+	// rows it takes depends on the order. One that reads to the end takes
+	// every range in one step, in the order of the index.
+	steps [][]valRange
+	desc  bool // each step is read from its end
+	limit int  // the matching rows the scan stops after, 0 when it reads to the end
+
+	at      int             // the step the scan is in
+	read    map[string]bool // the entries read
+	matched map[string]bool // the rows matched, by primary key
 }
 
 func (x *sqlExec) newScan(p *accessPath, mode lockMode, policy *sqlir.LockClause) *scan {
-	return &scan{x: x, p: p, mode: mode, policy: policy, read: map[string]bool{}}
+	s := &scan{x: x, p: p, mode: mode, policy: policy, read: map[string]bool{}, matched: map[string]bool{}}
+	s.steps = [][]valRange{p.search.ranges}
+	if p.stop == nil {
+		return s
+	}
+	ranges, desc, ok := x.stopOrder(p)
+	if !ok {
+		return s // MySQL sorts what the search finds, so it reads all of it
+	}
+	s.limit, s.desc, s.steps = p.stop.n, desc, nil
+	for _, rg := range ranges {
+		s.steps = append(s.steps, []valRange{rg})
+	}
+	return s
 }
 
-// run reads the entries of the searched ranges until none is left.
+// run reads the entries of the searched ranges until none is left, or until
+// the rows it matched fill the LIMIT.
 func (s *scan) run() error {
-	for {
+	if s.p.stop != nil && s.p.stop.n == 0 {
+		return nil // LIMIT 0 reads nothing
+	}
+	for s.limit == 0 || len(s.matched) < s.limit {
 		r, ok := s.next()
 		if !ok {
 			return nil
@@ -40,6 +68,7 @@ func (s *scan) run() error {
 			return err
 		}
 	}
+	return nil
 }
 
 // entry names r's entry in the searched index. A row another transaction is
@@ -53,20 +82,32 @@ func (s *scan) inRange(r Row) bool {
 	return slices.ContainsFunc(sr.ranges, func(rg valRange) bool { return rg.contains(keyOf(r, sr.key)) })
 }
 
-// next is the first entry of the searched ranges that the scan has not read,
-// among the rows as they are now.
+// next is the first entry the scan has not read, among the rows as they are
+// now. It is looked for in the step the scan is in and the steps after it,
+// as a scan does not go back. Entries of one key come in the order of the
+// primary key, which a secondary index's entries end in.
 func (s *scan) next() (Row, bool) {
 	x, table, sr := s.x, s.p.table, s.p.search
-	var in []Row
-	for _, r := range x.tx.lockingRows(table) {
-		if s.inRange(r) && x.inIndex(table, sr, r) && !s.read[s.entry(r)] {
-			in = append(in, r)
+	rows := x.tx.lockingRows(table)
+	pk := x.tx.db.defs[table].pk
+	for ; s.at < len(s.steps); s.at++ {
+		var in []Row
+		for _, r := range rows {
+			k := keyOf(r, sr.key)
+			if slices.ContainsFunc(s.steps[s.at], func(rg valRange) bool { return rg.contains(k) }) && x.inIndex(table, sr, r) && !s.read[s.entry(r)] {
+				in = append(in, r)
+			}
+		}
+		if len(in) > 0 {
+			return slices.MinFunc(in, func(a, b Row) int {
+				if s.desc {
+					a, b = b, a
+				}
+				return scanCompare(sr.key, pk, a, b)
+			}), true
 		}
 	}
-	if len(in) == 0 {
-		return nil, false
-	}
-	return slices.MinFunc(in, func(a, b Row) int { return keyCompare(keyOf(a, sr.key), keyOf(b, sr.key)) }), true
+	return nil, false
 }
 
 // visit reads the entry r. It locks the index's record and the row, waiting
@@ -95,7 +136,13 @@ func (s *scan) visit(r Row) error {
 		tx.locks = slices.DeleteFunc(tx.locks, func(k lockKey) bool { return slices.Contains(got.taken, k) })
 		tx.releaseLocks(got.taken)
 	}
-	if match && x.scanned != nil {
+	if !match {
+		return nil
+	}
+	// A row another transaction is moving is met in both its versions,
+	// which are one row to the LIMIT.
+	s.matched[r.Key()] = true
+	if x.scanned != nil {
 		return x.scanned(p.table, cur)
 	}
 	return nil
