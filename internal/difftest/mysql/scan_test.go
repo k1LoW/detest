@@ -126,6 +126,38 @@ var scanCases = []difftest.Case{
 			difftest.S(2, `COMMIT`),
 		},
 	},
+	// InnoDB's cursor goes on from where it stood when a wait ends. A row
+	// that arrives behind it is not read, so the statement neither returns
+	// nor locks it, and one that arrives ahead of it is read like any other.
+	arriving("read committed passes a row that arrives behind a waiting scan",
+		difftest.Q(0, `SELECT id FROM t WHERE a >= 5 AND a <= 10 ORDER BY a, id FOR UPDATE`), `(6, 5, 6)`),
+	arriving("read committed reads a row that arrives ahead of a waiting scan",
+		difftest.Q(0, `SELECT id FROM t WHERE a >= 5 AND a <= 10 ORDER BY a, id FOR UPDATE`), `(6, 10, 6)`),
+	arriving("a read committed update passes a row that arrives behind its scan",
+		difftest.S(0, `UPDATE t SET v = v + 100 WHERE a >= 5 AND a <= 10`), `(6, 5, 6)`),
+	arriving("a read committed delete passes a row that arrives behind its scan",
+		difftest.S(0, `DELETE FROM t WHERE a >= 5 AND a <= 10`), `(6, 5, 6)`),
+}
+
+// arriving is a case in which stmt, on conn 0 at Read Committed, waits for
+// row 3, the last entry of its search, while conn 2 inserts row. Conn 2
+// then writes to the new row, which waits if the statement locked it.
+func arriving(name string, stmt difftest.Step, row string) difftest.Case {
+	return difftest.Case{
+		Name: name, Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET v = 30 WHERE id = 3`),
+			difftest.S(0, rc),
+			stmt,
+			difftest.S(2, `INSERT INTO t VALUES `+row),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, rc),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 6`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	}
 }
 
 func TestDiffScan(t *testing.T) {

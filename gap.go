@@ -249,37 +249,41 @@ func (tx *Tx) wakeGaps(tables map[string]bool) {
 // Serializable. policy is a locking read's NOWAIT or SKIP LOCKED, which
 // apply to the record locks only. A gap lock never waits, so it is taken all
 // the same.
-func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClause) error {
+//
+// rows is the rows the search read and matched, by primary key, where a
+// scan read them. The statement then takes no other row. It is nil where the
+// locks are still taken by a walk that does not say which rows it read.
+func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClause) (rows map[string]bool, err error) {
 	tx := x.tx
 	if !tx.db.kind.InnoDB() || tx.db.ignored[p.table] {
-		return nil
+		return nil, nil
 	}
 	table, alias, where, stop := p.table, p.alias, p.where, p.stop
 	// Checked before anything is locked, as a refused statement must leave
 	// the transaction as it was.
 	if err := x.checkPath(p); err != nil {
-		return err
+		return nil, err
 	}
 	if stop != nil && stop.n > 0 && x.unscannedOrder(p) {
-		return x.unsupported("a locking read over several ranges with LIMIT and an ORDER BY the index scan may follow")
+		return nil, x.unsupported("a locking read over several ranges with LIMIT and an ORDER BY the index scan may follow")
 	}
 	if p.gaps && x.unreadOnIndex(p) {
-		return x.unsupported("a locking search by a row constructor or an expression an index holds")
+		return nil, x.unsupported("a locking search by a row constructor or an expression an index holds")
 	}
 	if stop != nil && stop.n > 0 && x.unreadOnIndex(p) {
-		return x.unsupported("a locking read with LIMIT by a row constructor or an expression an index holds")
+		return nil, x.unsupported("a locking read with LIMIT by a row constructor or an expression an index holds")
 	}
 	if stop != nil && stop.n > 0 && unlistedIn(table, alias, where) {
-		return x.unsupported("a locking read with LIMIT over an IN list of values not known before the scan")
+		return nil, x.unsupported("a locking read with LIMIT over an IN list of values not known before the scan")
 	}
 	if stop != nil && stop.n > 0 && x.truncatedSearch(p) {
-		return x.unsupported("a locking read with LIMIT through an index with a prefix or an expression part")
+		return nil, x.unsupported("a locking read with LIMIT through an index with a prefix or an expression part")
 	}
 	if stop != nil && stop.n > 0 && x.unclusteredSearch(p) {
-		return x.unsupported("a locking read with LIMIT of a table with no primary key, other than by the key InnoDB clusters its rows by")
+		return nil, x.unsupported("a locking read with LIMIT of a table with no primary key, other than by the key InnoDB clusters its rows by")
 	}
 	if stop != nil && stop.n > 0 && x.memberSearch(p) {
-		return x.unsupported("a locking read with LIMIT through an index with an ENUM or SET part not fixed to one value")
+		return nil, x.unsupported("a locking read with LIMIT through an index with an ENUM or SET part not fixed to one value")
 	}
 	tx.noteTableLock(table, mode)
 	if !p.gaps {
@@ -288,7 +292,7 @@ func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClaus
 			// secondary index locks the entries it reads and their rows.
 			return x.newScan(p, mode, policy).run()
 		}
-		return nil
+		return nil, nil
 	}
 	// A lookup of one unique key reads one record whatever its LIMIT, and
 	// InnoDB locks it as it locks the lookup without one, by the record
@@ -297,11 +301,11 @@ func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClaus
 	if stop != nil && (stop.n == 0 || !p.search.unique || len(p.search.ranges) > 1) {
 		done, err := x.lockScanTo(p, mode, policy)
 		if err != nil || done {
-			return err
+			return nil, err
 		}
 	}
 	tx.noteTableLock(table, mode)
-	return x.lockSearch(table, p.search, mode, policy)
+	return nil, x.lockSearch(table, p.search, mode, policy)
 }
 
 // checkPath refuses a locking search by p whose locks detest does not model,
