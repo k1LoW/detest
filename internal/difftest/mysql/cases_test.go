@@ -23,6 +23,12 @@ var (
 	stockSeed   = []string{`INSERT INTO stock VALUES ('apple', 1), ('pear', 1)`}
 	itemsSchema = []string{`CREATE TABLE items (id INT PRIMARY KEY, k INT, v INT NOT NULL DEFAULT 0, KEY (k))` + binary}
 	itemsSeed   = []string{`INSERT INTO items (id, k) VALUES (10, 10), (20, 20), (30, 30)`}
+	// scanSeed puts five rows at the start of the index on a, in another
+	// order than the primary key's, and 400 rows past them, so that MySQL
+	// reads a search of the five by the index whatever it matches of them.
+	scanSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`}
+	scanFill   = `INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0)", 100+i, 1000+i) })
+	scanSeed   = []string{`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 10, 3), (4, 5, 4), (5, 20, 5)`, scanFill}
 )
 
 var cases = []difftest.Case{
@@ -1380,6 +1386,38 @@ var cases = []difftest.Case{
 			difftest.S(0, `UPDATE items SET v = 1 WHERE k = 10 AND v = 99`),
 			difftest.S(1, `UPDATE items SET v = 2 WHERE id = 10`),
 			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		// InnoDB never releases a lock it had to wait for. Row 4 does not
+		// match once its writer commits, and stays locked all the same.
+		Name:   "read committed keeps the lock of a row it waited for",
+		Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 4`),
+			difftest.S(0, rc),
+			difftest.S(0, `UPDATE t SET v = v + 100 WHERE a >= 5 AND a <= 10 AND v > 0`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, rc),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a read committed locking read keeps the lock of a row it waited for",
+		Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 4`),
+			difftest.S(0, rc),
+			difftest.Q(0, `SELECT COUNT(*) FROM t WHERE a >= 5 AND a <= 10 AND v > 0 FOR UPDATE`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, rc),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
 		},
 	},
 	{

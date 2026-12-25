@@ -76,8 +76,8 @@ func (s *scan) visit(r Row) error {
 	x, tx, p := s.x, s.x.tx, s.p
 	s.read[s.entry(r)] = true
 	keys, structs := x.recordKeys(p.table, p.search, r, s.mode, "record", true)
-	taken, skipped, err := x.lockKeys(p.table, r, keys, structs, s.mode, s.policy)
-	if err != nil || skipped {
+	got, err := x.lockKeys(p.table, r, keys, structs, s.mode, s.policy)
+	if err != nil || got.skipped {
 		return err
 	}
 	cur, ok := tx.view(p.table, r.Key())
@@ -87,12 +87,13 @@ func (s *scan) visit(r Row) error {
 			return err
 		}
 	}
-	if !match && len(taken) > 0 {
+	if !match && !got.waited && len(got.taken) > 0 {
 		// At Read Committed InnoDB releases the locks of a row the WHERE
 		// does not take, and keeps their structs. A lock tx held before the
-		// scan is not the scan's to release.
-		tx.locks = slices.DeleteFunc(tx.locks, func(k lockKey) bool { return slices.Contains(taken, k) })
-		tx.releaseLocks(taken)
+		// scan is not the scan's to release, and InnoDB keeps the locks of
+		// a record it had to wait for, whatever the WHERE says of the row.
+		tx.locks = slices.DeleteFunc(tx.locks, func(k lockKey) bool { return slices.Contains(got.taken, k) })
+		tx.releaseLocks(got.taken)
 	}
 	if match && x.scanned != nil {
 		return x.scanned(p.table, cur)

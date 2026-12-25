@@ -357,28 +357,36 @@ func (x *sqlExec) recordKeys(table string, sr indexSearch, r Row, mode lockMode,
 	return keys, structs
 }
 
-// lockKeys takes the locks recordKeys gave for r, one after another, and
-// returns those tx did not hold before. When another transaction holds one
-// of them, NOWAIT fails and SKIP LOCKED passes the record over, taking
-// none, and reports it skipped.
-func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockStruct, mode lockMode, policy *sqlir.LockClause) (taken []lockKey, skipped bool, err error) {
+// recordLock is what lockKeys did with the locks of one record.
+type recordLock struct {
+	taken   []lockKey // the locks tx did not hold before
+	skipped bool      // SKIP LOCKED passed the record over, and none is taken
+	waited  bool      // another transaction held one of them, and tx waited for it
+}
+
+// lockKeys takes the locks recordKeys gave for r, one after another. When
+// another transaction holds one of them, NOWAIT fails and SKIP LOCKED
+// passes the record over.
+func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockStruct, mode lockMode, policy *sqlir.LockClause) (recordLock, error) {
 	tx := x.tx
 	if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
 		if policy.SkipLocked {
 			x.skip(lockKey{table, r.Key()})
-			return nil, true, nil
+			return recordLock{skipped: true}, nil
 		}
-		return nil, false, tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
+		return recordLock{}, tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
 	}
+	var got recordLock
 	for i, k := range keys {
 		if _, held := tx.db.locks[k][tx]; !held {
-			taken = append(taken, k)
+			got.taken = append(got.taken, k)
 		}
+		got.waited = got.waited || len(tx.conflicting(k, mode)) > 0
 		if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-			return nil, false, err
+			return recordLock{}, err
 		}
 	}
-	return taken, false, nil
+	return got, nil
 }
 
 // checkSearch refuses a locking search whose locks depend on a choice of
@@ -1017,11 +1025,11 @@ scan:
 				k = "record"
 			}
 			keys, structs := x.recordKeys(table, sr, r, mode, k, true)
-			var skipped bool
-			if _, skipped, err = x.lockKeys(table, r, keys, structs, mode, policy); err != nil {
+			got, err := x.lockKeys(table, r, keys, structs, mode, policy)
+			if err != nil {
 				return 0, false, err
 			}
-			if !skipped {
+			if !got.skipped {
 				// A row tx deleted itself stays in the index for the scan to
 				// pass, matching nothing; any other row gone or moved was
 				// changed by the holder the lock waited for.
@@ -1082,7 +1090,7 @@ scan:
 			// The record the scan reads past its end is the searched index's,
 			// and its row's too unless the read pushes its condition down.
 			keys, structs := x.recordKeys(table, sr, next, mode, "next-key", !x.pushdown)
-			if _, _, err := x.lockKeys(table, next, keys, structs, mode, nil); err != nil {
+			if _, err := x.lockKeys(table, next, keys, structs, mode, nil); err != nil {
 				return 0, false, err
 			}
 		} else {
@@ -1248,7 +1256,7 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 		// finds the range ended, unless the read pushes its condition down
 		// to the index (x.pushdown).
 		keys, structs := x.recordKeys(table, sr, r, mode, k, matched || !x.pushdown)
-		_, _, err := x.lockKeys(table, r, keys, structs, mode, policy)
+		_, err := x.lockKeys(table, r, keys, structs, mode, policy)
 		return err
 	}
 	lockRows := func(pick func(Row) bool) error {
