@@ -430,36 +430,32 @@ func scanCompare(cols, pk []string, a, b Row) int {
 	return c
 }
 
-// inScanOrder puts the rows of a statement whose LIMIT stops the scan, with
-// no ORDER BY or one lockRangesTo reads an IN list in, in the order of the
-// index the scan follows, which lockScanTo
-// locks along, so the rows it takes are the ones MySQL's scan reaches first
-// and, where gaps are locked, the ones whose records and gaps it locked.
+// inScanOrder puts the rows of a statement whose LIMIT stops the scan in the
+// order the scan reads the index in, so the rows the LIMIT takes are the
+// ones MySQL's scan reaches first and the ones the scan locked. An ORDER BY
+// the scan follows sorts them afterwards and keeps that order among the
+// rows it ties, which are then in the order of the rest of the index and
+// of the primary key, backward for a descending scan.
 func (x *sqlExec) inScanOrder(p *accessPath, rows []jrow) error {
 	if p == nil || p.stop == nil {
 		return nil // the scan follows the index at any isolation level, gap locks or not
 	}
-	table, alias, stop, sr := p.table, p.alias, p.stop, p.scan
-	if len(stop.order) > 0 {
-		// Rows the ORDER BY ties come in the order the scan meets them,
-		// which lockRangesTo reads each range of an IN list forward in;
-		// the ORDER BY then sorts them, keeping that order among ties.
-		if _, ok := x.scanRanges(table, alias, sr, stop); !ok || len(sr.ranges) < 2 || sr.ambiguous {
-			return nil
-		}
-	} else if sr.ambiguous {
+	alias, sr := p.alias, p.scan
+	if len(p.stop.order) == 0 && sr.ambiguous {
 		// Which rows LIMIT takes follows the index MySQL's optimizer picks.
 		return x.unsupported("LIMIT over a search that more than one index serves")
-	} else if _, ok := x.scanRanges(table, alias, sr, stop); len(sr.ranges) > 1 && !ok {
+	}
+	_, desc, ok := x.stopOrder(p)
+	if !ok || sr.ambiguous || len(sr.cols) == 0 {
 		return nil
 	}
-	// The ranges of an IN list are read in the order of their keys, so the
-	// rows of all of them are in the index's order too.
-	if len(sr.cols) == 0 {
-		return nil
-	}
-	pk := x.tx.db.defs[table].pk
-	slices.SortStableFunc(rows, func(a, b jrow) int { return scanCompare(sr.cols, pk, a.by[alias], b.by[alias]) })
+	pk := x.tx.db.defs[p.table].pk
+	slices.SortStableFunc(rows, func(a, b jrow) int {
+		if desc {
+			a, b = b, a
+		}
+		return scanCompare(sr.cols, pk, a.by[alias], b.by[alias])
+	})
 	return nil
 }
 
@@ -482,22 +478,42 @@ func (x *sqlExec) lockScanTo(p *accessPath, mode lockMode, policy *sqlir.LockCla
 	if stop.n == 0 {
 		return true, nil // LIMIT 0 reads nothing
 	}
-	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
+	ranges, desc, ok := x.stopOrder(p)
+	if !ok {
 		return false, nil
 	}
 	if len(sr.ranges) > 1 {
-		return x.lockRangesTo(table, alias, where, sr, mode, policy, stop)
-	}
-	desc := false
-	if len(stop.order) == 1 {
-		c, ok := stop.order[0].Expr.(*sqlir.ColumnRef)
-		if !ok || sr.eq >= len(sr.cols) || c.Column != sr.cols[sr.eq] || c.Table != "" && !qualifies(c.Table, table, alias) {
-			return false, nil
-		}
-		desc = stop.order[0].Desc
+		return x.lockRangesTo(table, alias, where, sr, ranges, mode, policy, stop)
 	}
 	_, done, err = x.lockScanRange(table, alias, where, sr, sr.ranges[0], desc, stop.n, mode, policy)
 	return done, err
+}
+
+// stopOrder is how a scan by p that stops at its LIMIT reads the index. It
+// gives the ranges in the order the scan reads them and whether it reads
+// each from its end. ok is false when the scan does not stop there, as
+// MySQL sorts the rows the search finds before the LIMIT takes any, or reads
+// them in an order detest does not follow. A single range is read in the
+// index's order, or backward for a descending ORDER BY of the first column
+// the search does not fix. Several ranges are read as scanRanges orders
+// them, each forward.
+func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, desc, ok bool) {
+	stop, sr := p.stop, p.scan
+	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
+		return nil, false, false
+	}
+	if len(sr.ranges) > 1 {
+		ranges, ok = x.scanRanges(p.table, p.alias, sr, stop)
+		return ranges, false, ok
+	}
+	if len(stop.order) == 1 {
+		c, isColumn := stop.order[0].Expr.(*sqlir.ColumnRef)
+		if !isColumn || sr.eq >= len(sr.cols) || c.Column != sr.cols[sr.eq] || c.Table != "" && !qualifies(c.Table, p.table, p.alias) {
+			return nil, false, false
+		}
+		desc = stop.order[0].Desc
+	}
+	return sr.ranges, desc, true
 }
 
 // unscannedOrder reports a search of several ranges with an ORDER BY that
@@ -845,11 +861,7 @@ func (def *tableDef) ordersBy(fixed map[string]bool, keys []sqlir.OrderKey) bool
 // ranges of one key each, which a forward read of each meets in its order,
 // and only by the one column the keys differ in, which orders the ranges as
 // their keys do.
-func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
-	ranges, ok := x.scanRanges(table, alias, sr, stop)
-	if !ok {
-		return false, nil
-	}
+func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, ranges []valRange, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
 	count := 0
 	for _, rg := range ranges {
 		one := sr
