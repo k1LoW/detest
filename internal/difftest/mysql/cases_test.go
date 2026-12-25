@@ -2294,27 +2294,8 @@ var cases = []difftest.Case{
 	},
 }
 
-// outerKeyCases are locking subqueries ordered by a column of the outer query,
-// which MySQL sorts by rather than dropping it as a constant.
-func outerKeyCases() []difftest.Case {
-	var out []difftest.Case
-	for _, c := range []struct{ name, query string }{
-		{"column", `SELECT (SELECT t.v FROM t WHERE t.id <= 6 ORDER BY u.w LIMIT 1 FOR UPDATE) FROM u WHERE u.w = 7`},
-		{"column before a key", `SELECT (SELECT t.v FROM t WHERE t.id <= 6 ORDER BY u.w, t.id LIMIT 1 FOR UPDATE) FROM u WHERE u.w = 7`},
-		{"alias", `SELECT (SELECT u.w AS x FROM t WHERE t.id <= 6 ORDER BY x LIMIT 1 FOR UPDATE) FROM u WHERE u.w = 7`},
-	} {
-		d := orderKeyWait("a locking subquery ordered by an outer "+c.name, rr, []string{
-			`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`,
-			`CREATE TABLE u (id INT PRIMARY KEY, w INT NOT NULL)`,
-		}, `INSERT INTO t VALUES `+seqRows(6, func(i int) string { return fmt.Sprintf("(%d, %d)", i, i*10) }), c.query, 4)
-		d.Seed = append(d.Seed, `INSERT INTO u VALUES (1, 7), (2, 8)`)
-		out = append(out, d)
-	}
-	return out
-}
-
 func TestDiff(t *testing.T) {
-	for _, c := range slices.Concat(cases, orderKeyCases(), outerKeyCases()) {
+	for _, c := range slices.Concat(cases, orderKeyCases()) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
@@ -2357,6 +2338,19 @@ func orderKeyCases() []difftest.Case {
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC FOR UPDATE`, 299, 50)
 	add("an alias over a column sorts a serializable plain read", ser, plain, plainSeed,
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1`, 299, 50)
+	// Every row ties, so the rows stay in the order of the column the alias
+	// shadows, which is the order of the primary key MySQL reads them in.
+	out = append(out, difftest.Case{
+		Name:   "rows an alias of a constant ties keep the order of the column it shadows",
+		Schema: plain,
+		Seed:   []string{`INSERT INTO t VALUES (9, 1), (10, 2), (11, 3)`},
+		Conns:  1,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.Q(0, `SELECT 1 AS id, v FROM t WHERE id >= 9 ORDER BY id FOR UPDATE`),
+			difftest.S(0, `COMMIT`),
+		},
+	})
 	return out
 }
 

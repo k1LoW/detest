@@ -956,15 +956,18 @@ func readsOwnItem(sel *sqlir.SelectStmt, r *sqlir.ColumnRef) bool {
 	})
 }
 
-// lockOrder is the ORDER BY of a locking read with each key that names or
-// numbers an output column replaced by what the column holds. A locking read
-// sorts its rows before it computes the select list, so it has no output row
-// to read such a key from, as outputValue does.
-func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) []sqlir.OrderKey {
-	keys := slices.Clone(sel.OrderBy)
-	if len(keys) == 0 {
-		return nil
+// lockOrder is the ORDER BY of a locking read with each key that names an
+// output column replaced by what the column holds, and whether it replaced
+// any. A locking read sorts its rows before it computes the select list, so it
+// has no output row to read such a key from, as outputValue does. MySQL's
+// keys are replaced only for an explicit alias, as a column without one is
+// named otherwise than targetName names it, and its parser refuses positions.
+func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) ([]sqlir.OrderKey, bool) {
+	if len(sel.OrderBy) == 0 {
+		return nil, false
 	}
+	keys := slices.Clone(sel.OrderBy)
+	replaced := false
 	ocols := x.outputCols(sel, rows)
 	for i, k := range keys {
 		n := -1
@@ -978,7 +981,7 @@ func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) []sqlir.OrderKey
 				n = int(p) - 1
 			}
 		}
-		if n < 0 {
+		if n < 0 || x.tx.db.kind.InnoDB() && sel.Targets[ocols[n].target].Alias == "" {
 			continue
 		}
 		if c := ocols[n]; c.alias != "" || c.col != "" {
@@ -986,8 +989,9 @@ func (x *sqlExec) lockOrder(sel *sqlir.SelectStmt, rows []jrow) []sqlir.OrderKey
 		} else {
 			keys[i].Expr = sel.Targets[c.target].Expr
 		}
+		replaced = true
 	}
-	return keys
+	return keys, replaced
 }
 
 // stopAt is where a scan with LIMIT stops: after the rows LIMIT and OFFSET
@@ -1333,8 +1337,16 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 		}
 		return x.compute(sel, locked, outer)
 	}
-	if err := x.order(sel.OrderBy, x.lockOrder(sel, rows), rows, outer); err != nil {
+	if err := x.order(sel.OrderBy, sel.OrderBy, rows, outer); err != nil {
 		return nil, nil, err
+	}
+	// The sort by the output columns comes second, so that rows they tie, all
+	// of them for an alias of a constant, keep the order of the keys as
+	// written rather than the one the scan gave them.
+	if by, ok := x.lockOrder(sel, rows); ok {
+		if err := x.order(sel.OrderBy, by, rows, outer); err != nil {
+			return nil, nil, err
+		}
 	}
 	offset, limit, err := x.offsetLimit(sel, outer)
 	if err != nil {
@@ -1444,8 +1456,7 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(x.scanSearch(table, alias, sel.Where).ranges) > 1) {
 		// MySQL may follow an index in the order the alias names, or in
 		// none for an alias of a constant, and stop at the LIMIT, where
-		// detest locks the whole search. Sorting by what the alias names
-		// does not tell which it does.
+		// detest, not resolving the alias, locks the whole search.
 		return nil, x.unsupported("a locking read with LIMIT ordered by a select alias")
 	}
 	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (sel.Distinct || len(sel.GroupBy) > 0 || len(windowsOf(sel)) > 0) {
@@ -1455,64 +1466,14 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*scanStop, e
 		return nil, x.unsupported("a locking read with LIMIT and DISTINCT, GROUP BY or a window function")
 	}
 	var stop *scanStop
-	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 {
-		if err := x.checkConstantOrder(sel, table, alias); err != nil {
+	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 && !ordersByAlias(sel) {
+		var err error
+		if stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
 			return nil, err
-		}
-		if !ordersByAlias(sel) {
-			var err error
-			if stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
-				return nil, err
-			}
 		}
 	}
 	defer x.pushDown(sel, table, alias, sel.Where)()
 	return stop, x.nextKeyLocks(table, alias, sel.Where, mode, sel.Lock, stop)
-}
-
-// checkConstantOrder refuses a LIMIT that MySQL may stop at where detest
-// locks the whole search. MySQL drops a constant ORDER BY key, then follows
-// whichever index its optimizer picks by cost, or the index a key left
-// names, so where it stops is not told from the statement.
-func (x *sqlExec) checkConstantOrder(sel *sqlir.SelectStmt, table, alias string) error {
-	if gaps, secondary := x.searchLocks(table, alias, sel.Where); !gaps && !secondary {
-		return nil // only the rows returned are locked, wherever the scan stops
-	}
-	if sr := x.searchRange(table, alias, sel.Where); sr.unique && len(distinctRanges(sr.ranges)) < 2 {
-		return nil
-	}
-	stop, err := x.stopAt(sel.OrderBy, sel.Limit, sel.Offset)
-	if err != nil || stop == nil || stop.n == 0 {
-		return err
-	}
-	keys := x.lockOrder(sel, nil)
-	n := len(keys)
-	keys = slices.DeleteFunc(keys, func(k sqlir.OrderKey) bool {
-		// MySQL sorts by a function such as UUID(), which is no constant.
-		volatile := slices.ContainsFunc(sqlir.FuncCalls(k.Expr), func(f *sqlir.FuncCall) bool { return effectFuncs[f.Name] })
-		return len(sqlir.ColumnRefs(k.Expr)) == 0 && !volatile
-	})
-	if len(keys) == n || len(keys) > 1 {
-		return nil
-	}
-	sr := x.scanSearch(table, alias, sel.Where)
-	if len(keys) == 1 {
-		c, ok := keys[0].Expr.(*sqlir.ColumnRef)
-		if !ok || sr.eq >= len(sr.cols) || c.Column != sr.cols[sr.eq] || c.Table != "" && !qualifies(c.Table, table, alias) {
-			return nil
-		}
-	}
-	// A scan that runs out of rows before the LIMIT locks all it reads.
-	in := 0
-	for _, r := range x.tx.lockingRows(table) {
-		if len(sr.key) == 0 || x.inIndex(table, sr, r) && slices.ContainsFunc(sr.ranges, func(rg valRange) bool { return rg.contains(keyOf(r, sr.key)) }) {
-			in++
-		}
-	}
-	if in < stop.n {
-		return nil
-	}
-	return x.unsupported("a locking read with LIMIT ordered by a constant, which MySQL drops")
 }
 
 // anyRow is a row of table with a value of its type in each column, for a

@@ -116,6 +116,19 @@ var outputNameCases = []difftest.Case{
 			difftest.S(0, `COMMIT`),
 		},
 	},
+	{
+		Name:   "ORDER BY USING sorts by its operator, in a locking read too",
+		Schema: []string{`CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)`},
+		Conns:  1,
+		Steps: []difftest.Step{
+			difftest.S(0, `BEGIN`),
+			difftest.Q(0, `SELECT id FROM t ORDER BY v USING > LIMIT 1`),
+			difftest.Q(0, `SELECT -v AS v, id FROM t ORDER BY v USING > LIMIT 1 FOR UPDATE`),
+			difftest.Q(0, `SELECT -v AS v, id FROM t ORDER BY v USING < LIMIT 1 FOR UPDATE`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
 }
 
 func TestDiffOutputNames(t *testing.T) {

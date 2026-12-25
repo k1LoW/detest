@@ -1537,6 +1537,17 @@ func (c *pgConv) orderKeys(list []*pg.Node) ([]sqlir.OrderKey, error) {
 			return nil, err
 		}
 		k := sqlir.OrderKey{Expr: e, Desc: sb.SortbyDir == pg.SortByDir_SORTBY_DESC}
+		if sb.SortbyDir == pg.SortByDir_SORTBY_USING {
+			// < sorts as ASC does and > as DESC does, NULLs included.
+			var op string
+			if len(sb.UseOp) > 0 {
+				op = sb.UseOp[len(sb.UseOp)-1].GetString_().GetSval()
+			}
+			if op != "<" && op != ">" {
+				return nil, c.unsupported("ORDER BY ... USING an operator other than < and >")
+			}
+			k.Desc = op == ">"
+		}
 		switch sb.SortbyNulls {
 		case pg.SortByNulls_SORTBY_NULLS_FIRST:
 			k.Nulls = sqlir.NullsFirst
