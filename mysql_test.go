@@ -6091,32 +6091,40 @@ func TestMySQLLockingReadOverRangesInAnOrderNotScanned(t *testing.T) {
 	}
 }
 
-// A constant ORDER BY key that detest cannot drop as MySQL does is refused.
+// A constant ORDER BY key, which MySQL drops, is refused where the LIMIT
+// may stop the scan, and only there.
 func TestMySQLLockingReadWithLimitOrderedByAConstant(t *testing.T) {
 	s := newSim(t)
 	db, _ := s.DB("app", mysqlBin())
 	mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL, KEY (k))")
-	mustExec(t, db, "INSERT INTO t VALUES (1, 10, 2), (2, 20, 1)")
+	mustExec(t, db, "INSERT INTO t VALUES (1, 10, 3), (2, 20, 2), (3, 30, 1)")
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, q := range []string{
-		"SELECT CONCAT('a', 'b') AS id, v FROM t WHERE id >= 1 ORDER BY id LIMIT 1 FOR UPDATE",
-		"SELECT (SELECT 1) AS p, id FROM t WHERE id >= 1 ORDER BY p LIMIT 1 FOR UPDATE",
-		"SELECT id, 1 AS k FROM t ORDER BY k LIMIT 1 FOR UPDATE",
-		"SELECT id, 1 AS v FROM t ORDER BY v LIMIT 1 FOR UPDATE",
-		"SELECT *, 1 AS p FROM t ORDER BY p LIMIT 1 FOR UPDATE",
+	for q, refused := range map[string]bool{
+		"SELECT v FROM t ORDER BY NULL LIMIT 1 FOR UPDATE":                                      true,
+		"SELECT v FROM t WHERE k >= 1 ORDER BY NULL LIMIT 1 FOR UPDATE":                         true,
+		"SELECT 1 AS p FROM t WHERE id >= 1 ORDER BY p LIMIT 1 FOR UPDATE":                      true,
+		"SELECT -1 AS p, id FROM t WHERE id >= 1 ORDER BY p, id DESC LIMIT 1 FOR UPDATE":        true,
+		"SELECT CONCAT('a', 'b') AS p, v FROM t WHERE id >= 1 ORDER BY p LIMIT 1 FOR UPDATE":    true,
+		"SELECT (SELECT 1) AS p, id FROM t WHERE id >= 1 ORDER BY p LIMIT 1 FOR UPDATE":         true,
+		"SELECT v FROM t WHERE id >= 1 ORDER BY NULL LIMIT 3 FOR UPDATE":                        true,
+		"SELECT v FROM t WHERE id >= 1 ORDER BY NULL LIMIT 4 FOR UPDATE":                        false,
+		"SELECT v FROM t WHERE id >= 3 ORDER BY NULL LIMIT 2 FOR UPDATE":                        false,
+		"SELECT v FROM t ORDER BY NULL LIMIT 0 FOR UPDATE":                                      false,
+		"SELECT v FROM t WHERE id = 1 ORDER BY NULL LIMIT 1 FOR UPDATE":                         false,
+		"SELECT v FROM t WHERE id >= 1 ORDER BY v, CONCAT('a', 'b') LIMIT 1 FOR UPDATE":         false,
+		"SELECT v FROM t WHERE id >= 1 ORDER BY UUID() LIMIT 1 FOR UPDATE":                      false,
+		"SELECT v, CONCAT('a', 'b') AS p FROM t WHERE id >= 1 ORDER BY p, v LIMIT 1 FOR UPDATE": false,
 	} {
 		rows, err := tx.Query(q)
 		if err == nil {
 			_ = rows.Close()
 		}
-		// The last reads v, which KEY (k) does not hold.
-		covered := q != "SELECT *, 1 AS p FROM t ORDER BY p LIMIT 1 FOR UPDATE"
-		if errors.As(err, new(*ErrUnsupportedSQL)) != covered {
-			t.Errorf("%s: %v, want unsupported %v", q, err, covered)
+		if errors.As(err, new(*ErrUnsupportedSQL)) != refused || !refused && err != nil {
+			t.Errorf("%s: %v, want unsupported %v", q, err, refused)
 		}
 	}
 }

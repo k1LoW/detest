@@ -2341,13 +2341,10 @@ func orderKeyWait(name, begin string, schema []string, seed, query string, id in
 }
 
 // orderKeyCases are the locking reads whose ORDER BY has to be read as the
-// server reads it, from the select list or as a constant, to pick the row.
+// server reads it, from the select list, to pick the row.
 func orderKeyCases() []difftest.Case {
 	plain := []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`}
 	plainSeed := `INSERT INTO t VALUES ` + seqRows(300, func(i int) string { return fmt.Sprintf("(%d, %d)", i, 1000-i) })
-	keyed := []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, k INT NOT NULL, KEY (k))`}
-	keyedSeed := `INSERT INTO t VALUES ` + seqRows(300, func(i int) string { return fmt.Sprintf("(%d, %d, %d)", i, 1000-i, i) })
-	constSeed := `INSERT INTO t VALUES (1, 30, 9), (2, 20, 8), (3, 10, 7), (50, 5, 6), (100, 4, 5), (200, 3, 4)`
 	var out []difftest.Case
 	add := func(name, begin string, schema []string, seed, query string, ids ...int) {
 		for _, id := range ids {
@@ -2360,20 +2357,6 @@ func orderKeyCases() []difftest.Case {
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC FOR UPDATE`, 299, 50)
 	add("an alias over a column sorts a serializable plain read", ser, plain, plainSeed,
 		`SELECT -id AS id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 1`, 299, 50)
-	add("an alias of a constant ties a range of a secondary index", rr, keyed, constSeed,
-		`SELECT 1 AS id, v FROM t WHERE k >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 1)
-	add("an alias of a constant ties a range of the primary key", rr, keyed, constSeed,
-		`SELECT 1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 1)
-	add("an ORDER BY NULL stops a range of the primary key at its LIMIT", rr, keyed, constSeed,
-		`SELECT v FROM t WHERE id >= 1 ORDER BY NULL LIMIT 1 FOR UPDATE`, 200)
-	add("a negative constant alias is dropped from the order", rr, plain, plainSeed,
-		`SELECT -1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 2)
-	add("a sum of constants is dropped from the order", rr, plain, plainSeed,
-		`SELECT 1 + 1 AS id, v FROM t WHERE id >= 1 ORDER BY id DESC LIMIT 1 FOR UPDATE`, 2)
-	add("a key after a constant orders the scan", rr, plain, plainSeed,
-		`SELECT -1 AS p, id FROM t WHERE id >= 1 ORDER BY p, id DESC LIMIT 1 FOR UPDATE`, 300, 2)
-	add("a negative constant ties a range of a secondary index", rr, keyed, keyedSeed,
-		`SELECT id, -1 AS p FROM t WHERE k BETWEEN 200 AND 205 ORDER BY p LIMIT 1 FOR UPDATE`, 200, 205)
 	return out
 }
 
