@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.15.1](https://github.com/k1LoW/detest/compare/v0.15.0...v0.15.1) - 2026-12-25
+
+### Other Changes
+- refactor: decide the path an InnoDB search reads a table by once by @k1LoW in https://github.com/k1LoW/detest/pull/326
+
 ## [v0.15.0](https://github.com/k1LoW/detest/compare/v0.14.0...v0.15.0) - 2026-12-25
 
 ### New Features 🎉
