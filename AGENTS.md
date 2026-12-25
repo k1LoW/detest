@@ -32,6 +32,7 @@ These assumptions are what the question is asked under. A behavior that only app
 - The processes run DML (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) inside and outside transactions, through `database/sql`.
 - The server runs with its default settings, apart from the session settings detest lists as supported.
 - Values are the ones applications hold, not the extremes of a type's range.
+- MySQL reads a table by the index the WHERE searches by. InnoDB locks the index records a statement scans, so the path decides what the statement locks, and MySQL's optimizer picks the path by cost, from statistics of the production data. Unlike the assumptions above, this one changes outcomes when it is broken. Where production reads another path, detest misses waits production has, and adds waits, deadlocks and `NOWAIT` or `SKIP LOCKED` results production does not have. It is an assumption all the same, because nothing in the statement or the schema tells detest when production reads another path, so there is no class of statements to refuse. A search more than one index serves has no one path to assume, and is Unsupported.
 
 ### Exact
 
@@ -96,4 +97,5 @@ Reviewers, including Copilot code review, read this file.
 - A difference under Approximate is not a finding. Do not report it, and do not propose modelling it.
 - A form under Unsupported that is accepted and silently behaves differently is a finding. Report that it should be rejected with `ErrUnsupportedSQL`, not that it should be modelled.
 - A form under Exact that differs from the server is a finding, and the fix is to match the server.
+- For InnoDB, a path MySQL's optimizer picks other than the index the WHERE searches by, on some table size or statistics, is not a finding. The locks along the assumed path are Exact.
 - When answering a comment, give it one of the three answers first. For a comment on something under Approximate, reply that it is out of scope by this file and resolve it. Do not accept a review comment as a fix because it is correct about the server.
