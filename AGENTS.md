@@ -6,7 +6,7 @@ detest finds concurrency bugs in application code. It runs the code under test o
 
 This sets the standard a simulated database is held to.
 
-- It is not a database. It does not need a planner, an index, a storage format or a wire protocol, and it does not need to run every statement the server accepts.
+- It is not a database. It does not need a storage format or a wire protocol, and it does not need to run every statement the server accepts.
 - A difference from the real server matters only when it can change an outcome the application observes during its concurrent execution, such as which rows a statement reads or locks, whether it blocks, which error it gets, or how many rows it affects. Such a difference makes detest report a bug the application does not have, or pass a schedule that breaks production. Both defeat its purpose, and neither is noticed, because the result looks like any other.
 - A difference that cannot change any such outcome is invisible to the purpose. Code written to remove it only grows the engine and the search.
 
@@ -32,6 +32,7 @@ These assumptions are what the question is asked under. A behavior that only app
 - The processes run DML (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) inside and outside transactions, through `database/sql`.
 - The server runs with its default settings, apart from the session settings detest lists as supported.
 - Values are the ones applications hold, not the extremes of a type's range.
+- MySQL reads a table by the index the WHERE searches by. InnoDB locks the index records a statement scans, so the path decides what the statement locks, and MySQL's optimizer picks the path by cost, from statistics of the production data. Unlike the assumptions above, this one changes outcomes when it is broken. Where production reads another path, detest misses waits production has, and adds waits, deadlocks and `NOWAIT` or `SKIP LOCKED` results production does not have. It is an assumption all the same, because nothing in the statement or the schema tells detest when production reads another path, so there is no class of statements to refuse. A search more than one index serves has no one path to assume, and is Unsupported.
 
 ### Exact
 
@@ -65,7 +66,7 @@ Anything that would change the outcome if detest ran it with other semantics tha
 
 Anything that cannot change the outcome under the assumptions above. Prefer the simplest implementation, and prefer the one that keeps migrations and dumps loading. For example:
 
-- Plain indexes are parsed and dropped. detest has no planner, so an index changes nothing it computes. Unique, partial and expression indexes are kept, because they constrain.
+- Plain indexes are parsed and dropped for PostgreSQL, which locks the rows a statement matches however it reads them, so an index changes nothing detest computes. Unique, partial and expression indexes are kept, because they constrain. InnoDB locks the index records a statement scans, so MySQL keeps its plain indexes too.
 - DDL details that leave the schema the processes see unchanged, such as `ENGINE=`, `ADD COLUMN ... AFTER`, `AUTO_INCREMENT=n` on `CREATE TABLE`, `RENAME` across databases, `LOCK TABLES` in a dump, `TRUNCATE` inside a transaction, and `USE`. They are accepted and ignored, because rejecting them makes the schema impossible to build.
 - DDL inside a transaction and its implicit commit, metadata locks, and the state left by a DDL statement that fails halfway. A failed DDL statement fails the test's setup, so what it leaves behind is not checked at all.
 - Types detest does not check accept any value. The checks it does make, such as a uuid parsing or an integer fitting its width, are the ones that decide an application's error path.
@@ -96,4 +97,5 @@ Reviewers, including Copilot code review, read this file.
 - A difference under Approximate is not a finding. Do not report it, and do not propose modelling it.
 - A form under Unsupported that is accepted and silently behaves differently is a finding. Report that it should be rejected with `ErrUnsupportedSQL`, not that it should be modelled.
 - A form under Exact that differs from the server is a finding, and the fix is to match the server.
+- For InnoDB, a path MySQL's optimizer picks other than the index the WHERE searches by, on some table size or statistics, is not a finding. The locks along the assumed path are Exact.
 - When answering a comment, give it one of the three answers first. For a comment on something under Approximate, reply that it is out of scope by this file and resolve it. Do not accept a review comment as a fix because it is correct about the server.

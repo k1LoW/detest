@@ -174,22 +174,21 @@ type sqlExec struct {
 }
 
 // rowByRow reports whether InnoDB writes the rows of an UPDATE or a DELETE
-// of table one by one as its search locks them, so that a row's change, its
-// checks and its error come before the search goes on to the next. MySQL
-// reads all the rows first when it sorts them, and when the update changes
-// a column of the index it searches by or of the primary key, which it then
-// holds apart; detest locks and writes them so otherwise too, and here also
-// for a write joining other tables, which it keeps whole.
-func (x *sqlExec) rowByRow(table, alias string, where sqlir.Expr, simple bool, set []string) bool {
+// that reads its table by p one by one as its search locks them, so that a
+// row's change, its checks and its error come before the search goes on to
+// the next. MySQL reads all the rows first when it sorts them, and when the
+// update changes a column of the index it searches by or of the primary key,
+// which it then holds apart; detest locks and writes them so otherwise too,
+// and here also for a write joining other tables, which it keeps whole.
+func (x *sqlExec) rowByRow(p *accessPath, simple bool, set []string) bool {
 	if !x.tx.db.kind.InnoDB() || !simple {
 		return false
 	}
-	def := x.tx.db.defs[table]
+	def := x.tx.db.defs[p.table]
 	if def == nil {
 		return false
 	}
-	sr := x.searchRange(table, alias, where)
-	return !slices.ContainsFunc(set, func(c string) bool { return slices.Contains(sr.cols, c) || slices.Contains(def.pk, c) })
+	return !slices.ContainsFunc(set, func(c string) bool { return slices.Contains(p.search.cols, c) || slices.Contains(def.pk, c) })
 }
 
 func (x *sqlExec) skip(lk lockKey) {
@@ -2691,7 +2690,11 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 			changed = append(changed, c) // ON UPDATE CURRENT_TIMESTAMP changes it too
 		}
 	}
-	if x.rowByRow(table, alias, up.Where, len(up.From) == 0 && len(up.OrderBy) == 0, changed) {
+	var path *accessPath
+	if x.tx.db.kind.InnoDB() {
+		path = x.accessPath(table, alias, up.Where, stop)
+	}
+	if x.rowByRow(path, len(up.From) == 0 && len(up.OrderBy) == 0, changed) {
 		n, err := x.count(up.Limit, "LIMIT", nil)
 		if err != nil {
 			return nil, err
@@ -2703,7 +2706,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 			return apply(newJrow(alias, r))
 		}
 	}
-	err := x.nextKeyLocks(table, alias, up.Where, lockUpdate, nil, stop)
+	err := x.lockPath(path, lockUpdate, nil)
 	x.scanned = nil
 	if err != nil {
 		return nil, err
@@ -2712,7 +2715,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := x.inScanOrder(table, alias, up.Where, stop, cands); err != nil {
+	if err := x.inScanOrder(path, cands); err != nil {
 		return nil, err
 	}
 	limit, err := x.writeLimit(cands, up.OrderBy, up.Limit)
@@ -2819,7 +2822,11 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 		out.affected++
 		return x.appendReturningIn(out, del.Returning, cur, c.rebind(alias, cur).env(nil))
 	}
-	if x.rowByRow(table, alias, del.Where, len(del.Using) == 0 && len(del.OrderBy) == 0, nil) {
+	var path *accessPath
+	if x.tx.db.kind.InnoDB() {
+		path = x.accessPath(table, alias, del.Where, stop)
+	}
+	if x.rowByRow(path, len(del.Using) == 0 && len(del.OrderBy) == 0, nil) {
 		n, err := x.count(del.Limit, "LIMIT", nil)
 		if err != nil {
 			return nil, err
@@ -2831,7 +2838,7 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 			return apply(newJrow(alias, r))
 		}
 	}
-	err := x.nextKeyLocks(table, alias, del.Where, lockUpdate, nil, stop)
+	err := x.lockPath(path, lockUpdate, nil)
 	x.scanned = nil
 	if err != nil {
 		return nil, err
@@ -2840,7 +2847,7 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := x.inScanOrder(table, alias, del.Where, stop, cands); err != nil {
+	if err := x.inScanOrder(path, cands); err != nil {
 		return nil, err
 	}
 	limit, err := x.writeLimit(cands, del.OrderBy, del.Limit)

@@ -244,47 +244,47 @@ func (tx *Tx) wakeGaps(tables map[string]bool) {
 	}
 }
 
-// nextKeyLocks takes the record and gap locks a locking read, an UPDATE or a
-// DELETE of table with where takes in InnoDB at Repeatable Read or
-// Serializable. alias is what where calls the table. policy is a locking
-// read's NOWAIT or SKIP LOCKED, which apply to the record locks only: a gap
-// lock never waits, so it is taken all the same.
-func (x *sqlExec) nextKeyLocks(table, alias string, where sqlir.Expr, mode lockMode, policy *sqlir.LockClause, stop *scanStop) error {
+// lockPath takes the record and gap locks a locking read, an UPDATE or a
+// DELETE that reads a table by p takes in InnoDB at Repeatable Read or
+// Serializable. policy is a locking read's NOWAIT or SKIP LOCKED, which
+// apply to the record locks only. A gap lock never waits, so it is taken all
+// the same.
+func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClause) error {
 	tx := x.tx
-	if !tx.db.kind.InnoDB() || tx.db.ignored[table] {
+	if !tx.db.kind.InnoDB() || tx.db.ignored[p.table] {
 		return nil
 	}
-	gaps, secondary := x.searchLocks(table, alias, where)
+	table, alias, where, stop := p.table, p.alias, p.where, p.stop
 	// Checked before anything is locked, as a refused statement must leave
 	// the transaction as it was.
-	if err := x.checkLocking(table, alias, where); err != nil {
+	if err := x.checkPath(p); err != nil {
 		return err
 	}
-	if stop != nil && stop.n > 0 && x.unscannedOrder(table, alias, where, stop) {
+	if stop != nil && stop.n > 0 && x.unscannedOrder(p) {
 		return x.unsupported("a locking read over several ranges with LIMIT and an ORDER BY the index scan may follow")
 	}
-	if gaps && x.unreadOnIndex(table, alias, where) {
+	if p.gaps && x.unreadOnIndex(p) {
 		return x.unsupported("a locking search by a row constructor or an expression an index holds")
 	}
-	if stop != nil && stop.n > 0 && x.unreadOnIndex(table, alias, where) {
+	if stop != nil && stop.n > 0 && x.unreadOnIndex(p) {
 		return x.unsupported("a locking read with LIMIT by a row constructor or an expression an index holds")
 	}
 	if stop != nil && stop.n > 0 && unlistedIn(table, alias, where) {
 		return x.unsupported("a locking read with LIMIT over an IN list of values not known before the scan")
 	}
-	if stop != nil && stop.n > 0 && x.truncatedSearch(table, alias, where) {
+	if stop != nil && stop.n > 0 && x.truncatedSearch(p) {
 		return x.unsupported("a locking read with LIMIT through an index with a prefix or an expression part")
 	}
-	if stop != nil && stop.n > 0 && x.unclusteredSearch(table, alias, where) {
+	if stop != nil && stop.n > 0 && x.unclusteredSearch(p) {
 		return x.unsupported("a locking read with LIMIT of a table with no primary key, other than by the key InnoDB clusters its rows by")
 	}
-	if stop != nil && stop.n > 0 && x.memberSearch(table, alias, where, stop) {
+	if stop != nil && stop.n > 0 && x.memberSearch(p) {
 		return x.unsupported("a locking read with LIMIT through an index with an ENUM or SET part not fixed to one value")
 	}
 	tx.noteTableLock(table, mode)
-	if !gaps {
-		if secondary {
-			return x.recordLocks(table, alias, where, mode, policy)
+	if !p.gaps {
+		if p.secondary {
+			return x.recordLocks(p, mode, policy)
 		}
 		return nil
 	}
@@ -292,33 +292,21 @@ func (x *sqlExec) nextKeyLocks(table, alias string, where sqlir.Expr, mode lockM
 	// InnoDB locks it as it locks the lookup without one, by the record
 	// alone. An IN list over the key reads one such record per value, and
 	// stops at its LIMIT as any scan does.
-	if sr := x.searchRange(table, alias, where); stop != nil && (stop.n == 0 || !sr.unique || len(sr.ranges) > 1) {
-		done, err := x.lockScanTo(table, alias, where, mode, policy, stop)
+	if stop != nil && (stop.n == 0 || !p.search.unique || len(p.search.ranges) > 1) {
+		done, err := x.lockScanTo(p, mode, policy)
 		if err != nil || done {
 			return err
 		}
 	}
-	return x.lockRange(table, alias, where, mode, policy)
+	tx.noteTableLock(table, mode)
+	return x.lockSearch(table, p.search, mode, policy)
 }
 
-// searchLocks reports whether a locking search of table takes gap locks,
-// at Repeatable Read and Serializable, and otherwise whether it takes the
-// record locks of a secondary index it searches through.
-func (x *sqlExec) searchLocks(table, alias string, where sqlir.Expr) (gaps, secondary bool) {
-	if x.tx.iso == RepeatableRead || x.tx.iso == Serializable {
-		return true, false
-	}
-	sr := x.searchRange(table, alias, where)
-	// A search more than one index serves may run on a secondary one, and
-	// is refused by checkSearch as at Repeatable Read.
-	return false, sr.ambiguous || sr.index != "" && sr.index != "PRIMARY"
-}
-
-// checkLocking refuses a locking search of table whose locks detest does
-// not model, as checkSearch does, where the search takes index locks.
-func (x *sqlExec) checkLocking(table, alias string, where sqlir.Expr) error {
-	if gaps, secondary := x.searchLocks(table, alias, where); gaps || secondary {
-		return x.checkSearch(table, alias, where)
+// checkPath refuses a locking search by p whose locks detest does not model,
+// as checkSearch does, where the search takes index locks.
+func (x *sqlExec) checkPath(p *accessPath) error {
+	if p.gaps || p.secondary {
+		return x.checkSearch(p)
 	}
 	return nil
 }
@@ -328,9 +316,9 @@ func (x *sqlExec) checkLocking(table, alias string, where sqlir.Expr) error {
 // the row of each entry in the searched range, both waited for, then
 // released again for a row WHERE does not take, as InnoDB releases them,
 // leaving their structs.
-func (x *sqlExec) recordLocks(table, alias string, where sqlir.Expr, mode lockMode, policy *sqlir.LockClause) error {
+func (x *sqlExec) recordLocks(p *accessPath, mode lockMode, policy *sqlir.LockClause) error {
 	tx := x.tx
-	sr := x.searchRange(table, alias, where)
+	table, alias, where, sr := p.table, p.alias, p.where, p.search
 	inRange := func(r Row) bool {
 		return slices.ContainsFunc(sr.ranges, func(rg valRange) bool { return rg.contains(keyOf(r, sr.key)) })
 	}
@@ -418,8 +406,9 @@ func entryLock(table, index string, k ixKey) lockKey {
 
 // checkSearch refuses a locking search whose locks depend on a choice of
 // MySQL's optimizer, or on an index detest does not model.
-func (x *sqlExec) checkSearch(table, alias string, where sqlir.Expr) error {
-	if err := x.prefixSearch(table, alias, where); err != nil {
+func (x *sqlExec) checkSearch(p *accessPath) error {
+	table, alias, where := p.table, p.alias, p.where
+	if err := x.prefixSearch(p); err != nil {
 		return err
 	}
 	if x.orOnIndex(table, alias, where) {
@@ -428,15 +417,15 @@ func (x *sqlExec) checkSearch(table, alias string, where sqlir.Expr) error {
 		// taken for a full scan, it would lock the whole table.
 		return x.unsupported("a locking search with OR on an indexed column (write it as IN)")
 	}
-	if sr := x.searchRange(table, alias, where); !sr.unique && x.unequalOnIndex(table, alias, where) {
+	if !p.search.unique && x.unequalOnIndex(table, alias, where) {
 		return x.unsupported("a locking search with <>, != or NOT IN on an indexed column")
 	}
-	switch sr := x.searchRange(table, alias, where); {
-	case sr.ambiguous:
+	switch {
+	case p.search.ambiguous:
 		// Which index MySQL searches, and so which range it locks, depends
 		// on its optimizer's statistics, which detest does not model.
 		return x.unsupported("a locking search that more than one index serves")
-	case sr.descending:
+	case p.search.descending:
 		return x.unsupported("a locking search by a descending index")
 	}
 	return nil
@@ -461,11 +450,11 @@ func scanCompare(cols, pk []string, a, b Row) int {
 // index the scan follows, which lockScanTo
 // locks along, so the rows it takes are the ones MySQL's scan reaches first
 // and, where gaps are locked, the ones whose records and gaps it locked.
-func (x *sqlExec) inScanOrder(table, alias string, where sqlir.Expr, stop *scanStop, rows []jrow) error {
-	if stop == nil || !x.tx.db.kind.InnoDB() {
+func (x *sqlExec) inScanOrder(p *accessPath, rows []jrow) error {
+	if p == nil || p.stop == nil {
 		return nil // the scan follows the index at any isolation level, gap locks or not
 	}
-	sr := x.scanSearch(table, alias, where)
+	table, alias, stop, sr := p.table, p.alias, p.stop, p.scan
 	if len(stop.order) > 0 {
 		// Rows the ORDER BY ties come in the order the scan meets them,
 		// which lockRangesTo reads each range of an IN list forward in;
@@ -489,17 +478,6 @@ func (x *sqlExec) inScanOrder(table, alias string, where sqlir.Expr, stop *scanS
 	return nil
 }
 
-// scanSearch is the index a scan that LIMIT may stop follows: the one the
-// WHERE searches by, or else the primary key, the clustered index InnoDB
-// scans in full, from its start.
-func (x *sqlExec) scanSearch(table, alias string, where sqlir.Expr) indexSearch {
-	sr := x.searchRange(table, alias, where)
-	if def := x.tx.db.defs[table]; len(sr.cols) == 0 && def != nil && len(def.pk) > 0 {
-		return indexSearch{cols: def.pk, key: def.pk, ranges: []valRange{{}}}
-	}
-	return sr
-}
-
 // scanStop is where a statement with LIMIT stops scanning: after n rows
 // that match its WHERE, in the order of order, which the index scan follows
 // when it is empty or names the index's first column the search does not fix
@@ -514,11 +492,11 @@ type scanStop struct {
 // gap up to the last of them. done is false when the scan is not one that
 // stops, by its index or its order, or runs out of the range first, and the
 // whole range is to be locked instead.
-func (x *sqlExec) lockScanTo(table, alias string, where sqlir.Expr, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
+func (x *sqlExec) lockScanTo(p *accessPath, mode lockMode, policy *sqlir.LockClause) (done bool, err error) {
+	table, alias, where, stop, sr := p.table, p.alias, p.where, p.stop, p.scan
 	if stop.n == 0 {
 		return true, nil // LIMIT 0 reads nothing
 	}
-	sr := x.scanSearch(table, alias, where)
 	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
 		return false, nil
 	}
@@ -549,11 +527,11 @@ func (x *sqlExec) lockScanTo(table, alias string, where sqlir.Expr, mode lockMod
 // repeated, so those are taken as served rather than modeled. So is any
 // order of a table with no primary key, whose rows InnoDB clusters by a
 // key detest does not end its indexes with.
-func (x *sqlExec) unscannedOrder(table, alias string, where sqlir.Expr, stop *scanStop) bool {
+func (x *sqlExec) unscannedOrder(p *accessPath) bool {
+	table, alias, stop, sr := p.table, p.alias, p.stop, p.scan
 	if len(stop.order) == 0 {
 		return false
 	}
-	sr := x.scanSearch(table, alias, where)
 	if len(sr.key) == 0 || len(sr.ranges) < 2 {
 		return false
 	}
@@ -569,7 +547,7 @@ func (x *sqlExec) unscannedOrder(table, alias string, where sqlir.Expr, stop *sc
 	if def == nil || len(def.pk) == 0 {
 		return true
 	}
-	fixed := x.fixedColumns(table, alias, where)
+	fixed := x.fixedColumns(table, alias, p.where)
 	seen := map[string]bool{}
 	for _, k := range stop.order {
 		c, ok := k.Expr.(*sqlir.ColumnRef)
@@ -688,12 +666,13 @@ func unlistedIn(table, alias string, where sqlir.Expr) bool {
 // which it searches the index by. detest takes either for a scan of the
 // whole primary key and locks every row and gap. A unique point lookup
 // beside it reads its one record either way.
-func (x *sqlExec) unreadOnIndex(table, alias string, where sqlir.Expr) bool {
+func (x *sqlExec) unreadOnIndex(p *accessPath) bool {
+	table, alias, where := p.table, p.alias, p.where
 	def := x.tx.db.defs[table]
 	if def == nil || where == nil {
 		return false
 	}
-	if sr := x.searchRange(table, alias, where); sr.unique && len(distinctRanges(sr.ranges)) < 2 {
+	if p.search.unique && len(distinctRanges(p.search.ranges)) < 2 {
 		return false
 	}
 	if x.expressionSearch(table, alias, where) {
@@ -759,19 +738,19 @@ func (x *sqlExec) expressionSearch(table, alias string, where sqlir.Expr) bool {
 // truncatedSearch reports a search of an index with a part after its whole
 // columns, a prefix or an expression, whose entries follow that part before
 // the primary key, an order detest's walk of the index does not take.
-func (x *sqlExec) truncatedSearch(table, alias string, where sqlir.Expr) bool {
-	def := x.tx.db.defs[table]
+func (x *sqlExec) truncatedSearch(p *accessPath) bool {
+	def := x.tx.db.defs[p.table]
 	if def == nil {
 		return false
 	}
-	sr := x.scanSearch(table, alias, where)
+	sr := p.scan
 	if sr.def != nil {
 		return slices.ContainsFunc(sr.def.Elems, func(e sqlir.Expr) bool { _, ok := e.(*sqlir.ColumnRef); return !ok })
 	}
 	if slices.ContainsFunc(def.indexes, func(ix sqlir.IndexDef) bool { return ix.Truncated && plainIndex(ix) == sr.index }) {
 		return true
 	}
-	return x.expressionSearch(table, alias, where)
+	return x.expressionSearch(p.table, p.alias, p.where)
 }
 
 // unclusteredSearch reports a search of a table with no primary key that is
@@ -779,16 +758,16 @@ func (x *sqlExec) truncatedSearch(table, alias string, where sqlir.Expr) bool {
 // rows by. InnoDB ends each entry of a secondary index with that key, or a
 // hidden row id, and scans the whole table in its order, neither of which
 // orders the rows as detest's walk does.
-func (x *sqlExec) unclusteredSearch(table, alias string, where sqlir.Expr) bool {
-	def := x.tx.db.defs[table]
+func (x *sqlExec) unclusteredSearch(p *accessPath) bool {
+	def := x.tx.db.defs[p.table]
 	if def == nil || len(def.pk) > 0 {
 		return false
 	}
-	sr := x.scanSearch(table, alias, where)
+	sr := p.scan
 	if sr.unique && len(distinctRanges(sr.ranges)) < 2 {
 		return false
 	}
-	return sr.def == nil || !x.clustered(table, sr)
+	return sr.def == nil || !x.clustered(p.table, sr)
 }
 
 // memberSearch reports a search through an index with an ENUM or a SET
@@ -797,19 +776,19 @@ func (x *sqlExec) unclusteredSearch(table, alias string, where sqlir.Expr) bool 
 // positions, which detest's walk of the index, by value, does not follow,
 // and locking the whole range instead would lock rows the scan stops
 // before. An ORDER BY of other columns is sorted, and locks it all.
-func (x *sqlExec) memberSearch(table, alias string, where sqlir.Expr, stop *scanStop) bool {
-	def := x.tx.db.defs[table]
+func (x *sqlExec) memberSearch(p *accessPath) bool {
+	def := x.tx.db.defs[p.table]
 	if def == nil {
 		return false
 	}
 	member := func(c string) bool { t := def.types[c]; return t == "enum" || t == "set" }
-	if len(stop.order) > 0 && !slices.ContainsFunc(stop.order, func(k sqlir.OrderKey) bool {
+	if len(p.stop.order) > 0 && !slices.ContainsFunc(p.stop.order, func(k sqlir.OrderKey) bool {
 		c, ok := k.Expr.(*sqlir.ColumnRef)
 		return ok && member(c.Column)
 	}) {
 		return false
 	}
-	sr := x.scanSearch(table, alias, where)
+	sr := p.scan
 	if len(sr.key) == 0 {
 		return false
 	}
@@ -1668,12 +1647,12 @@ func keyRange(p ixKey, r valRange) valRange {
 // one on a prefix of a column does, such as name(3). InnoDB would lock along
 // that index by the prefix, which the gap locks do not model, and locking the
 // whole table instead would make waits and deadlocks InnoDB does not have.
-func (x *sqlExec) prefixSearch(table, alias string, where sqlir.Expr) error {
+func (x *sqlExec) prefixSearch(p *accessPath) error {
+	table, alias, where, sr := p.table, p.alias, p.where, p.search
 	def := x.tx.db.defs[table]
 	if def == nil || where == nil {
 		return nil
 	}
-	sr := x.searchRange(table, alias, where)
 	if sr.unique {
 		return nil // MySQL reads a unique point lookup by its index
 	}
