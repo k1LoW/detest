@@ -1,6 +1,8 @@
 package detest
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"reflect"
 	"strings"
@@ -56,6 +58,53 @@ func TestTargetReadRefused(t *testing.T) {
 			continue // Postgres has no UPDATE ... JOIN
 		}
 		mustExec(t, pg, q)
+	}
+}
+
+// On MySQL, an UPDATE or a DELETE whose subquery holds a locking read of the
+// table it writes is refused at every isolation level, and the table is
+// left as it was. The same write runs when the read takes no
+// lock, and when it locks another table.
+func TestTargetLockingReadRefused(t *testing.T) {
+	s := newSim(t)
+	db, _ := s.DB("app", mysql.New())
+	for _, q := range []string{
+		`CREATE TABLE t (id int PRIMARY KEY, a int NOT NULL, v int NOT NULL, KEY (a))`,
+		`CREATE TABLE u (id int PRIMARY KEY)`,
+		`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 10, 3), (4, 5, 4)`,
+		`INSERT INTO u VALUES (2)`,
+	} {
+		mustExec(t, db, q)
+	}
+	refused := []string{
+		`UPDATE t SET v = 0 WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE a = 5 FOR UPDATE) q)`,
+		`UPDATE t SET v = 0 WHERE id = (SELECT id FROM (SELECT id FROM t WHERE a = 5 LIMIT 1 FOR UPDATE) q)`,
+		`DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE a = 5 LIMIT 1 FOR UPDATE) q)`,
+		`DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE a = 5 LIMIT 1 FOR UPDATE SKIP LOCKED) q)`,
+		`DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE a = 5 FOR SHARE) q)`,
+		`UPDATE t SET v = 0 WHERE id IN (WITH c AS (SELECT id FROM t WHERE a = 5 FOR UPDATE) SELECT id FROM c)`,
+	}
+	for _, level := range []sql.IsolationLevel{sql.LevelRepeatableRead, sql.LevelReadCommitted, sql.LevelSerializable} {
+		tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: level})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range refused {
+			if _, err := tx.Exec(q); !errors.As(err, new(*ErrUnsupportedSQL)) || !strings.Contains(err.Error(), "a locking read of t") {
+				t.Errorf("%v %s: got %v, want ErrUnsupportedSQL for the locking read", level, q, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := rowsOf(t, db, `SELECT v FROM t ORDER BY id`), []string{"1", "2", "3", "4"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after the refused writes: got %v, want %v", got, want)
+	}
+	mustExec(t, db, `UPDATE t SET v = 0 WHERE id IN (SELECT id FROM (SELECT id FROM u WHERE id = 2 FOR UPDATE) q)`)
+	mustExec(t, db, `UPDATE t SET v = 0 WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE a = 10) q)`)
+	if got, want := rowsOf(t, db, `SELECT v FROM t ORDER BY id`), []string{"0", "0", "0", "4"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after the writes that run: got %v, want %v", got, want)
 	}
 }
 
