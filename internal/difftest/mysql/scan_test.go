@@ -1,0 +1,284 @@
+package mysql_test
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/k1LoW/detest/internal/difftest"
+)
+
+// stopped is a case that runs stmt on conn 0 in a transaction begun by
+// begin, and then writes to rows of t from conn 1, one statement for each
+// id. A write to a row the statement left unlocked returns at once, and a
+// write to one it holds waits for conn 0 to commit, so the ids are given
+// with the rows left alone first and at most one held row last.
+func stopped(name, begin string, seed []string, stmt difftest.Step, ids ...int) difftest.Case {
+	return stoppedIn(scanSchema, name, begin, seed, stmt, ids...)
+}
+
+// stoppedIn is stopped for a table t of another schema.
+func stoppedIn(schema []string, name, begin string, seed []string, stmt difftest.Step, ids ...int) difftest.Case {
+	steps := []difftest.Step{difftest.S(0, begin), stmt, difftest.S(1, begin)}
+	for _, id := range ids {
+		steps = append(steps, difftest.S(1, fmt.Sprintf(`UPDATE t SET v = 50 WHERE id = %d`, id)))
+	}
+	steps = append(steps, difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`))
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 2, Steps: steps}
+}
+
+// taken is a case that runs stmt in a transaction begun by begin and reads
+// back the rows of t it changed, which tells the row a LIMIT took.
+func taken(schema []string, name, begin string, seed []string, stmt string) difftest.Case {
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 1, Steps: []difftest.Step{
+		difftest.S(0, begin), difftest.S(0, stmt), difftest.Q(0, `SELECT id, v FROM t WHERE id < 100 ORDER BY id`), difftest.S(0, `COMMIT`),
+	}}
+}
+
+// The queue has four jobs no worker took, rows 1 to 4 with run_at 10, 20,
+// 30 and 30, and three of worker w, rows 5 to 7 with run_at 1, 2 and 2.
+var (
+	queueSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, worker VARCHAR(10), run_at INT NOT NULL, v INT NOT NULL, KEY (worker, run_at))` + binary}
+	queueSeed   = []string{`INSERT INTO t VALUES (1, NULL, 10, 1), (2, NULL, 20, 2), (3, NULL, 30, 3), (4, NULL, 30, 4), (5, 'w', 1, 5), (6, 'w', 2, 6), (7, 'w', 2, 7)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, 'z%d', 0, 0)", 100+i, 1000+i) })}
+
+	partsSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, c INT NOT NULL, v INT NOT NULL, KEY (a, b, c))`}
+	partsSeed   = []string{`INSERT INTO t VALUES (1, 10, NULL, 1, 1), (2, 10, NULL, 2, 2), (3, 10, NULL, 3, 3), (4, 10, 5, 1, 4)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0, 0, 0)", 100+i, 1000+i) })}
+
+	// Rows 1 and 2 tie on the leading column of an index whose next column
+	// InnoDB does not keep in the order of its values. It keeps an ENUM and
+	// a SET by the position of their members, and a text column by its
+	// collation. detest does not follow those orders, and agrees with
+	// MySQL on which of the two rows comes first only because their ids
+	// agree with it.
+	enumSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, b INT NOT NULL, s ENUM('queued','failed') NOT NULL, v INT NOT NULL, KEY (b, s))` + binary}
+	enumSeed   = []string{`INSERT INTO t VALUES (1, 5, 'queued', 1), (2, 5, 'failed', 2)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 'queued', 0)", 100+i, 1000+i) })}
+	setSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, b INT NOT NULL, s SET('x','a') NOT NULL, v INT NOT NULL, KEY (b, s))` + binary}
+	setSeed   = []string{`INSERT INTO t VALUES (1, 5, 'x', 1), (2, 5, 'a', 2)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 'x', 0)", 100+i, 1000+i) })}
+	nameSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, b INT NOT NULL, name VARCHAR(10) NOT NULL, v INT NOT NULL, KEY (b, name))`}
+	nameSeed   = []string{`INSERT INTO t VALUES (1, 5, 'a', 1), (2, 5, 'B', 2)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 'x', 0)", 100+i, 1000+i) })}
+)
+
+// MySQL reads an index in the order of an ORDER BY column only past the
+// columns it takes for constants, and sorts the rows otherwise, reading and
+// locking all the search finds before the LIMIT takes any. A column is a
+// constant by the condition's form, not by the values it leaves.
+var sortedCases = []difftest.Case{
+	stoppedIn(queueSchema, "read committed stops a scan past a column an equality fixes", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker = 'w' ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed stops a scan past a column BETWEEN one value fixes", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker BETWEEN 'w' AND 'w' ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed stops a scan past a column an IN list of one value fixes", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker IN ('w') ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed stops a delete past a column <=> NULL fixes", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker <=> NULL ORDER BY run_at LIMIT 1`), 2, 3, 1),
+	stoppedIn(queueSchema, "read committed stops a locking read past a column IS NULL fixes", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker IS NULL ORDER BY run_at LIMIT 1 FOR UPDATE`), 2, 3, 1),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update past IS NULL", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET worker = 'me' WHERE worker IS NULL ORDER BY run_at LIMIT 1`), 5, 3),
+	stoppedIn(queueSchema, "read committed sorts the rows of a delete past IS NULL", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker IS NULL ORDER BY run_at LIMIT 1`), 5, 3),
+	stoppedIn(queueSchema, "read committed sorts the rows of a delete past LIKE with no wildcard", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker LIKE 'w' ORDER BY run_at LIMIT 1`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of a locking read past LIKE with no wildcard", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker LIKE 'w' ORDER BY run_at LIMIT 1 FOR UPDATE`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update past two comparisons with one value", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker >= 'w' AND worker <= 'w' ORDER BY run_at LIMIT 1`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of a locking read past two comparisons with one value", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker >= 'w' AND worker <= 'w' ORDER BY run_at LIMIT 1 FOR UPDATE`), 1, 7),
+	stoppedIn(partsSchema, "read committed sorts the rows of an update past IS NULL after an equality", rc, partsSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a = 10 AND b IS NULL ORDER BY c LIMIT 1`), 4, 3),
+	stoppedIn(partsSchema, "read committed stops a locking read past IS NULL after an equality", rc, partsSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE a = 10 AND b IS NULL ORDER BY c LIMIT 1 FOR UPDATE`), 2, 3, 1),
+	stoppedIn(queueSchema, "an update locks every row of a search it sorts past IS NULL", rr, queueSeed,
+		difftest.S(0, `UPDATE t SET worker = 'me' WHERE worker IS NULL ORDER BY run_at LIMIT 1`), 6, 3),
+	// One condition has to fix the column by itself.
+	stoppedIn(queueSchema, "read committed stops a scan past a column an equality fixes beside a LIKE", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker = 'w' AND worker LIKE 'w' ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update past two BETWEENs that meet in one value", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker BETWEEN 'a' AND 'w' AND worker BETWEEN 'w' AND 'x' ORDER BY run_at LIMIT 1`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update ordered by an IN list after IS NULL", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker IS NULL AND run_at IN (10, 20) ORDER BY run_at LIMIT 1`), 3, 2),
+	stoppedIn(queueSchema, "an update ordered by an IN list after IS NULL locks every row it sorts", rr, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker IS NULL AND run_at IN (10, 20) ORDER BY run_at LIMIT 1`), 3, 2),
+	stoppedIn(queueSchema, "read committed stops a locking read ordered by an IN list after IS NULL", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker IS NULL AND run_at IN (10, 20) ORDER BY run_at LIMIT 1 FOR UPDATE`), 2, 1),
+	// A sort keeps the rows that tie in the order the search read them,
+	// rows 3 and 4 here and rows 6 and 7, whichever way it sorts. detest
+	// reads rows in the order of its own keys, strings that put these ids
+	// as the index does, and would take another row for ids 3 and 20.
+	taken(queueSchema, "read committed takes the first of the rows a descending sort ties", rc, queueSeed,
+		`UPDATE t SET v = 0 WHERE worker IS NULL ORDER BY run_at DESC LIMIT 1`),
+	taken(queueSchema, "an update takes the first of the rows a descending sort ties", rr, queueSeed,
+		`UPDATE t SET v = 0 WHERE worker IS NULL ORDER BY run_at DESC LIMIT 1`),
+	taken(queueSchema, "a delete takes the first of the rows a descending sort ties", ser, queueSeed,
+		`DELETE FROM t WHERE worker LIKE 'w' ORDER BY run_at DESC LIMIT 1`),
+
+	stoppedIn(enumSchema, "read committed takes the row of an ENUM's first member among rows its ORDER BY ties", rc, enumSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	stoppedIn(enumSchema, "a limited scan takes the row of an ENUM's first member among rows its ORDER BY ties", rr, enumSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	stoppedIn(setSchema, "read committed takes the row of a SET's first member among rows its ORDER BY ties", rc, setSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	stoppedIn(nameSchema, "read committed takes the row a collation puts first among rows its ORDER BY ties", rc, nameSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	taken(enumSchema, "read committed updates the row of an ENUM's first member among rows its ORDER BY ties", rc, enumSeed,
+		`UPDATE t SET v = 77 WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1`),
+	taken(enumSchema, "a limited delete takes the row of an ENUM's first member among rows its ORDER BY ties", rr, enumSeed,
+		`DELETE FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1`),
+	taken(nameSchema, "a limited update takes the row a collation puts first among rows its ORDER BY ties", rr, nameSeed,
+		`UPDATE t SET v = 77 WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1`),
+}
+
+// tiedSeed has two pairs of rows that tie on a. Ids 9 and 10 are in another
+// order as strings than as numbers, which tells an ascending scan from the
+// order of detest's own keys, and ids 7 and 8 tell a descending one from it.
+var tiedSeed = []string{`INSERT INTO t VALUES (9, 10, 9), (10, 10, 10), (7, 12, 7), (8, 12, 8), (2, 5, 2)`, scanFill}
+
+// The index on a holds the rows of scanSeed as (5, 2), (5, 4), (10, 1),
+// (10, 3), (20, 5), each entry a value of a and an id.
+var scanCases = []difftest.Case{
+	// At Read Committed a search through a secondary index stops where its
+	// LIMIT is filled, and the entries past that point stay unlocked.
+	stopped("read committed stops a scan of one range at its limit", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 LIMIT 1 FOR UPDATE`), 4, 1, 3, 2),
+	stopped("read committed stops a scan at a limit of two", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 LIMIT 2 FOR UPDATE`), 1, 3, 4),
+	stopped("read committed stops a scan of an IN list at its limit", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a IN (10, 5) LIMIT 1 FOR UPDATE`), 4, 1, 3, 2),
+	stopped("read committed stops a scan in the order of its index", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 ORDER BY a LIMIT 1 FOR UPDATE`), 4, 1, 3, 2),
+	stopped("read committed stops a descending scan at its limit", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 2, 4, 1, 3),
+	stopped("read committed reads nothing for a limit of zero", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 LIMIT 0 FOR UPDATE`), 2, 4, 1, 3),
+	// A row the WHERE does not take is released and does not count.
+	stopped("read committed scans past the rows its condition rejects", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 AND v > 2 LIMIT 1 FOR UPDATE`), 2, 1, 3, 4),
+	// MySQL sorts by a column the index does not order, so it reads and
+	// locks every row the search finds before the LIMIT takes one.
+	stopped("read committed locks every row of a search it sorts", rc, scanSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 5 AND a <= 10 ORDER BY v DESC LIMIT 1 FOR UPDATE`), 5, 2),
+	stopped("read committed stops an update at its limit", rc, scanSeed,
+		difftest.S(0, `UPDATE t SET v = -1 WHERE a >= 5 AND a <= 10 LIMIT 1`), 4, 1, 3, 2),
+	stopped("read committed stops a delete at its limit", rc, scanSeed,
+		difftest.S(0, `DELETE FROM t WHERE a >= 5 AND a <= 10 LIMIT 1`), 4, 1, 3, 2),
+	// Entries of one value come in the order of the primary key, so the
+	// scan meets row 9 before row 10, and takes it under an ORDER BY that
+	// ties them too.
+	stopped("read committed takes tied rows in the order of the primary key", rc, tiedSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a = 10 LIMIT 1 FOR UPDATE`), 10, 2, 9),
+	stopped("read committed takes rows its ORDER BY ties in the order of the primary key", rc, tiedSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1 FOR UPDATE`), 10, 8, 9),
+	stopped("read committed takes rows a descending ORDER BY ties from the end of the primary key", rc, tiedSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 10 AND a <= 15 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 9, 7, 8),
+	stopped("a limited scan takes rows its ORDER BY ties in the order of the primary key", rr, tiedSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1 FOR UPDATE`), 10, 8, 9),
+	stopped("a descending limited scan takes rows its ORDER BY ties from the end of the primary key", rr, tiedSeed,
+		difftest.Q(0, `SELECT v FROM t WHERE a >= 10 AND a <= 15 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 9, 7, 8),
+	// A write with a LIMIT takes the tied rows in the same order.
+	stopped("a limited update takes rows its ORDER BY ties in the order of the primary key", rr, tiedSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1`), 10, 8, 9),
+	stopped("a descending limited update takes rows its ORDER BY ties from the end of the primary key", rr, tiedSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a >= 10 AND a <= 15 ORDER BY a DESC LIMIT 1`), 9, 7, 8),
+	stopped("a limited delete takes rows its ORDER BY ties in the order of the primary key", rr, tiedSeed,
+		difftest.S(0, `DELETE FROM t WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1`), 10, 8, 9),
+	stopped("read committed takes the rows an update's ORDER BY ties in the order of the primary key", rc, tiedSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 1`), 10, 8, 9),
+	{
+		// The queue two workers take jobs from. The first locks one job
+		// and the second passes it over and takes the next.
+		Name:   "read committed hands out one row to each SKIP LOCKED reader with a limit",
+		Schema: []string{`CREATE TABLE jobs (id INT PRIMARY KEY, status VARCHAR(10) NOT NULL, KEY (status))` + binary},
+		Seed:   []string{`INSERT INTO jobs VALUES (1, 'pending'), (2, 'pending'), (3, 'pending'), (4, 'done')`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rc),
+			difftest.S(1, rc),
+			difftest.Q(0, `SELECT id FROM jobs WHERE status = 'pending' LIMIT 1 FOR UPDATE SKIP LOCKED`),
+			difftest.Q(1, `SELECT id FROM jobs WHERE status = 'pending' LIMIT 1 FOR UPDATE SKIP LOCKED`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		Name:   "read committed stops a scan of a unique index at its limit",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, u INT NOT NULL, v INT NOT NULL, UNIQUE KEY (u))`},
+		Seed:   []string{`INSERT INTO t VALUES (1, 10, 1), (2, 20, 2)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rc),
+			difftest.Q(0, `SELECT v FROM t WHERE u IN (10, 20) LIMIT 1 FOR UPDATE`),
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET v = 50 WHERE id = 2`),
+			difftest.S(1, `UPDATE t SET v = 50 WHERE id = 1`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(1, `COMMIT`),
+		},
+	},
+	{
+		// The scan waits for row 4, which no longer matches when its writer
+		// commits, and goes on with row 2 still counted, so it stops at row
+		// 1 and leaves row 3 alone.
+		Name:   "read committed keeps its count of rows across a lock wait",
+		Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 4`),
+			difftest.S(0, rc),
+			difftest.Q(0, `SELECT id FROM t WHERE a >= 5 AND a <= 10 AND v > 0 LIMIT 2 FOR UPDATE`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, rc),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 3`),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 1`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
+	{
+		// The scan waits at the entry (5, 2), which is gone once row 2's
+		// writer commits it at a = 10. The row that fills the LIMIT is the
+		// next entry's, row 4, and row 2 is left alone.
+		Name:   "read committed passes an entry its row left and takes the next for a limit",
+		Schema: scanSchema, Seed: scanSeed, Conns: 4,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET a = 10 WHERE id = 2`),
+			difftest.S(0, rc),
+			difftest.Q(0, `SELECT id FROM t WHERE a >= 5 AND a <= 10 LIMIT 1 FOR UPDATE`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 2`),
+			difftest.S(3, `UPDATE t SET v = 50 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a read committed update with a limit passes an entry its row left",
+		Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET a = 10 WHERE id = 2`),
+			difftest.S(0, rc),
+			difftest.S(0, `UPDATE t SET v = v + 100 WHERE a >= 5 AND a <= 10 LIMIT 1`),
+			difftest.S(1, `COMMIT`),
+			difftest.Q(0, `SELECT id, v FROM t WHERE id < 100 ORDER BY id`),
+			difftest.S(2, rc),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
+}
+
+func TestDiffScan(t *testing.T) {
+	for _, c := range slices.Concat(scanCases, sortedCases) {
+		t.Run(c.Name, func(t *testing.T) {
+			t.Parallel()
+			difftest.Run(t, backend{}, c)
+		})
+	}
+}

@@ -165,7 +165,7 @@ func (c *conv) expr(n ast.ExprNode) (sqlir.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		var out sqlir.Expr = &sqlir.BinaryExpr{Op: "AND", L: &sqlir.BinaryExpr{Op: ">=", L: x, R: lo}, R: &sqlir.BinaryExpr{Op: "<=", L: x, R: hi}}
+		var out sqlir.Expr = &sqlir.BinaryExpr{Op: "AND", L: &sqlir.BinaryExpr{Op: ">=", L: x, R: lo}, R: &sqlir.BinaryExpr{Op: "<=", L: x, R: hi}, Between: true}
 		if e.Not {
 			out = &sqlir.UnaryExpr{Op: "NOT", X: out}
 		}

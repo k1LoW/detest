@@ -284,7 +284,9 @@ func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClaus
 	tx.noteTableLock(table, mode)
 	if !p.gaps {
 		if p.secondary {
-			return x.recordLocks(p, mode, policy)
+			// Read Committed has no gap locks, so a search through a
+			// secondary index locks the entries it reads and their rows.
+			return x.newScan(p, mode, policy).run()
 		}
 		return nil
 	}
@@ -311,75 +313,6 @@ func (x *sqlExec) checkPath(p *accessPath) error {
 	return nil
 }
 
-// recordLocks takes the locks a locking search through a secondary index
-// takes at Read Committed, which has no gap locks: the index's record and
-// the row of each entry in the searched range, both waited for, then
-// released again for a row WHERE does not take, as InnoDB releases them,
-// leaving their structs.
-func (x *sqlExec) recordLocks(p *accessPath, mode lockMode, policy *sqlir.LockClause) error {
-	tx := x.tx
-	table, alias, where, sr := p.table, p.alias, p.where, p.search
-	inRange := func(r Row) bool {
-		return slices.ContainsFunc(sr.ranges, func(rg valRange) bool { return rg.contains(keyOf(r, sr.key)) })
-	}
-	// The scan goes along the index, and starts over after each entry, as a
-	// wait may let another transaction move an entry into the range or out
-	// of it; an entry seen once is not locked again.
-	seen := map[string]bool{}
-scan:
-	for {
-		var in []Row
-		for _, r := range tx.lockingRows(table) {
-			if inRange(r) && x.inIndex(table, sr, r) && !seen[r.Key()+"\x00"+encodeKey(keyOf(r, sr.key))] {
-				in = append(in, r)
-			}
-		}
-		if len(in) == 0 {
-			return nil
-		}
-		r := slices.MinFunc(in, func(a, b Row) int { return keyCompare(keyOf(a, sr.key), keyOf(b, sr.key)) })
-		seen[r.Key()+"\x00"+encodeKey(keyOf(r, sr.key))] = true
-		lk := lockKey{table, r.Key()}
-		keys := []lockKey{x.indexEntry(table, sr, r), lk}
-		structs := []lockStruct{structKey(table, sr.index, mode, "record"), structKey(table, "PRIMARY", mode, "record")}
-		if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
-			if policy.SkipLocked {
-				x.skip(lk)
-				continue scan
-			}
-			if policy.NoWait {
-				return tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
-			}
-		}
-		var taken []lockKey
-		for i, k := range keys {
-			if _, held := tx.db.locks[k][tx]; !held {
-				taken = append(taken, k)
-			}
-			if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-				return err
-			}
-		}
-		cur, ok := tx.view(table, r.Key())
-		match := ok && inRange(cur)
-		if match && where != nil {
-			var err error
-			if match, err = x.evalBool(where, newJrow(alias, cur).env(nil)); err != nil {
-				return err
-			}
-		}
-		if !match && len(taken) > 0 {
-			tx.locks = slices.DeleteFunc(tx.locks, func(k lockKey) bool { return slices.Contains(taken, k) })
-			tx.releaseLocks(taken)
-		}
-		if match && x.scanned != nil {
-			if err := x.scanned(table, cur); err != nil {
-				return err
-			}
-		}
-	}
-}
-
 // indexEntry is the lock key of r's record in the secondary index sr
 // searches: the unique index's value, which its checks lock too, or the
 // index's key, with the primary key's columns after it.
@@ -402,6 +335,50 @@ func plainEntry(table, index string, key []string, r Row) lockKey {
 // index, for an entry no unique value names.
 func entryLock(table, index string, k ixKey) lockKey {
 	return lockKey{table: "\x00index\x00" + table + "\x00" + index, key: encodeKey(k)}
+}
+
+// recordKeys is the locks of r's record in the index sr searches, in the
+// order InnoDB takes them, each with the struct InnoDB keeps for it. kind is
+// the lock on the searched index's record. A search of the primary key locks
+// the row by it. A search of a secondary index locks that index's record
+// first and then, with withRow, the row on the primary key, which InnoDB
+// goes to from the secondary record.
+func (x *sqlExec) recordKeys(table string, sr indexSearch, r Row, mode lockMode, kind string, withRow bool) ([]lockKey, []lockStruct) {
+	row := lockKey{table, r.Key()}
+	index := cmp.Or(sr.index, "PRIMARY")
+	if index == "PRIMARY" {
+		return []lockKey{row}, []lockStruct{structKey(table, index, mode, kind)}
+	}
+	keys, structs := []lockKey{x.indexEntry(table, sr, r)}, []lockStruct{structKey(table, index, mode, kind)}
+	if withRow {
+		keys = append(keys, row)
+		structs = append(structs, structKey(table, "PRIMARY", mode, "record"))
+	}
+	return keys, structs
+}
+
+// lockKeys takes the locks recordKeys gave for r, one after another, and
+// returns those tx did not hold before. When another transaction holds one
+// of them, NOWAIT fails and SKIP LOCKED passes the record over, taking
+// none, and reports it skipped.
+func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockStruct, mode lockMode, policy *sqlir.LockClause) (taken []lockKey, skipped bool, err error) {
+	tx := x.tx
+	if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
+		if policy.SkipLocked {
+			x.skip(lockKey{table, r.Key()})
+			return nil, true, nil
+		}
+		return nil, false, tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
+	}
+	for i, k := range keys {
+		if _, held := tx.db.locks[k][tx]; !held {
+			taken = append(taken, k)
+		}
+		if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
+			return nil, false, err
+		}
+	}
+	return taken, false, nil
 }
 
 // checkSearch refuses a locking search whose locks depend on a choice of
@@ -445,36 +422,38 @@ func scanCompare(cols, pk []string, a, b Row) int {
 	return c
 }
 
-// inScanOrder puts the rows of a statement whose LIMIT stops the scan, with
-// no ORDER BY or one lockRangesTo reads an IN list in, in the order of the
-// index the scan follows, which lockScanTo
-// locks along, so the rows it takes are the ones MySQL's scan reaches first
-// and, where gaps are locked, the ones whose records and gaps it locked.
+// inScanOrder puts the rows of a statement whose LIMIT stops the scan in the
+// order the scan reads the index in, so the rows the LIMIT takes are the
+// ones MySQL's scan reaches first and the ones the scan locked. An ORDER BY
+// the scan follows sorts them afterwards and keeps that order among the
+// rows it ties, which are then in the order of the rest of the index and
+// of the primary key, backward for a descending scan.
 func (x *sqlExec) inScanOrder(p *accessPath, rows []jrow) error {
 	if p == nil || p.stop == nil {
 		return nil // the scan follows the index at any isolation level, gap locks or not
 	}
-	table, alias, stop, sr := p.table, p.alias, p.stop, p.scan
-	if len(stop.order) > 0 {
-		// Rows the ORDER BY ties come in the order the scan meets them,
-		// which lockRangesTo reads each range of an IN list forward in;
-		// the ORDER BY then sorts them, keeping that order among ties.
-		if _, ok := x.scanRanges(table, alias, sr, stop); !ok || len(sr.ranges) < 2 || sr.ambiguous {
-			return nil
-		}
-	} else if sr.ambiguous {
+	alias, sr := p.alias, p.scan
+	if len(p.stop.order) == 0 && sr.ambiguous {
 		// Which rows LIMIT takes follows the index MySQL's optimizer picks.
 		return x.unsupported("LIMIT over a search that more than one index serves")
-	} else if _, ok := x.scanRanges(table, alias, sr, stop); len(sr.ranges) > 1 && !ok {
+	}
+	_, desc, ok := x.stopOrder(p)
+	if !ok || sr.ambiguous || len(sr.cols) == 0 {
 		return nil
 	}
-	// The ranges of an IN list are read in the order of their keys, so the
-	// rows of all of them are in the index's order too.
-	if len(sr.cols) == 0 {
+	if len(p.stop.order) > 0 && len(sr.ranges) == 1 && x.otherOrder(p) {
+		// The entries the ORDER BY ties are in an order detest does not
+		// know. Their values sort them no nearer to it than the order they
+		// were read in, which is left.
 		return nil
 	}
-	pk := x.tx.db.defs[table].pk
-	slices.SortStableFunc(rows, func(a, b jrow) int { return scanCompare(sr.cols, pk, a.by[alias], b.by[alias]) })
+	pk := x.tx.db.defs[p.table].pk
+	slices.SortStableFunc(rows, func(a, b jrow) int {
+		if desc {
+			a, b = b, a
+		}
+		return scanCompare(sr.cols, pk, a.by[alias], b.by[alias])
+	})
 	return nil
 }
 
@@ -497,22 +476,63 @@ func (x *sqlExec) lockScanTo(p *accessPath, mode lockMode, policy *sqlir.LockCla
 	if stop.n == 0 {
 		return true, nil // LIMIT 0 reads nothing
 	}
-	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
+	ranges, desc, ok := x.stopOrder(p)
+	if !ok {
 		return false, nil
 	}
 	if len(sr.ranges) > 1 {
-		return x.lockRangesTo(table, alias, where, sr, mode, policy, stop)
-	}
-	desc := false
-	if len(stop.order) == 1 {
-		c, ok := stop.order[0].Expr.(*sqlir.ColumnRef)
-		if !ok || sr.eq >= len(sr.cols) || c.Column != sr.cols[sr.eq] || c.Table != "" && !qualifies(c.Table, table, alias) {
-			return false, nil
-		}
-		desc = stop.order[0].Desc
+		return x.lockRangesTo(table, alias, where, sr, ranges, mode, policy, stop)
 	}
 	_, done, err = x.lockScanRange(table, alias, where, sr, sr.ranges[0], desc, stop.n, mode, policy)
 	return done, err
+}
+
+// stopOrder is how a scan by p that stops at its LIMIT reads the index. It
+// gives the ranges in the order the scan reads them and whether it reads
+// each from its end. ok is false when the scan does not stop there, as
+// MySQL sorts the rows the search finds before the LIMIT takes any, or reads
+// them in an order detest does not follow. A single range is read in the
+// index's order, or backward for a descending ORDER BY of the first column
+// the search does not fix. Several ranges are read as scanRanges orders
+// them, each forward. The first column not fixed is the first MySQL does not
+// take for a constant.
+func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, desc, ok bool) {
+	stop, sr := p.stop, p.scan
+	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
+		return nil, false, false
+	}
+	if len(stop.order) == 1 {
+		c, isColumn := stop.order[0].Expr.(*sqlir.ColumnRef)
+		if !isColumn || sr.consts >= len(sr.cols) || c.Column != sr.cols[sr.consts] || c.Table != "" && !qualifies(c.Table, p.table, p.alias) {
+			return nil, false, false
+		}
+		desc = stop.order[0].Desc
+	}
+	if len(sr.ranges) > 1 {
+		ranges, ok = x.scanRanges(p.table, p.alias, sr, stop)
+		return ranges, false, ok
+	}
+	if len(stop.order) == 1 && sr.consts < sr.eq {
+		// The ORDER BY is of a column the search leaves one value of.
+		// MySQL was seen to read the index forward for some such columns
+		// and backward for others, by their type and the condition's form,
+		// so the scan is not followed and the whole range is locked.
+		return nil, false, false
+	}
+	return sr.ranges, desc, true
+}
+
+// otherOrder reports a scan by p through an index that InnoDB keeps in an
+// order detest's comparison of values does not give. InnoDB orders an ENUM
+// or a SET by the position of its members, and a text column of a
+// case-insensitive collation by that collation. A column the search fixes
+// to one value orders nothing.
+func (x *sqlExec) otherOrder(p *accessPath) bool {
+	def, sr := x.tx.db.defs[p.table], p.scan
+	return def != nil && slices.ContainsFunc(sr.key[min(sr.eq, len(sr.key)):], func(c string) bool {
+		t := def.types[c]
+		return t == "enum" || t == "set" || def.ci[c]
+	})
 }
 
 // unscannedOrder reports a search of several ranges with an ORDER BY that
@@ -860,11 +880,7 @@ func (def *tableDef) ordersBy(fixed map[string]bool, keys []sqlir.OrderKey) bool
 // ranges of one key each, which a forward read of each meets in its order,
 // and only by the one column the keys differ in, which orders the ranges as
 // their keys do.
-func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
-	ranges, ok := x.scanRanges(table, alias, sr, stop)
-	if !ok {
-		return false, nil
-	}
+func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, ranges []valRange, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
 	count := 0
 	for _, rg := range ranges {
 		one := sr
@@ -991,10 +1007,7 @@ func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop
 func (x *sqlExec) lockScanRange(table, alias string, where sqlir.Expr, sr indexSearch, rg valRange, desc bool, n int, mode lockMode, policy *sqlir.LockClause) (count int, done bool, err error) {
 	tx := x.tx
 	cols := sr.key
-	// The scan's next-key locks are on the index it follows, and a row it
-	// reads through a secondary index is locked on the primary key too;
-	// each lock's struct is recorded as it is taken.
-	scanIndex := cmp.Or(sr.index, "PRIMARY")
+	// The scan's next-key locks are on the index it follows.
 	kind := "next-key"
 	if sr.unique {
 		kind = "record"
@@ -1042,29 +1055,12 @@ scan:
 			if closedStart(r) {
 				k = "record"
 			}
-			keys, structs := []lockKey{lk}, []lockStruct{structKey(table, "PRIMARY", mode, "record")}
-			if scanIndex == "PRIMARY" {
-				structs[0] = structKey(table, scanIndex, mode, k)
-			} else {
-				keys = append([]lockKey{x.indexEntry(table, sr, r)}, keys...)
-				structs = append([]lockStruct{structKey(table, scanIndex, mode, k)}, structs...)
-			}
-			skipped := false
-			if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
-				switch {
-				case policy.SkipLocked:
-					skipped = true
-					x.skip(lk)
-				case policy.NoWait:
-					return 0, false, tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
-				}
+			keys, structs := x.recordKeys(table, sr, r, mode, k, true)
+			var skipped bool
+			if _, skipped, err = x.lockKeys(table, r, keys, structs, mode, policy); err != nil {
+				return 0, false, err
 			}
 			if !skipped {
-				for i, k := range keys {
-					if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-						return 0, false, err
-					}
-				}
 				// A row tx deleted itself stays in the index for the scan to
 				// pass, matching nothing; any other row gone or moved was
 				// changed by the holder the lock waited for.
@@ -1124,19 +1120,9 @@ scan:
 			gap.hi, gap.hasHi, gap.hiOpen = keyOf(next, cols), true, true
 			// The record the scan reads past its end is the searched index's,
 			// and its row's too unless the read pushes its condition down.
-			keys := []lockKey{{table, next.Key()}}
-			structs := []lockStruct{structKey(table, scanIndex, mode, "next-key")}
-			if scanIndex != "PRIMARY" {
-				keys = []lockKey{x.indexEntry(table, sr, next)}
-				if !x.pushdown {
-					keys = append(keys, lockKey{table, next.Key()})
-					structs = append(structs, structKey(table, "PRIMARY", mode, "record"))
-				}
-			}
-			for i, k := range keys {
-				if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
-					return 0, false, err
-				}
+			keys, structs := x.recordKeys(table, sr, next, mode, "next-key", !x.pushdown)
+			if _, _, err := x.lockKeys(table, next, keys, structs, mode, nil); err != nil {
+				return 0, false, err
 			}
 		} else {
 			gap.hasHi = false
@@ -1297,34 +1283,12 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 		} else if closedStart(r) {
 			k = "record"
 		}
-		row := lockKey{table, r.Key()}
-		keys, structs := []lockKey{row}, []lockStruct{structKey(table, index, mode, k)}
-		if index != "PRIMARY" {
-			// The searched index's record comes first, then the row on the
-			// primary key, which InnoDB also reads for the record past the
-			// range before it finds the range ended, unless the read pushes
-			// its condition down to the index (x.pushdown).
-			keys, structs = []lockKey{x.indexEntry(table, sr, r)}, structs[:1]
-			if matched || !x.pushdown {
-				keys = append(keys, row)
-				structs = append(structs, structKey(table, "PRIMARY", mode, "record"))
-			}
-		}
-		if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(lk lockKey) bool { return tx.heldByOther(lk, mode) }) {
-			if policy.SkipLocked {
-				x.skip(lockKey{table, r.Key()})
-				return nil
-			}
-			if policy.NoWait {
-				return tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
-			}
-		}
-		for i, lk := range keys {
-			if err := tx.lockModeAs(lk, mode, structs[i]); err != nil {
-				return err
-			}
-		}
-		return nil
+		// The row of the record past the range is read too, before InnoDB
+		// finds the range ended, unless the read pushes its condition down
+		// to the index (x.pushdown).
+		keys, structs := x.recordKeys(table, sr, r, mode, k, matched || !x.pushdown)
+		_, _, err := x.lockKeys(table, r, keys, structs, mode, policy)
+		return err
 	}
 	lockRows := func(pick func(Row) bool) error {
 		for _, r := range rows {
@@ -1488,6 +1452,15 @@ type indexSearch struct {
 	key    []string
 	ranges []valRange
 	eq     int
+	// consts is how many of the eq leading columns MySQL takes for
+	// constants when it asks whether the index gives an ORDER BY its order.
+	// It is not eq, which counts a column the conditions leave one value
+	// of whatever their form. MySQL goes by the form, which is an equality,
+	// <=>, an IN list of one value, BETWEEN a value and itself or, in a
+	// SELECT only, IS NULL. It sorts past a column fixed in another way,
+	// such as two comparisons that meet, LIKE with no wildcard or an
+	// UPDATE's IS NULL.
+	consts int
 	unique bool
 	// ambiguous is a search more than one index serves, none of them by a
 	// unique point lookup, which MySQL's optimizer chooses between by its
@@ -1551,11 +1524,12 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		}
 	}
 	conjuncts := splitAnd(where)
+	conds := conditions(where)
 	var found []indexSearch
 	for _, ix := range indexes {
 		prefixes := []ixKey{{}} // the keys the equalities on the leading columns fix
 		var last []valRange     // the range on the column after them, nil for none
-		eq := 0
+		eq, consts := 0, 0
 		for _, col := range ix.cols {
 			rs, ok := x.columnRanges(col, alias, table, conjuncts)
 			if !ok {
@@ -1573,6 +1547,9 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 				}
 			}
 			prefixes = next
+			if consts == eq && x.constant(col, alias, table, conds) {
+				consts++
+			}
 			eq++
 		}
 		if eq == 0 && last == nil {
@@ -1582,7 +1559,7 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		// one is no point lookup.
 		nullKey := slices.ContainsFunc(prefixes, func(p ixKey) bool { return p.hasNull() })
 		key := withPK(ix.cols, def.pk)
-		sr := indexSearch{cols: ix.cols, key: key, eq: eq, unique: ix.unique && eq == len(ix.cols) && !nullKey, descending: ix.desc, index: ix.name, def: ix.def,
+		sr := indexSearch{cols: ix.cols, key: key, eq: eq, consts: consts, unique: ix.unique && eq == len(ix.cols) && !nullKey, descending: ix.desc, index: ix.name, def: ix.def,
 			// The search bounds the whole unique key, with no NULL, which
 			// InnoDB holds any number of entries for.
 			uniqueIndex: ix.unique && !nullKey && (eq == len(ix.cols) || eq == len(ix.cols)-1 && last != nil)}
@@ -1615,6 +1592,43 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		return !pkList || !plainEquality || x.lockingRead != nil && x.covers(x.lockingRead, table, alias, o.cols)
 	})
 	return sr
+}
+
+// conditions is the conditions e ANDs, as splitAnd gives them but with a
+// BETWEEN left whole.
+func conditions(e sqlir.Expr) []sqlir.Expr {
+	if b, ok := e.(*sqlir.BinaryExpr); ok && b.Op == "AND" && !b.Between {
+		return append(conditions(b.L), conditions(b.R)...)
+	}
+	return []sqlir.Expr{e}
+}
+
+// constant reports whether one of conds alone fixes col to one value in a
+// form MySQL takes the column for a constant by, as indexSearch.consts
+// lists them.
+func (x *sqlExec) constant(col, alias, table string, conds []sqlir.Expr) bool {
+	return slices.ContainsFunc(conds, func(c sqlir.Expr) bool {
+		switch e := c.(type) {
+		case *sqlir.BinaryExpr:
+			if e.Op != "=" && e.Op != "<=>" && !e.Between {
+				return false
+			}
+		case *sqlir.IsNull:
+			// A SELECT looks the NULLs up as it looks a value up. An
+			// UPDATE or a DELETE reads them as a range.
+			if x.lockingRead == nil {
+				return false
+			}
+		case *sqlir.InExpr:
+			if len(e.List) != 1 {
+				return false
+			}
+		default:
+			return false
+		}
+		rs, ok := x.columnRanges(col, alias, table, splitAnd(c))
+		return ok && len(rs) == 1 && rs[0].point()
+	})
 }
 
 // point reports a range of one value, NULL alone included.

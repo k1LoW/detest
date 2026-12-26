@@ -528,6 +528,12 @@ type Const struct {
 type BinaryExpr struct {
 	Op   string // = <> < <= > >= + - * / % AND OR LIKE ILIKE NOT LIKE, <=> and NotDistinct
 	L, R Expr
+	// Between marks the AND of the two comparisons a MySQL BETWEEN is read
+	// as. The two evaluate alike, but MySQL's optimizer takes a column
+	// BETWEEN a value and itself for a constant and the same comparisons
+	// written out for a range, which decides whether it sorts for an
+	// ORDER BY.
+	Between bool
 }
 
 // NotDistinct is the Op of Postgres's IS NOT DISTINCT FROM. It is not MySQL's
