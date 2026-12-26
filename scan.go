@@ -77,11 +77,6 @@ func (s *scan) entry(r Row) string {
 	return r.Key() + "\x00" + encodeKey(keyOf(r, s.p.search.key))
 }
 
-func (s *scan) inRange(r Row) bool {
-	sr := s.p.search
-	return slices.ContainsFunc(sr.ranges, func(rg valRange) bool { return rg.contains(keyOf(r, sr.key)) })
-}
-
 // next is the first entry the scan has not read, among the rows as they are
 // now. It is looked for in the step the scan is in and the steps after it,
 // as a scan does not go back. Entries of one key come in the order of the
@@ -122,7 +117,12 @@ func (s *scan) visit(r Row) error {
 		return err
 	}
 	cur, ok := tx.view(p.table, r.Key())
-	match := ok && s.inRange(cur)
+	// An entry its row left while the scan waited for it is gone, though
+	// the row may stand in a range still. The scan meets the row again at
+	// the entry it has now. Asking only whether the row is in a range took
+	// it here, in the place of the old entry, and a LIMIT it filled stopped
+	// the scan before the row MySQL takes.
+	match := ok && s.entry(cur) == s.entry(r)
 	if match && p.where != nil {
 		if match, err = x.evalBool(p.where, newJrow(p.alias, cur).env(nil)); err != nil {
 			return err

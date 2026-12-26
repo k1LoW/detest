@@ -126,6 +126,39 @@ var scanCases = []difftest.Case{
 			difftest.S(2, `COMMIT`),
 		},
 	},
+	{
+		// The scan waits at the entry (5, 2), which is gone once row 2's
+		// writer commits it at a = 10. The row that fills the LIMIT is the
+		// next entry's, row 4, and row 2 is left alone.
+		Name:   "read committed passes an entry its row left and takes the next for a limit",
+		Schema: scanSchema, Seed: scanSeed, Conns: 4,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET a = 10 WHERE id = 2`),
+			difftest.S(0, rc),
+			difftest.Q(0, `SELECT id FROM t WHERE a >= 5 AND a <= 10 LIMIT 1 FOR UPDATE`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 2`),
+			difftest.S(3, `UPDATE t SET v = 50 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "a read committed update with a limit passes an entry its row left",
+		Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rc),
+			difftest.S(1, `UPDATE t SET a = 10 WHERE id = 2`),
+			difftest.S(0, rc),
+			difftest.S(0, `UPDATE t SET v = v + 100 WHERE a >= 5 AND a <= 10 LIMIT 1`),
+			difftest.S(1, `COMMIT`),
+			difftest.Q(0, `SELECT id, v FROM t WHERE id < 100 ORDER BY id`),
+			difftest.S(2, rc),
+			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 4`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+		},
+	},
 }
 
 func TestDiffScan(t *testing.T) {
