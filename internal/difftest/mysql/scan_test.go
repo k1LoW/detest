@@ -2,6 +2,7 @@ package mysql_test
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/k1LoW/detest/internal/difftest"
@@ -13,12 +14,93 @@ import (
 // write to one it holds waits for conn 0 to commit, so the ids are given
 // with the rows left alone first and at most one held row last.
 func stopped(name, begin string, seed []string, stmt difftest.Step, ids ...int) difftest.Case {
+	return stoppedIn(scanSchema, name, begin, seed, stmt, ids...)
+}
+
+// stoppedIn is stopped for a table t of another schema.
+func stoppedIn(schema []string, name, begin string, seed []string, stmt difftest.Step, ids ...int) difftest.Case {
 	steps := []difftest.Step{difftest.S(0, begin), stmt, difftest.S(1, begin)}
 	for _, id := range ids {
 		steps = append(steps, difftest.S(1, fmt.Sprintf(`UPDATE t SET v = 50 WHERE id = %d`, id)))
 	}
 	steps = append(steps, difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`))
-	return difftest.Case{Name: name, Schema: scanSchema, Seed: seed, Conns: 2, Steps: steps}
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 2, Steps: steps}
+}
+
+// taken is a case that runs stmt in a transaction begun by begin and reads
+// back the rows of t it changed, which tells the row a LIMIT took.
+func taken(schema []string, name, begin string, seed []string, stmt string) difftest.Case {
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 1, Steps: []difftest.Step{
+		difftest.S(0, begin), difftest.S(0, stmt), difftest.Q(0, `SELECT id, v FROM t WHERE id < 100 ORDER BY id`), difftest.S(0, `COMMIT`),
+	}}
+}
+
+// The queue has four jobs no worker took, rows 1 to 4 with run_at 10, 20,
+// 30 and 30, and three of worker w, rows 5 to 7 with run_at 1, 2 and 2.
+var (
+	queueSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, worker VARCHAR(10), run_at INT NOT NULL, v INT NOT NULL, KEY (worker, run_at))` + binary}
+	queueSeed   = []string{`INSERT INTO t VALUES (1, NULL, 10, 1), (2, NULL, 20, 2), (3, NULL, 30, 3), (4, NULL, 30, 4), (5, 'w', 1, 5), (6, 'w', 2, 6), (7, 'w', 2, 7)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, 'z%d', 0, 0)", 100+i, 1000+i) })}
+
+	partsSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, c INT NOT NULL, v INT NOT NULL, KEY (a, b, c))`}
+	partsSeed   = []string{`INSERT INTO t VALUES (1, 10, NULL, 1, 1), (2, 10, NULL, 2, 2), (3, 10, NULL, 3, 3), (4, 10, 5, 1, 4)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0, 0, 0)", 100+i, 1000+i) })}
+)
+
+// MySQL reads an index in the order of an ORDER BY column only past the
+// columns it takes for constants, and sorts the rows otherwise, reading and
+// locking all the search finds before the LIMIT takes any. A column is a
+// constant by the condition's form, not by the values it leaves.
+var sortedCases = []difftest.Case{
+	stoppedIn(queueSchema, "read committed stops a scan past a column an equality fixes", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker = 'w' ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed stops a scan past a column BETWEEN one value fixes", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker BETWEEN 'w' AND 'w' ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed stops a scan past a column an IN list of one value fixes", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker IN ('w') ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed stops a delete past a column <=> NULL fixes", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker <=> NULL ORDER BY run_at LIMIT 1`), 2, 3, 1),
+	stoppedIn(queueSchema, "read committed stops a locking read past a column IS NULL fixes", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker IS NULL ORDER BY run_at LIMIT 1 FOR UPDATE`), 2, 3, 1),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update past IS NULL", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET worker = 'me' WHERE worker IS NULL ORDER BY run_at LIMIT 1`), 5, 3),
+	stoppedIn(queueSchema, "read committed sorts the rows of a delete past IS NULL", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker IS NULL ORDER BY run_at LIMIT 1`), 5, 3),
+	stoppedIn(queueSchema, "read committed sorts the rows of a delete past LIKE with no wildcard", rc, queueSeed,
+		difftest.S(0, `DELETE FROM t WHERE worker LIKE 'w' ORDER BY run_at LIMIT 1`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of a locking read past LIKE with no wildcard", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker LIKE 'w' ORDER BY run_at LIMIT 1 FOR UPDATE`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update past two comparisons with one value", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker >= 'w' AND worker <= 'w' ORDER BY run_at LIMIT 1`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of a locking read past two comparisons with one value", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker >= 'w' AND worker <= 'w' ORDER BY run_at LIMIT 1 FOR UPDATE`), 1, 7),
+	stoppedIn(partsSchema, "read committed sorts the rows of an update past IS NULL after an equality", rc, partsSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE a = 10 AND b IS NULL ORDER BY c LIMIT 1`), 4, 3),
+	stoppedIn(partsSchema, "read committed stops a locking read past IS NULL after an equality", rc, partsSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE a = 10 AND b IS NULL ORDER BY c LIMIT 1 FOR UPDATE`), 2, 3, 1),
+	stoppedIn(queueSchema, "an update locks every row of a search it sorts past IS NULL", rr, queueSeed,
+		difftest.S(0, `UPDATE t SET worker = 'me' WHERE worker IS NULL ORDER BY run_at LIMIT 1`), 6, 3),
+	// One condition has to fix the column by itself.
+	stoppedIn(queueSchema, "read committed stops a scan past a column an equality fixes beside a LIKE", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker = 'w' AND worker LIKE 'w' ORDER BY run_at LIMIT 1`), 6, 7, 5),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update past two BETWEENs that meet in one value", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker BETWEEN 'a' AND 'w' AND worker BETWEEN 'w' AND 'x' ORDER BY run_at LIMIT 1`), 1, 7),
+	stoppedIn(queueSchema, "read committed sorts the rows of an update ordered by an IN list after IS NULL", rc, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker IS NULL AND run_at IN (10, 20) ORDER BY run_at LIMIT 1`), 3, 2),
+	stoppedIn(queueSchema, "an update ordered by an IN list after IS NULL locks every row it sorts", rr, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker IS NULL AND run_at IN (10, 20) ORDER BY run_at LIMIT 1`), 3, 2),
+	stoppedIn(queueSchema, "read committed stops a locking read ordered by an IN list after IS NULL", rc, queueSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE worker IS NULL AND run_at IN (10, 20) ORDER BY run_at LIMIT 1 FOR UPDATE`), 2, 1),
+	// A sort keeps the rows that tie in the order the search read them,
+	// rows 3 and 4 here and rows 6 and 7, whichever way it sorts. detest
+	// reads rows in the order of its own keys, strings that put these ids
+	// as the index does, and would take another row for ids 3 and 20.
+	taken(queueSchema, "read committed takes the first of the rows a descending sort ties", rc, queueSeed,
+		`UPDATE t SET v = 0 WHERE worker IS NULL ORDER BY run_at DESC LIMIT 1`),
+	taken(queueSchema, "an update takes the first of the rows a descending sort ties", rr, queueSeed,
+		`UPDATE t SET v = 0 WHERE worker IS NULL ORDER BY run_at DESC LIMIT 1`),
+	taken(queueSchema, "a delete takes the first of the rows a descending sort ties", ser, queueSeed,
+		`DELETE FROM t WHERE worker LIKE 'w' ORDER BY run_at DESC LIMIT 1`),
 }
 
 // tiedSeed has two pairs of rows that tie on a. Ids 9 and 10 are in another
@@ -162,7 +244,7 @@ var scanCases = []difftest.Case{
 }
 
 func TestDiffScan(t *testing.T) {
-	for _, c := range scanCases {
+	for _, c := range slices.Concat(scanCases, sortedCases) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)

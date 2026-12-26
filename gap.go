@@ -488,22 +488,30 @@ func (x *sqlExec) lockScanTo(p *accessPath, mode lockMode, policy *sqlir.LockCla
 // them in an order detest does not follow. A single range is read in the
 // index's order, or backward for a descending ORDER BY of the first column
 // the search does not fix. Several ranges are read as scanRanges orders
-// them, each forward.
+// them, each forward. The first column not fixed is the first MySQL does not
+// take for a constant.
 func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, desc, ok bool) {
 	stop, sr := p.stop, p.scan
 	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
 		return nil, false, false
 	}
+	if len(stop.order) == 1 {
+		c, isColumn := stop.order[0].Expr.(*sqlir.ColumnRef)
+		if !isColumn || sr.consts >= len(sr.cols) || c.Column != sr.cols[sr.consts] || c.Table != "" && !qualifies(c.Table, p.table, p.alias) {
+			return nil, false, false
+		}
+		desc = stop.order[0].Desc
+	}
 	if len(sr.ranges) > 1 {
 		ranges, ok = x.scanRanges(p.table, p.alias, sr, stop)
 		return ranges, false, ok
 	}
-	if len(stop.order) == 1 {
-		c, isColumn := stop.order[0].Expr.(*sqlir.ColumnRef)
-		if !isColumn || sr.eq >= len(sr.cols) || c.Column != sr.cols[sr.eq] || c.Table != "" && !qualifies(c.Table, p.table, p.alias) {
-			return nil, false, false
-		}
-		desc = stop.order[0].Desc
+	if len(stop.order) == 1 && sr.consts < sr.eq {
+		// The ORDER BY is of a column the search leaves one value of.
+		// MySQL was seen to read the index forward for some such columns
+		// and backward for others, by their type and the condition's form,
+		// so the scan is not followed and the whole range is locked.
+		return nil, false, false
 	}
 	return sr.ranges, desc, true
 }
@@ -1425,6 +1433,15 @@ type indexSearch struct {
 	key    []string
 	ranges []valRange
 	eq     int
+	// consts is how many of the eq leading columns MySQL takes for
+	// constants when it asks whether the index gives an ORDER BY its order.
+	// It is not eq, which counts a column the conditions leave one value
+	// of whatever their form. MySQL goes by the form, which is an equality,
+	// <=>, an IN list of one value, BETWEEN a value and itself or, in a
+	// SELECT only, IS NULL. It sorts past a column fixed in another way,
+	// such as two comparisons that meet, LIKE with no wildcard or an
+	// UPDATE's IS NULL.
+	consts int
 	unique bool
 	// ambiguous is a search more than one index serves, none of them by a
 	// unique point lookup, which MySQL's optimizer chooses between by its
@@ -1488,11 +1505,12 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		}
 	}
 	conjuncts := splitAnd(where)
+	conds := conditions(where)
 	var found []indexSearch
 	for _, ix := range indexes {
 		prefixes := []ixKey{{}} // the keys the equalities on the leading columns fix
 		var last []valRange     // the range on the column after them, nil for none
-		eq := 0
+		eq, consts := 0, 0
 		for _, col := range ix.cols {
 			rs, ok := x.columnRanges(col, alias, table, conjuncts)
 			if !ok {
@@ -1510,6 +1528,9 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 				}
 			}
 			prefixes = next
+			if consts == eq && x.constant(col, alias, table, conds) {
+				consts++
+			}
 			eq++
 		}
 		if eq == 0 && last == nil {
@@ -1519,7 +1540,7 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		// one is no point lookup.
 		nullKey := slices.ContainsFunc(prefixes, func(p ixKey) bool { return p.hasNull() })
 		key := withPK(ix.cols, def.pk)
-		sr := indexSearch{cols: ix.cols, key: key, eq: eq, unique: ix.unique && eq == len(ix.cols) && !nullKey, descending: ix.desc, index: ix.name, def: ix.def,
+		sr := indexSearch{cols: ix.cols, key: key, eq: eq, consts: consts, unique: ix.unique && eq == len(ix.cols) && !nullKey, descending: ix.desc, index: ix.name, def: ix.def,
 			// The search bounds the whole unique key, with no NULL, which
 			// InnoDB holds any number of entries for.
 			uniqueIndex: ix.unique && !nullKey && (eq == len(ix.cols) || eq == len(ix.cols)-1 && last != nil)}
@@ -1552,6 +1573,43 @@ func (x *sqlExec) searchRange(table, alias string, where sqlir.Expr) indexSearch
 		return !pkList || !plainEquality || x.lockingRead != nil && x.covers(x.lockingRead, table, alias, o.cols)
 	})
 	return sr
+}
+
+// conditions is the conditions e ANDs, as splitAnd gives them but with a
+// BETWEEN left whole.
+func conditions(e sqlir.Expr) []sqlir.Expr {
+	if b, ok := e.(*sqlir.BinaryExpr); ok && b.Op == "AND" && !b.Between {
+		return append(conditions(b.L), conditions(b.R)...)
+	}
+	return []sqlir.Expr{e}
+}
+
+// constant reports whether one of conds alone fixes col to one value in a
+// form MySQL takes the column for a constant by, as indexSearch.consts
+// lists them.
+func (x *sqlExec) constant(col, alias, table string, conds []sqlir.Expr) bool {
+	return slices.ContainsFunc(conds, func(c sqlir.Expr) bool {
+		switch e := c.(type) {
+		case *sqlir.BinaryExpr:
+			if e.Op != "=" && e.Op != "<=>" && !e.Between {
+				return false
+			}
+		case *sqlir.IsNull:
+			// A SELECT looks the NULLs up as it looks a value up. An
+			// UPDATE or a DELETE reads them as a range.
+			if x.lockingRead == nil {
+				return false
+			}
+		case *sqlir.InExpr:
+			if len(e.List) != 1 {
+				return false
+			}
+		default:
+			return false
+		}
+		rs, ok := x.columnRanges(col, alias, table, splitAnd(c))
+		return ok && len(rs) == 1 && rs[0].point()
+	})
 }
 
 // point reports a range of one value, NULL alone included.
