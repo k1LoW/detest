@@ -45,6 +45,22 @@ var (
 	partsSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT, c INT NOT NULL, v INT NOT NULL, KEY (a, b, c))`}
 	partsSeed   = []string{`INSERT INTO t VALUES (1, 10, NULL, 1, 1), (2, 10, NULL, 2, 2), (3, 10, NULL, 3, 3), (4, 10, 5, 1, 4)`,
 		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0, 0, 0)", 100+i, 1000+i) })}
+
+	// Rows 1 and 2 tie on the leading column of an index whose next column
+	// InnoDB does not keep in the order of its values. It keeps an ENUM and
+	// a SET by the position of their members, and a text column by its
+	// collation. detest does not follow those orders, and agrees with
+	// MySQL on which of the two rows comes first only because their ids
+	// agree with it.
+	enumSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, b INT NOT NULL, s ENUM('queued','failed') NOT NULL, v INT NOT NULL, KEY (b, s))` + binary}
+	enumSeed   = []string{`INSERT INTO t VALUES (1, 5, 'queued', 1), (2, 5, 'failed', 2)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 'queued', 0)", 100+i, 1000+i) })}
+	setSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, b INT NOT NULL, s SET('x','a') NOT NULL, v INT NOT NULL, KEY (b, s))` + binary}
+	setSeed   = []string{`INSERT INTO t VALUES (1, 5, 'x', 1), (2, 5, 'a', 2)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 'x', 0)", 100+i, 1000+i) })}
+	nameSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, b INT NOT NULL, name VARCHAR(10) NOT NULL, v INT NOT NULL, KEY (b, name))`}
+	nameSeed   = []string{`INSERT INTO t VALUES (1, 5, 'a', 1), (2, 5, 'B', 2)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 'x', 0)", 100+i, 1000+i) })}
 )
 
 // MySQL reads an index in the order of an ORDER BY column only past the
@@ -101,6 +117,21 @@ var sortedCases = []difftest.Case{
 		`UPDATE t SET v = 0 WHERE worker IS NULL ORDER BY run_at DESC LIMIT 1`),
 	taken(queueSchema, "a delete takes the first of the rows a descending sort ties", ser, queueSeed,
 		`DELETE FROM t WHERE worker LIKE 'w' ORDER BY run_at DESC LIMIT 1`),
+
+	stoppedIn(enumSchema, "read committed takes the row of an ENUM's first member among rows its ORDER BY ties", rc, enumSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	stoppedIn(enumSchema, "a limited scan takes the row of an ENUM's first member among rows its ORDER BY ties", rr, enumSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	stoppedIn(setSchema, "read committed takes the row of a SET's first member among rows its ORDER BY ties", rc, setSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	stoppedIn(nameSchema, "read committed takes the row a collation puts first among rows its ORDER BY ties", rc, nameSeed,
+		difftest.Q(0, `SELECT id FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1 FOR UPDATE`), 1),
+	taken(enumSchema, "read committed updates the row of an ENUM's first member among rows its ORDER BY ties", rc, enumSeed,
+		`UPDATE t SET v = 77 WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1`),
+	taken(enumSchema, "a limited delete takes the row of an ENUM's first member among rows its ORDER BY ties", rr, enumSeed,
+		`DELETE FROM t WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1`),
+	taken(nameSchema, "a limited update takes the row a collation puts first among rows its ORDER BY ties", rr, nameSeed,
+		`UPDATE t SET v = 77 WHERE b >= 5 AND b <= 9 ORDER BY b LIMIT 1`),
 }
 
 // tiedSeed has two pairs of rows that tie on a. Ids 9 and 10 are in another

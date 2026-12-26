@@ -441,6 +441,12 @@ func (x *sqlExec) inScanOrder(p *accessPath, rows []jrow) error {
 	if !ok || sr.ambiguous || len(sr.cols) == 0 {
 		return nil
 	}
+	if len(p.stop.order) > 0 && len(sr.ranges) == 1 && x.otherOrder(p) {
+		// The entries the ORDER BY ties are in an order detest does not
+		// know. Their values sort them no nearer to it than the order they
+		// were read in, which is left.
+		return nil
+	}
 	pk := x.tx.db.defs[p.table].pk
 	slices.SortStableFunc(rows, func(a, b jrow) int {
 		if desc {
@@ -514,6 +520,19 @@ func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, desc, ok bool) {
 		return nil, false, false
 	}
 	return sr.ranges, desc, true
+}
+
+// otherOrder reports a scan by p through an index that InnoDB keeps in an
+// order detest's comparison of values does not give. InnoDB orders an ENUM
+// or a SET by the position of its members, and a text column of a
+// case-insensitive collation by that collation. A column the search fixes
+// to one value orders nothing.
+func (x *sqlExec) otherOrder(p *accessPath) bool {
+	def, sr := x.tx.db.defs[p.table], p.scan
+	return def != nil && slices.ContainsFunc(sr.key[min(sr.eq, len(sr.key)):], func(c string) bool {
+		t := def.types[c]
+		return t == "enum" || t == "set" || def.ci[c]
+	})
 }
 
 // unscannedOrder reports a search of several ranges with an ORDER BY that

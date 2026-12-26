@@ -46,6 +46,11 @@ func (x *sqlExec) newScan(p *accessPath, mode lockMode, policy *sqlir.LockClause
 	if !ok {
 		return s // MySQL sorts what the search finds, so it reads all of it
 	}
+	if x.otherOrder(p) {
+		// Stopping in detest's order of the entries would leave unlocked
+		// the row MySQL stops at, so the scan locks all of them instead.
+		return s
+	}
 	s.limit, s.desc, s.steps = p.stop.n, desc, nil
 	for _, rg := range ranges {
 		s.steps = append(s.steps, []valRange{rg})
