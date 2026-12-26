@@ -2706,7 +2706,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 			return apply(newJrow(alias, r))
 		}
 	}
-	read, err := x.lockPath(path, lockUpdate, nil)
+	err := x.lockPath(path, lockUpdate, nil)
 	x.scanned = nil
 	if err != nil {
 		return nil, err
@@ -2714,9 +2714,6 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 	cands, err := x.writeCandidates(up.Table, up.Alias, up.From, up.Where)
 	if err != nil {
 		return nil, err
-	}
-	if read != nil {
-		cands = slices.DeleteFunc(cands, func(c jrow) bool { return !read[c.base.Key()] })
 	}
 	if err := x.inScanOrder(path, cands); err != nil {
 		return nil, err
@@ -2841,7 +2838,7 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 			return apply(newJrow(alias, r))
 		}
 	}
-	read, err := x.lockPath(path, lockUpdate, nil)
+	err := x.lockPath(path, lockUpdate, nil)
 	x.scanned = nil
 	if err != nil {
 		return nil, err
@@ -2849,9 +2846,6 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 	cands, err := x.writeCandidates(del.Table, del.Alias, del.Using, del.Where)
 	if err != nil {
 		return nil, err
-	}
-	if read != nil {
-		cands = slices.DeleteFunc(cands, func(c jrow) bool { return !read[c.base.Key()] })
 	}
 	if err := x.inScanOrder(path, cands); err != nil {
 		return nil, err
