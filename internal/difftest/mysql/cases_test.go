@@ -23,6 +23,12 @@ var (
 	stockSeed   = []string{`INSERT INTO stock VALUES ('apple', 1), ('pear', 1)`}
 	itemsSchema = []string{`CREATE TABLE items (id INT PRIMARY KEY, k INT, v INT NOT NULL DEFAULT 0, KEY (k))` + binary}
 	itemsSeed   = []string{`INSERT INTO items (id, k) VALUES (10, 10), (20, 20), (30, 30)`}
+	// scanSeed puts five rows at the start of the index on a, in another
+	// order than the primary key's, and 400 rows past them, so that MySQL
+	// reads a search of the five by the index whatever it matches of them.
+	scanSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL, KEY (a))`}
+	scanFill   = `INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0)", 100+i, 1000+i) })
+	scanSeed   = []string{`INSERT INTO t VALUES (1, 10, 1), (2, 5, 2), (3, 10, 3), (4, 5, 4), (5, 20, 5)`, scanFill}
 )
 
 var cases = []difftest.Case{
