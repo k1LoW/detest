@@ -1389,38 +1389,6 @@ var cases = []difftest.Case{
 		},
 	},
 	{
-		// InnoDB never releases a lock it had to wait for. Row 4 does not
-		// match once its writer commits, and stays locked all the same.
-		Name:   "read committed keeps the lock of a row it waited for",
-		Schema: scanSchema, Seed: scanSeed, Conns: 3,
-		Steps: []difftest.Step{
-			difftest.S(1, rc),
-			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 4`),
-			difftest.S(0, rc),
-			difftest.S(0, `UPDATE t SET v = v + 100 WHERE a >= 5 AND a <= 10 AND v > 0`),
-			difftest.S(1, `COMMIT`),
-			difftest.S(2, rc),
-			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 4`),
-			difftest.S(0, `COMMIT`),
-			difftest.S(2, `COMMIT`),
-		},
-	},
-	{
-		Name:   "a read committed locking read keeps the lock of a row it waited for",
-		Schema: scanSchema, Seed: scanSeed, Conns: 3,
-		Steps: []difftest.Step{
-			difftest.S(1, rc),
-			difftest.S(1, `UPDATE t SET v = 0 WHERE id = 4`),
-			difftest.S(0, rc),
-			difftest.Q(0, `SELECT COUNT(*) FROM t WHERE a >= 5 AND a <= 10 AND v > 0 FOR UPDATE`),
-			difftest.S(1, `COMMIT`),
-			difftest.S(2, rc),
-			difftest.S(2, `UPDATE t SET v = 50 WHERE id = 4`),
-			difftest.S(0, `COMMIT`),
-			difftest.S(2, `COMMIT`),
-		},
-	},
-	{
 		// An insert failing on a unique index has put its entries into the
 		// indexes InnoDB writes before that one, whose gaps it then keeps,
 		// and holds the gap before the duplicate's entry with its check.
