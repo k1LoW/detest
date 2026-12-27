@@ -40,14 +40,16 @@ type accessPath struct {
 	// or the whole primary key when no index serves the WHERE.
 	scan indexSearch
 	// gaps is set for a search that takes gap locks, at Repeatable Read and
-	// Serializable. Without them, secondary is set for one that takes the
-	// record locks of a secondary index it reads through.
+	// Serializable, and for a foreign key check at any level. Without them,
+	// secondary is set for one that takes the record locks of a secondary
+	// index it reads through.
 	gaps, secondary bool
-	// visit is called with each row the search matches, as it locks it, by
-	// an UPDATE or a DELETE that writes its rows one by one. It belongs to
-	// the path, not to the statement, as a search the write sets off while
-	// it runs, such as a foreign key check of the same table, reads rows
-	// that are not the write's to take.
+	// visit is called with each row the scan takes, as it locks it, by an
+	// UPDATE or a DELETE that writes its rows one by one. A scan that does
+	// not ask the WHERE takes every row it reads, so the write asks it of
+	// each. visit belongs to the path, not to the statement, as a search the
+	// write sets off while it runs, such as a foreign key check of the same
+	// table, reads rows that are not the write's to take.
 	visit func(Row) error
 }
 

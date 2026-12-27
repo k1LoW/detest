@@ -293,8 +293,49 @@ var selfCases = []difftest.Case{
 		`UPDATE t SET p = 6, v = v + 1 WHERE a = 5`),
 }
 
+// The record a scan reads next may be held by another transaction, and the
+// scan goes on from where it stands once it is granted.
+var waitCases = []difftest.Case{
+	{
+		// The scan of the whole primary key reads row 9 before row 10, so a
+		// read that fails on row 9 has locked nothing past it.
+		Name:   "a scan of the primary key meets its rows in the order of the key",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL)`},
+		Seed:   []string{`INSERT INTO t VALUES (9, 0), (10, 0)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 9`),
+			difftest.Q(0, `SELECT id FROM t FOR UPDATE NOWAIT`),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE id = 10`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		// The scan has updated row 2 when it waits for row 4, which is
+		// deleted. Row 2 matches v > 0 no more, and still counts towards the
+		// LIMIT, so the scan stops at row 1 and leaves row 3 alone.
+		Name:   "a limited update counts the rows it wrote before a lock wait",
+		Schema: scanSchema, Seed: scanSeed, Conns: 3,
+		Steps: []difftest.Step{
+			difftest.S(1, rr),
+			difftest.S(1, `DELETE FROM t WHERE id = 4`),
+			difftest.S(0, rr),
+			difftest.S(0, `UPDATE t SET v = -1 WHERE a IN (5, 10) AND v > 0 LIMIT 2`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(2, rr),
+			difftest.S(2, `UPDATE t SET v = -9 WHERE id = 3`),
+			difftest.S(0, `COMMIT`),
+			difftest.S(2, `COMMIT`),
+			difftest.Q(0, `SELECT id, v FROM t WHERE id < 100 ORDER BY id`),
+		},
+	},
+}
+
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases, selfCases) {
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
