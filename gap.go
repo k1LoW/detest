@@ -184,6 +184,18 @@ func (tx *Tx) clusteredGap(table string, row Row) bool {
 	})
 }
 
+// duplicate reports a row, new or given another key, whose key the primary
+// key holds already. InnoDB finds the record there and checks it, which may
+// wait for the record and asks for no gap.
+func (tx *Tx) duplicate(table string, row, old Row) bool {
+	def := tx.db.defs[table]
+	if def == nil || len(def.pk) == 0 || old != nil && old.Key() == row.Key() {
+		return false
+	}
+	_, ok := tx.view(table, row.Key())
+	return ok
+}
+
 // awaitGaps waits for the gaps insertIntention, with unwritten, and
 // moveIntention wait for.
 func (tx *Tx) awaitGaps(table string, row, old Row, unwritten bool) error {
@@ -194,7 +206,7 @@ func (tx *Tx) awaitGaps(table string, row, old Row, unwritten bool) error {
 	var cancelWait func()
 	for {
 		holders := tx.gapHolders(table, row, old)
-		if len(holders) == 0 {
+		if len(holders) == 0 || tx.duplicate(table, row, old) {
 			return nil
 		}
 		if tx.p == nil {

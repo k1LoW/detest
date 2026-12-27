@@ -496,8 +496,25 @@ func refused(name, read, insert string) difftest.Case {
 	}}
 }
 
+// An insert of a key the primary key holds finds the record and fails on it
+// without asking for the gap around it.
+var duplicateCases = []difftest.Case{
+	behind("an insert of a row the transaction put where a locking read waits is a duplicate", fmt.Sprintf(insertID, 5),
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id FOR UPDATE`), fmt.Sprintf(insertID, 5)),
+	{
+		Name:   "an insert of a row a shared locking read holds is a duplicate",
+		Schema: gapSchema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr), difftest.S(1, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 FOR SHARE`),
+			difftest.S(1, fmt.Sprintf(insertID, 4)),
+			difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`),
+		},
+	},
+}
+
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases) {
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases, duplicateCases) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
