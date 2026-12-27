@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 
 	"github.com/k1LoW/detest/internal/sqlir"
 )
@@ -13,7 +14,8 @@ import (
 // table or a CTE before it reads the subquery around it, so the target read
 // there is not the write's own and runs. It reads the rows of INSERT ...
 // SELECT into a temporary table first, so that form is not checked at all.
-// Postgres runs every such write.
+// An UPDATE or a DELETE whose subquery holds a locking read of the target,
+// which MySQL runs, is refused. Postgres runs every such write.
 func (x *sqlExec) checkTargetRead(stmt sqlir.Statement) error {
 	db := x.tx.db
 	if !db.kind.InnoDB() {
@@ -58,6 +60,21 @@ func (x *sqlExec) checkTargetRead(stmt sqlir.Statement) error {
 			}
 		}
 	}
+	if _, insert := stmt.(*sqlir.InsertStmt); insert {
+		return nil
+	}
+	for _, n := range exprs {
+		for _, q := range sqlir.Selects(n) {
+			if q.Lock != nil && c.from(q) {
+				// MySQL runs the read once, when it materializes the
+				// derived table that holds it. detest runs a subquery of
+				// the write again for each row, and at Repeatable Read the
+				// write's scan takes the rows the read's search reaches for
+				// its own, so the read would run inside itself without end.
+				return x.unsupported("a locking read of " + c.name + " in a subquery of the write to it")
+			}
+		}
+	}
 	return nil
 }
 
@@ -65,6 +82,17 @@ type targetRead struct {
 	x     *sqlExec
 	table string // the resolved target
 	name  string // the name MySQL reports, the alias if there is one
+}
+
+// from reports whether sel names the target in its own FROM.
+func (c *targetRead) from(sel *sqlir.SelectStmt) bool {
+	refs := []*sqlir.TableRef{sel.From}
+	for i := range sel.Joins {
+		refs = append(refs, &sel.Joins[i].Table)
+	}
+	return slices.ContainsFunc(refs, func(t *sqlir.TableRef) bool {
+		return t != nil && t.Sub == nil && t.Func == nil && t.Name != "" && c.x.tx.db.resolve(t.Name) == c.table
+	})
 }
 
 // item returns the query a view or derived table in FROM stands for. A view
