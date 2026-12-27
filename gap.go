@@ -301,7 +301,7 @@ func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClaus
 		}
 	}
 	tx.noteTableLock(table, mode)
-	return x.lockSearch(table, p.search, mode, policy)
+	return x.lockSearch(table, p.search, mode, policy, p.visit)
 }
 
 // checkPath refuses a locking search by p whose locks detest does not model,
@@ -481,9 +481,9 @@ func (x *sqlExec) lockScanTo(p *accessPath, mode lockMode, policy *sqlir.LockCla
 		return false, nil
 	}
 	if len(sr.ranges) > 1 {
-		return x.lockRangesTo(table, alias, where, sr, ranges, mode, policy, stop)
+		return x.lockRangesTo(table, alias, where, sr, ranges, mode, policy, stop, p.visit)
 	}
-	_, done, err = x.lockScanRange(table, alias, where, sr, sr.ranges[0], desc, stop.n, mode, policy)
+	_, done, err = x.lockScanRange(table, alias, where, sr, sr.ranges[0], desc, stop.n, mode, policy, p.visit)
 	return done, err
 }
 
@@ -880,18 +880,18 @@ func (def *tableDef) ordersBy(fixed map[string]bool, keys []sqlir.OrderKey) bool
 // ranges of one key each, which a forward read of each meets in its order,
 // and only by the one column the keys differ in, which orders the ranges as
 // their keys do.
-func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, ranges []valRange, mode lockMode, policy *sqlir.LockClause, stop *scanStop) (done bool, err error) {
+func (x *sqlExec) lockRangesTo(table, alias string, where sqlir.Expr, sr indexSearch, ranges []valRange, mode lockMode, policy *sqlir.LockClause, stop *scanStop, visit func(Row) error) (done bool, err error) {
 	count := 0
 	for _, rg := range ranges {
 		one := sr
 		one.ranges = []valRange{rg}
 		one.unique = sr.unique || uniquePoint(sr, rg)
-		got, done, err := x.lockScanRange(table, alias, where, one, rg, false, stop.n-count, mode, policy)
+		got, done, err := x.lockScanRange(table, alias, where, one, rg, false, stop.n-count, mode, policy, visit)
 		if err != nil || done {
 			return done, err
 		}
 		count += got
-		if err := x.lockSearch(table, one, mode, policy); err != nil {
+		if err := x.lockSearch(table, one, mode, policy, visit); err != nil {
 			return false, err
 		}
 	}
@@ -1004,7 +1004,7 @@ func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop
 // done is false when the range runs out first, with count the rows it
 // matched, and the whole range is to be locked instead. A unique point
 // lookup locks the record alone, with no gap.
-func (x *sqlExec) lockScanRange(table, alias string, where sqlir.Expr, sr indexSearch, rg valRange, desc bool, n int, mode lockMode, policy *sqlir.LockClause) (count int, done bool, err error) {
+func (x *sqlExec) lockScanRange(table, alias string, where sqlir.Expr, sr indexSearch, rg valRange, desc bool, n int, mode lockMode, policy *sqlir.LockClause, visit func(Row) error) (count int, done bool, err error) {
 	tx := x.tx
 	cols := sr.key
 	// The scan's next-key locks are on the index it follows.
@@ -1077,8 +1077,8 @@ scan:
 				if match && !counted[r.Key()] {
 					counted[r.Key()] = true
 					count++
-					if x.scanned != nil {
-						if err := x.scanned(table, cur); err != nil {
+					if visit != nil {
+						if err := visit(cur); err != nil {
 							return 0, false, err
 						}
 					}
@@ -1241,11 +1241,11 @@ func (x *sqlExec) inIndex(table string, sr indexSearch, r Row) bool {
 // Read Committed.
 func (x *sqlExec) lockRange(table, alias string, where sqlir.Expr, mode lockMode, policy *sqlir.LockClause) error {
 	x.tx.noteTableLock(table, mode)
-	return x.lockSearch(table, x.searchRange(table, alias, where), mode, policy)
+	return x.lockSearch(table, x.searchRange(table, alias, where), mode, policy, nil)
 }
 
 // lockSearch takes the locks lockRange takes, of the ranges of sr.
-func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy *sqlir.LockClause) error {
+func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy *sqlir.LockClause, visit func(Row) error) error {
 	tx := x.tx
 	cols := sr.key
 	// The rows as the search meets them, along the index it searches.
@@ -1296,8 +1296,8 @@ func (x *sqlExec) lockSearch(table string, sr indexSearch, mode lockMode, policy
 				if err := lockRecord(r, true); err != nil {
 					return err
 				}
-				if x.scanned != nil {
-					if err := x.scanned(table, r); err != nil {
+				if visit != nil {
+					if err := visit(r); err != nil {
 						return err
 					}
 				}

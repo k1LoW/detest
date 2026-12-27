@@ -274,8 +274,27 @@ var scanCases = []difftest.Case{
 	},
 }
 
+// A write that goes row by row checks a row's foreign key as it writes the
+// row. A key that refers to its own table makes that check read a row the
+// write's scan has not reached, which the check locks and the write takes
+// only when its scan comes to it.
+var (
+	selfSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, p INT, v INT NOT NULL DEFAULT 0, KEY (a), FOREIGN KEY (p) REFERENCES t (id))`}
+	selfSeed   = []string{`INSERT INTO t (id, a) VALUES (1, 10), (2, 5), (4, 5), (6, 5), (8, 20)`,
+		`INSERT INTO t (id, a) VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d)", 100+i, 1000+i) })}
+)
+
+var selfCases = []difftest.Case{
+	taken(selfSchema, "repeatable read takes the rows of its LIMIT in scan order past a parent in its own table", rr, selfSeed,
+		`UPDATE t SET p = 6, v = v + 1 WHERE a = 5 LIMIT 2`),
+	taken(selfSchema, "read committed takes the rows of its LIMIT in scan order past a parent in its own table", rc, selfSeed,
+		`UPDATE t SET p = 6, v = v + 1 WHERE a = 5 LIMIT 2`),
+	taken(selfSchema, "repeatable read writes a parent in its own table once", rr, selfSeed,
+		`UPDATE t SET p = 6, v = v + 1 WHERE a = 5`),
+}
+
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases) {
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)

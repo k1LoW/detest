@@ -43,6 +43,12 @@ type accessPath struct {
 	// Serializable. Without them, secondary is set for one that takes the
 	// record locks of a secondary index it reads through.
 	gaps, secondary bool
+	// visit is called with each row the search matches, as it locks it, by
+	// an UPDATE or a DELETE that writes its rows one by one. It belongs to
+	// the path, not to the statement, as a search the write sets off while
+	// it runs, such as a foreign key check of the same table, reads rows
+	// that are not the write's to take.
+	visit func(Row) error
 }
 
 // accessPath decides the path of a search of table by where, which calls
