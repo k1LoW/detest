@@ -68,9 +68,8 @@ func (x *sqlExec) checkTargetRead(stmt sqlir.Statement) error {
 			if q.Lock != nil && c.from(q) {
 				// MySQL runs the read once, when it materializes the
 				// derived table that holds it. detest runs a subquery of
-				// the write again for each row, and at Repeatable Read the
-				// write's scan takes the rows the read's search reaches for
-				// its own, so the read would run inside itself without end.
+				// the write again for each row, among the rows the write has
+				// changed, so the read would take other rows than MySQL's.
 				return x.unsupported("a locking read of " + c.name + " in a subquery of the write to it")
 			}
 		}

@@ -146,8 +146,8 @@ func (s *scan) visit(r Row) error {
 	// A row another transaction is moving is met in both its versions,
 	// which are one row to the LIMIT.
 	s.matched[r.Key()] = true
-	if x.scanned != nil {
-		return x.scanned(p.table, cur)
+	if p.visit != nil {
+		return p.visit(cur)
 	}
 	return nil
 }

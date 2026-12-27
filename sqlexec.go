@@ -164,9 +164,6 @@ type sqlExec struct {
 	// lockingRead is the SELECT whose locking search is being taken, nil
 	// for an UPDATE's or a DELETE's, which read the whole row.
 	lockingRead *sqlir.SelectStmt
-	// scanned is called with each row a locking search of an UPDATE or a
-	// DELETE locks, as it locks it, to write the row then.
-	scanned func(table string, r Row) error
 	// skipped is the rows a locking search's SKIP LOCKED passed over, on an
 	// index record another transaction holds, which the rows the statement
 	// then locks leave out too.
@@ -2699,16 +2696,14 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		x.scanned = func(t string, r Row) error {
-			if t != table || done[r.Key()] || up.Limit != nil && matched >= int64(n) {
+		path.visit = func(r Row) error {
+			if done[r.Key()] || up.Limit != nil && matched >= int64(n) {
 				return nil
 			}
 			return apply(newJrow(alias, r))
 		}
 	}
-	err := x.lockPath(path, lockUpdate, nil)
-	x.scanned = nil
-	if err != nil {
+	if err := x.lockPath(path, lockUpdate, nil); err != nil {
 		return nil, err
 	}
 	cands, err := x.writeCandidates(up.Table, up.Alias, up.From, up.Where)
@@ -2831,16 +2826,14 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		x.scanned = func(t string, r Row) error {
-			if t != table || done[r.Key()] || del.Limit != nil && out.affected >= int64(n) {
+		path.visit = func(r Row) error {
+			if done[r.Key()] || del.Limit != nil && out.affected >= int64(n) {
 				return nil
 			}
 			return apply(newJrow(alias, r))
 		}
 	}
-	err := x.lockPath(path, lockUpdate, nil)
-	x.scanned = nil
-	if err != nil {
+	if err := x.lockPath(path, lockUpdate, nil); err != nil {
 		return nil, err
 	}
 	cands, err := x.writeCandidates(del.Table, del.Alias, del.Using, del.Where)
