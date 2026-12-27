@@ -39,21 +39,31 @@ type scan struct {
 	steps [][]valRange
 	desc  bool // each step is read from its end
 	limit int  // the matching rows the scan stops after, 0 when it reads to the end
+	// follows is set when the scan meets the entries in the order MySQL
+	// does. It then holds the gap behind it from the moment it reaches an
+	// entry, as InnoDB does, and an insert there waits for it even while it
+	// waits itself. In another order the entries behind it are not the ones
+	// MySQL has passed, and an insert MySQL lets through could wait, so the
+	// scan takes its gaps once it has read everything.
+	follows bool
 
 	at      int             // the step the scan is in
 	read    map[string]bool // the entries read
 	matched map[string]bool // the rows matched, by primary key
 	gaps    []valRange      // the gaps of the ranges read, not yet locked
+	held    *gapLock        // the gap of the range the scan is in, when it follows MySQL
 
 	// rows is the rows with an entry in the index as of the scheduler's step
-	// tick, and unread the ones of the step the scan is in, in its order,
-	// nil when they are not picked out yet. Reading the table again for each
-	// entry would make a scan cost the square of the table, so the scan does
-	// so only once the rows may be others, which takes another step, as a
-	// lock wait does, or a write of the scan's own.
+	// tick, unread the ones of the step the scan is in, in its order, and
+	// below where the gap of that step starts, the last two nil when they
+	// are not worked out yet. Reading the table again for each entry would
+	// make a scan cost the square of the table, so the scan does so only
+	// once the rows may be others, which takes another step, as a lock wait
+	// does, or a write of the scan's own.
 	rows   []Row
 	tick   int64
 	unread []Row
+	below  *valRange
 	wrote  bool // p.visit ran since rows was read
 }
 
@@ -76,6 +86,9 @@ func (x *sqlExec) newScan(p *accessPath, mode lockMode, policy *sqlir.LockClause
 		if in, desc, ok := x.stopOrder(p); ok && (p.gaps || !x.otherOrder(p)) {
 			s.limit, s.desc, ranges = p.stop.n, desc, in
 		}
+	}
+	if s.follows = p.gaps && x.followed(p); s.follows && s.limit == 0 {
+		ranges = distinctRanges(ranges) // MySQL reads an IN list in the order of its values
 	}
 	if s.limit == 0 && !p.gaps {
 		s.steps = [][]valRange{ranges}
@@ -112,7 +125,7 @@ func (s *scan) run() error {
 				return err
 			}
 		}
-		s.unread = nil
+		s.unread, s.below, s.held = nil, nil, nil
 	}
 	s.lockGaps()
 	return nil
@@ -131,7 +144,8 @@ func (s *scan) entries() []Row {
 		tick = p.r.tick.Load()
 	}
 	if s.rows == nil || tick != s.tick {
-		s.rows, s.tick, s.unread, s.wrote = s.x.indexRows(s.p.table, s.sr), tick, nil, false
+		s.rows, s.tick, s.wrote = s.x.indexRows(s.p.table, s.sr), tick, false
+		s.unread, s.below = nil, nil
 	}
 	return s.rows
 }
@@ -193,8 +207,7 @@ func (s *scan) visit(r Row) error {
 	if p.gaps && !s.point(s.steps[s.at][0]) && !x.closedStart(p.table, s.sr, s.steps[s.at][0], r) {
 		kind = "next-key"
 	}
-	keys, structs := x.recordKeys(p.table, s.sr, r, s.mode, kind, true)
-	taken, skipped, err := x.lockKeys(p.table, r, keys, structs, s.mode, s.policy)
+	taken, skipped, err := s.lockEntry(r, kind, true)
 	if err != nil || skipped {
 		return err
 	}
@@ -240,6 +253,37 @@ func (s *scan) visit(r Row) error {
 	return err
 }
 
+// lockEntry takes the lock of a kind on r's record in the searched index
+// and, with withRow, the one on its row, as lockKeys does.
+func (s *scan) lockEntry(r Row, kind string, withRow bool) (taken []lockKey, skipped bool, err error) {
+	x, tx, table := s.x, s.x.tx, s.p.table
+	keys, structs := x.recordKeys(table, s.sr, r, s.mode, kind, withRow)
+	if kind != "next-key" || !s.follows {
+		return x.lockKeys(table, r, keys, structs, s.mode, s.policy)
+	}
+	// A next-key lock covers the gap before its record from the moment it
+	// is asked for, as an insert there conflicts with one that waits too.
+	before := s.held
+	var old valRange
+	if before != nil {
+		old = before.ranges[0]
+	}
+	s.reach(r)
+	taken, skipped, err = x.lockKeys(table, r, keys, structs, s.mode, s.policy)
+	if err != nil && len(tx.conflicting(keys[0], s.mode)) > 0 {
+		// The index's record was not granted, and its gap goes with it. When
+		// the row's lock is the one that failed, InnoDB holds the record's.
+		if before == nil {
+			tx.db.gaps = slices.DeleteFunc(tx.db.gaps, func(g *gapLock) bool { return g == s.held })
+		} else {
+			before.ranges[0] = old
+		}
+		tx.gapChanged(s.held)
+		tx.freeGaps(map[string]bool{table: true})
+	}
+	return taken, skipped, err
+}
+
 // leave ends the read of a range with no entry left, as InnoDB does when it
 // reads the entry past it and finds the range ended. A lookup of one unique
 // key that finds its row ends there, and one that misses locks the gap the
@@ -250,8 +294,8 @@ func (s *scan) leave() error {
 	rows := s.entries()
 	end := rangeEnd(rg, sr.key, rows)
 	// The entry past the range is locked as a gap alone when nothing past it
-	// can match: on a unique index, or past an equality over all of a plain
-	// index's columns.
+	// can match, as on a unique index or past an equality over all of a
+	// plain index's columns.
 	gapOnly := sr.uniqueIndex || rg.point() && sr.eq == len(sr.cols)
 	switch {
 	case s.point(rg):
@@ -274,17 +318,15 @@ func (s *scan) leave() error {
 		// The entry's row is read too before InnoDB finds the range ended,
 		// unless a locking read pushes its condition down to the index
 		// (x.pushdown) and stops there.
-		keys, structs := x.recordKeys(table, sr, end, s.mode, "next-key", !x.pushdown)
-		if _, _, err := x.lockKeys(table, end, keys, structs, s.mode, s.policy); err != nil {
+		if _, _, err := s.lockEntry(end, "next-key", !x.pushdown); err != nil {
 			return err
 		}
 		held := s.entry(end)
-		rows = s.entries()
-		if end = rangeEnd(rg, sr.key, rows); end != nil && s.entry(end) == held {
+		if end = rangeEnd(rg, sr.key, s.entries()); end != nil && s.entry(end) == held {
 			break
 		}
 	}
-	s.gaps = append(s.gaps, s.gap(rg, rows, end))
+	s.reach(end)
 	if s.limit > 0 {
 		s.lockGaps()
 	}
@@ -294,20 +336,41 @@ func (s *scan) leave() error {
 // stop ends the scan at r, the entry whose row filled the LIMIT. Nothing
 // past it is locked.
 func (s *scan) stop(r Row) {
-	if rg := s.steps[s.at][0]; s.p.gaps && !s.point(rg) {
-		s.gaps = append(s.gaps, s.gap(rg, s.entries(), r))
+	if s.p.gaps && !s.point(s.steps[s.at][0]) {
+		s.reach(r)
 		s.lockGaps()
 	}
 }
 
-// gap is the gap the scan of rg locks, from the nearest entry below the
-// range, or the entry a closed range of the clustered index starts at, to
-// end, or to the end of the index when it is nil.
-func (s *scan) gap(rg valRange, rows []Row, end Row) valRange {
-	var out valRange
+// reach takes the gap of the range the scan is in up to end, or to the end
+// of the index when it is nil. A scan that does not follow MySQL keeps it
+// for lockGaps.
+func (s *scan) reach(end Row) {
+	tx, gap := s.x.tx, s.start()
 	if end != nil {
-		out.hi, out.hasHi, out.hiOpen = keyOf(end, s.sr.key), true, true
+		gap.hi, gap.hasHi, gap.hiOpen = keyOf(end, s.sr.key), true, true
 	}
+	switch {
+	case !s.follows:
+		s.gaps = append(s.gaps, gap)
+	case s.held == nil:
+		s.held = &gapLock{tx: tx, table: s.p.table, cols: s.sr.key, ranges: []valRange{gap}, clustered: s.x.clustered(s.p.table, s.sr)}
+		tx.addGap(s.held)
+	case !sameGap(s.held.ranges[0], gap):
+		s.held.ranges[0] = gap
+		tx.gapChanged(s.held)
+	}
+}
+
+// start is the gap of the range the scan is in without its end. It starts at
+// the nearest entry below the range, or at the entry a closed range of the
+// clustered index starts at.
+func (s *scan) start() valRange {
+	rows, rg := s.entries(), s.steps[s.at][0]
+	if s.below != nil {
+		return *s.below
+	}
+	var out valRange
 	for _, r := range rows {
 		v := keyOf(r, s.sr.key)
 		if rg.contains(v) && !s.x.closedStart(s.p.table, s.sr, rg, r) || !rg.contains(v) && (!rg.hasLo || greater(v, rg.lo)) {
@@ -317,7 +380,20 @@ func (s *scan) gap(rg valRange, rows []Row, end Row) valRange {
 			out.lo, out.hasLo, out.loOpen = v, true, true
 		}
 	}
+	s.below = &out
 	return out
+}
+
+// sameGap reports whether two gaps of one index run between the same keys.
+func sameGap(a, b valRange) bool {
+	same := func(aHas, bHas bool, a, b any) bool {
+		if !aHas || !bHas {
+			return aHas == bHas
+		}
+		c, ok := boundCompare(a, b)
+		return ok && c == 0
+	}
+	return same(a.hasLo, b.hasLo, a.lo, b.lo) && same(a.hasHi, b.hasHi, a.hi, b.hi)
 }
 
 // lockGaps takes the gap locks of the ranges read. A gap lock never waits.
@@ -325,6 +401,6 @@ func (s *scan) lockGaps() {
 	if len(s.gaps) == 0 {
 		return
 	}
-	s.x.tx.addGap(&gapLock{tx: s.x.tx, table: s.p.table, cols: s.sr.key, ranges: s.gaps})
+	s.x.tx.addGap(&gapLock{tx: s.x.tx, table: s.p.table, cols: s.sr.key, ranges: s.gaps, clustered: s.x.clustered(s.p.table, s.sr)})
 	s.gaps = nil
 }

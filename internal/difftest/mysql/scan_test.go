@@ -334,8 +334,170 @@ var waitCases = []difftest.Case{
 	},
 }
 
+// gapSchema's rows leave a free value on each side of every row, in the
+// primary key and in the index on a alike.
+var (
+	gapSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL DEFAULT 0, KEY (a))`}
+	gapSeed   = []string{`INSERT INTO t (id, a) VALUES (1, 1), (2, 2), (4, 4), (6, 6), (8, 8), (10, 10)`,
+		`INSERT INTO t (id, a) VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d)", 100+i, 1000+i) })}
+)
+
+// behind is a case where conn 1 holds a row and conn 0 runs scan, which
+// waits for the row. conn 1 then runs then, such as an insert next to the
+// waiting scan.
+func behind(name, hold string, scan difftest.Step, then string) difftest.Case {
+	return difftest.Case{Name: name, Schema: gapSchema, Seed: gapSeed, Conns: 2, Steps: []difftest.Step{
+		difftest.S(0, rr), difftest.S(1, rr),
+		difftest.S(1, hold), scan, difftest.S(1, then),
+		difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+	}}
+}
+
+const (
+	holdSix  = `UPDATE t SET v = 1 WHERE id = 6`
+	insertID = `INSERT INTO t (id, a) VALUES (%d, 3000)`
+	insertA  = `INSERT INTO t (id, a) VALUES (3000, %d)`
+)
+
+// A scan holds the gaps it has passed while it waits for a record, and the
+// gap before that record too. An insert there by the holder it waits for is
+// a deadlock, and which of the two fails goes by what each has written and
+// locked. An insert ahead of the scan goes through.
+var gapCases = []difftest.Case{
+	{
+		Name:   "an insert behind a locking read waiting for a row is a deadlock",
+		Schema: []string{`CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL DEFAULT 0)`},
+		Seed:   []string{`INSERT INTO t (id) VALUES (1), (2), (4), (6), (8)`},
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(1, rr),
+			difftest.S(1, holdSix),
+			difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 7 FOR UPDATE`),
+			difftest.S(1, `INSERT INTO t (id) VALUES (3)`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	behind("an insert behind an update waiting for a row is a deadlock", holdSix,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE id BETWEEN 2 AND 9`), fmt.Sprintf(insertID, 3)),
+	behind("an insert just before the row a locking read waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id FOR UPDATE`), fmt.Sprintf(insertID, 5)),
+	behind("an insert just before the row an update waits for is a deadlock", holdSix,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE id BETWEEN 2 AND 9`), fmt.Sprintf(insertID, 5)),
+	behind("an insert ahead of a waiting locking read goes through", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id FOR UPDATE`), fmt.Sprintf(insertID, 7)),
+	behind("an insert behind a waiting scan of the whole table is a deadlock", holdSix,
+		difftest.S(0, `UPDATE t SET v = 2`), fmt.Sprintf(insertID, 3)),
+	behind("an insert behind a waiting scan with a limit is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id LIMIT 4 FOR UPDATE`), fmt.Sprintf(insertID, 3)),
+
+	// The insert has put its row into the primary key before it waits at the
+	// index's gap, and that undo record makes the read the lighter of the two.
+	behind("an insert behind a waiting locking read of an index fails the read", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a FOR UPDATE`), fmt.Sprintf(insertA, 3)),
+	behind("an insert just before the entry a locking read of an index waits at fails the read", holdSix,
+		difftest.Q(0, `SELECT id, v FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a FOR UPDATE`), fmt.Sprintf(insertA, 5)),
+	behind("an insert behind an update of an index's range waiting for a row is a deadlock", holdSix,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a BETWEEN 2 AND 9`), fmt.Sprintf(insertA, 3)),
+	behind("an insert ahead of a waiting locking read of an index goes through", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a FOR UPDATE`), fmt.Sprintf(insertA, 7)),
+	behind("an insert into a range an update has read while it waits for the row past it is a deadlock", `UPDATE t SET v = 1 WHERE id = 10`,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a BETWEEN 2 AND 9`), fmt.Sprintf(insertA, 7)),
+
+	// MySQL reads an index backward for a descending ORDER BY, with no LIMIT
+	// too, so the low end of the range is ahead of the scan.
+	behind("an insert below a waiting descending locking read goes through", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 3)),
+	behind("an insert below a waiting descending locking read of an index goes through", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 3)),
+	// MySQL scans an index that holds every column a read needs in place of
+	// the whole primary key, so an insert among the ids is ahead of the scan
+	// when its value of a is.
+	behind("an insert ahead of a waiting scan of a covering index goes through", holdSix,
+		difftest.Q(0, `SELECT COUNT(id) FROM t FOR UPDATE`), fmt.Sprintf(insertID, 3)),
+	{
+		// The collation puts a before B, so MySQL waits at its first entry.
+		// detest compares the bytes and reads B first.
+		Name:   "an insert ahead of a waiting scan of an index a collation orders goes through",
+		Schema: nameSchema, Seed: nameSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 9 WHERE id = 1`),
+			difftest.S(0, `UPDATE t SET v = 0 WHERE b >= 5 AND b <= 9`),
+			difftest.S(1, `INSERT INTO t VALUES (3000, 5, 'Bz', 0)`),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+
+	// MySQL reads o first and looks each of its rows up in t, so it holds no
+	// gap between them.
+	{
+		Name:   "an insert behind a waiting update that joins another table goes through",
+		Schema: append([]string{`CREATE TABLE o (id INT PRIMARY KEY)`}, gapSchema...),
+		Seed:   append([]string{`INSERT INTO o VALUES (2), (4), (6), (8)`}, gapSeed...),
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(1, rr),
+			difftest.S(1, holdSix),
+			difftest.S(0, `UPDATE t JOIN o ON o.id = t.id SET t.v = 2 WHERE t.id BETWEEN 2 AND 9`),
+			difftest.S(1, fmt.Sprintf(insertID, 3)),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "an insert behind a waiting update searching by a subquery's rows goes through",
+		Schema: append([]string{`CREATE TABLE o (id INT PRIMARY KEY)`}, gapSchema...),
+		Seed:   append([]string{`INSERT INTO o VALUES (2), (4), (6), (8)`}, gapSeed...),
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(1, rr),
+			difftest.S(1, holdSix),
+			difftest.S(0, `UPDATE t SET v = 2 WHERE id BETWEEN 2 AND 9 AND id IN (SELECT id FROM o)`),
+			difftest.S(1, fmt.Sprintf(insertID, 3)),
+			difftest.S(1, `COMMIT`),
+			difftest.S(0, `COMMIT`),
+		},
+	},
+
+	// MySQL reads an IN list in the order of its values, not as written.
+	behind("a locking read of an IN list waits before it locks the greater ids", `UPDATE t SET v = 1 WHERE id = 4`,
+		difftest.Q(0, `SELECT id FROM t WHERE id IN (8, 4) ORDER BY id FOR UPDATE`), `UPDATE t SET v = 1 WHERE id = 8`),
+	behind("an update of an IN list waits before it locks the greater values", `UPDATE t SET v = 1 WHERE id = 4`,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a IN (8, 4)`), `UPDATE t SET v = 1 WHERE id = 8`),
+	behind("an insert next to a value an IN list has read is a deadlock", `UPDATE t SET v = 1 WHERE id = 8`,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a IN (8, 4)`), fmt.Sprintf(insertA, 3)),
+	behind("an insert past a value an IN list has read is a deadlock", `UPDATE t SET v = 1 WHERE id = 8`,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a IN (4, 8)`), fmt.Sprintf(insertA, 5)),
+
+	// A scan that fails keeps the gaps of the records it was granted, and
+	// not the one of the record it was refused.
+	refused("an insert behind the row that failed a NOWAIT read waits",
+		`SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id FOR UPDATE NOWAIT`, fmt.Sprintf(insertID, 3)),
+	refused("an insert just before the row that failed a NOWAIT read goes through",
+		`SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id FOR UPDATE NOWAIT`, fmt.Sprintf(insertID, 5)),
+	// The entry of the index was granted, and the read fails on its row.
+	refused("an insert just before the entry whose row failed a NOWAIT read waits",
+		`SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a FOR UPDATE NOWAIT`, fmt.Sprintf(insertA, 5)),
+}
+
+// refused is a case where conn 1 holds row 6 and the NOWAIT read of conn 0
+// fails on it. conn 0 keeps its transaction open while conn 1 runs insert.
+func refused(name, read, insert string) difftest.Case {
+	return difftest.Case{Name: name, Schema: gapSchema, Seed: gapSeed, Conns: 2, Steps: []difftest.Step{
+		difftest.S(0, rr), difftest.S(1, rr),
+		difftest.S(1, holdSix), difftest.Q(0, read), difftest.S(1, insert),
+		difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`),
+	}}
+}
+
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases) {
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)

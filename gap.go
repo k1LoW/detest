@@ -119,6 +119,9 @@ type gapLock struct {
 	// key, when set, orders the index the gap is of in place of cols, as
 	// for an index over an expression.
 	key func(Row) ixKey
+	// clustered is a gap of the index InnoDB clusters the rows by, which an
+	// insert goes into before any other.
+	clustered bool
 }
 
 func (g *gapLock) covers(row Row) bool {
@@ -159,15 +162,31 @@ func (tx *Tx) gapHolders(table string, row, old Row) []*Tx {
 }
 
 // insertIntention waits while another transaction holds a gap the new row
-// falls into, as InnoDB's insert intention lock does.
+// falls into, as InnoDB's insert intention lock does. It is for a row whose
+// undo record is not counted yet. moveIntention with no old row is for one
+// whose record is.
 func (tx *Tx) insertIntention(table string, row Row) error {
-	return tx.moveIntention(table, row, nil)
+	return tx.awaitGaps(table, row, nil, true)
 }
 
 // moveIntention is insertIntention for an update of old to row: changing the
 // value an index holds puts a new entry into it, which waits for a gap lock
 // the new value falls into, as an insert does.
 func (tx *Tx) moveIntention(table string, row, old Row) error {
+	return tx.awaitGaps(table, row, old, false)
+}
+
+// clusteredGap reports whether another transaction holds a gap of table's
+// clustered index that row falls into.
+func (tx *Tx) clusteredGap(table string, row Row) bool {
+	return slices.ContainsFunc(tx.db.gaps, func(g *gapLock) bool {
+		return g.tx != tx && g.table == table && g.clustered && g.covers(row)
+	})
+}
+
+// awaitGaps waits for the gaps insertIntention, with unwritten, and
+// moveIntention wait for.
+func (tx *Tx) awaitGaps(table string, row, old Row, unwritten bool) error {
 	if !tx.db.kind.InnoDB() {
 		return nil
 	}
@@ -196,11 +215,18 @@ func (tx *Tx) moveIntention(table string, row, old Row) error {
 			tx.p.r.note(tx.proc(), "lock timeout waiting for a gap in %s", table)
 			return tx.db.kind.Error(sqlir.LockWaitTimeout, "lock wait timeout exceeded", relname(table), "", "")
 		}
-		if err := tx.breakCycle(holders, what); err != nil {
-			return err
-		}
-		tx.proc().blockOnRow(rowWait{key: lk, mode: lockUpdate, tx: tx, insert: row, old: old}, holders[0])
-		if err := tx.victim(); err != nil {
+		err := func() error {
+			if unwritten && !tx.clusteredGap(table, row) {
+				tx.entering = true
+				defer func() { tx.entering = false }()
+			}
+			if err := tx.breakCycle(holders, what); err != nil {
+				return err
+			}
+			tx.proc().blockOnRow(rowWait{key: lk, mode: lockUpdate, tx: tx, insert: row, old: old}, holders[0])
+			return tx.victim()
+		}()
+		if err != nil {
 			return err
 		}
 		// Another goroutine using the transaction may have had it
@@ -223,6 +249,12 @@ func (tx *Tx) releaseGaps() {
 		}
 		return false
 	})
+	tx.freeGaps(tables)
+}
+
+// freeGaps lets the inserts waiting on a gap of tables look again, after tx
+// gave up gaps there.
+func (tx *Tx) freeGaps(tables map[string]bool) {
 	if len(tables) == 0 || tx.p == nil {
 		return
 	}
@@ -504,10 +536,43 @@ func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, desc, ok bool) {
 // to one value orders nothing.
 func (x *sqlExec) otherOrder(p *accessPath) bool {
 	def, sr := x.tx.db.defs[p.table], p.scan
-	return def != nil && slices.ContainsFunc(sr.key[min(sr.eq, len(sr.key)):], func(c string) bool {
-		t := def.types[c]
-		return t == "enum" || t == "set" || def.ci[c]
+	return def != nil && slices.ContainsFunc(sr.key[min(sr.eq, len(sr.key)):], def.otherOrder)
+}
+
+// otherOrder reports a column whose values InnoDB keeps in another order
+// than detest's comparison gives.
+func (def *tableDef) otherOrder(c string) bool {
+	t := def.types[c]
+	return t == "enum" || t == "set" || def.ci[c]
+}
+
+// followed reports a scan by p that meets the entries in the order MySQL
+// does, so that where it waits, the entries behind it are the ones MySQL has
+// passed.
+func (x *sqlExec) followed(p *accessPath) bool {
+	def, sr := x.tx.db.defs[p.table], p.scan
+	if p.backward || p.joined || semijoined(p.where) || def == nil || len(def.pk) == 0 || x.otherOrder(p) || x.truncatedSearch(p) || len(p.search.key) == 0 && x.coveredBySecondary(p) {
+		return false
+	}
+	// Several values of the columns the search fixes are ranges read in the
+	// order of those values.
+	return len(distinctRanges(sr.ranges)) < 2 || !slices.ContainsFunc(sr.cols[:min(sr.eq, len(sr.cols))], def.otherOrder)
+}
+
+// semijoined reports a WHERE with IN (subquery) or EXISTS, which MySQL may
+// run as a join that reads the subquery's table first and looks its rows up
+// in the searched one.
+func semijoined(where sqlir.Expr) bool {
+	found := false
+	walkNodes(where, func(n any) {
+		switch n := n.(type) {
+		case *sqlir.Exists:
+			found = true
+		case *sqlir.InExpr:
+			found = found || n.Sub != nil
+		}
 	})
+	return found
 }
 
 // unscannedOrder reports a search of several ranges with an ORDER BY that
@@ -1038,7 +1103,7 @@ scan:
 			return false, err
 		}
 	}
-	tx.addGap(&gapLock{tx: tx, table: table, cols: cols, ranges: []valRange{gap}})
+	tx.addGap(&gapLock{tx: tx, table: table, cols: cols, ranges: []valRange{gap}, clustered: x.clustered(table, sr)})
 	return true, nil
 }
 
@@ -1072,10 +1137,24 @@ func rangeEnd(rg valRange, cols []string, rows []Row) Row {
 	return next
 }
 
+// coveredBySecondary reports a locking read by p that a secondary index
+// holds every column of. With no index to search by, MySQL scans such an
+// index in place of the clustered one.
+func (x *sqlExec) coveredBySecondary(p *accessPath) bool {
+	return x.lockingRead != nil && slices.ContainsFunc(x.tx.db.defs[p.table].indexOrder(true), func(ix secIndex) bool {
+		return ix.key != nil && x.covers(x.lockingRead, p.table, p.alias, ix.key)
+	})
+}
+
 // addGap gives tx the gap lock g.
 func (tx *Tx) addGap(g *gapLock) {
-	tx.db.effects++
 	tx.db.gaps = append(tx.db.gaps, g)
+	tx.gapChanged(g)
+}
+
+// gapChanged records that the gap lock g covers other keys than it did.
+func (tx *Tx) gapChanged(g *gapLock) {
+	tx.db.effects++
 	tx.depGap(g.table)
 }
 
@@ -1177,7 +1256,7 @@ func (x *sqlExec) indexRows(table string, sr indexSearch) []Row {
 // Read Committed.
 func (x *sqlExec) lockRange(table, alias string, where sqlir.Expr, mode lockMode, policy *sqlir.LockClause) error {
 	x.tx.noteTableLock(table, mode)
-	p := x.accessPath(table, alias, where, nil)
+	p := x.accessPath(table, alias, where, nil, nil)
 	p.gaps = true
 	return x.newScan(p, mode, policy).run()
 }

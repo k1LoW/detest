@@ -245,7 +245,7 @@ func (tx *Tx) rollEntries(from int) {
 	}
 	if tx.iso == RepeatableRead || tx.iso == Serializable {
 		for _, e := range tx.entries[from:] {
-			tx.gapAround(e.table, tx.indexKey(e.table, e.index), e.row, true)
+			tx.gapAround(e.table, e.index, e.row, true)
 			tx.noteLockStruct(e.table, e.index.name, lockUpdate, "record")
 			tx.noteLockStruct(e.table, e.index.name, lockUpdate, "gap")
 		}
@@ -298,16 +298,17 @@ func (tx *Tx) inheritGap(table string, row Row, reached int) {
 	}
 	indexes := append([]secIndex{{name: "PRIMARY", key: def.pk}}, order[:reached]...)
 	for _, ix := range indexes {
-		tx.gapAround(table, tx.indexKey(table, ix), row, true)
+		tx.gapAround(table, ix, row, true)
 		tx.noteLockStruct(table, ix.name, lockUpdate, "record")
 		tx.noteLockStruct(table, ix.name, lockUpdate, "gap")
 	}
 }
 
-// gapAround gives tx a gap lock on the index of table ordered by key: the
-// gap before row's entry, or with through, the one it falls in among the
-// other entries, which row is not one of.
-func (tx *Tx) gapAround(table string, key func(Row) ixKey, row Row, through bool) {
+// gapAround gives tx a gap lock on the index ix of table. It covers the gap
+// before row's entry, or with through, the one it falls in among the other
+// entries, which row is not one of.
+func (tx *Tx) gapAround(table string, ix secIndex, row Row, through bool) {
+	key := tx.indexKey(table, ix)
 	k := key(row)
 	var lo, hi ixKey
 	for _, r := range tx.lockingRows(table) {
@@ -323,7 +324,7 @@ func (tx *Tx) gapAround(table string, key func(Row) ixKey, row Row, through bool
 		hi = k
 	}
 	gap := valRange{lo: lo, hasLo: lo != nil, loOpen: true, hi: hi, hasHi: hi != nil, hiOpen: true}
-	tx.addGap(&gapLock{tx: tx, table: table, key: key, ranges: []valRange{gap}})
+	tx.addGap(&gapLock{tx: tx, table: table, key: key, ranges: []valRange{gap}, clustered: ix.name == "PRIMARY"})
 }
 
 // autoIncrement fills row's AUTO_INCREMENT column as MySQL does: NULL, 0 or
