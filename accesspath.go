@@ -1,6 +1,10 @@
 package detest
 
-import "github.com/k1LoW/detest/internal/sqlir"
+import (
+	"slices"
+
+	"github.com/k1LoW/detest/internal/sqlir"
+)
 
 // accessPath is how one search of an InnoDB table reads it. It names the
 // index the search goes by, the ranges of that index it reads and where a
@@ -40,23 +44,35 @@ type accessPath struct {
 	// or the whole primary key when no index serves the WHERE.
 	scan indexSearch
 	// gaps is set for a search that takes gap locks, at Repeatable Read and
-	// Serializable. Without them, secondary is set for one that takes the
-	// record locks of a secondary index it reads through.
+	// Serializable, and for a foreign key check at any level. Without them,
+	// secondary is set for one that takes the record locks of a secondary
+	// index it reads through.
 	gaps, secondary bool
-	// visit is called with each row the search matches, as it locks it, by
-	// an UPDATE or a DELETE that writes its rows one by one. It belongs to
-	// the path, not to the statement, as a search the write sets off while
-	// it runs, such as a foreign key check of the same table, reads rows
-	// that are not the write's to take.
+	// backward is set when a key of the ORDER BY is DESC. MySQL may then
+	// read the index from its end, with no LIMIT as well, where detest reads
+	// it forward.
+	backward bool
+	// joined is set for a write that joins other tables. MySQL's optimizer
+	// picks the table it reads first, and reads this one by lookups of the
+	// join's key when that is another, in an order detest does not know.
+	joined bool
+	// visit is called with each row the scan takes, as it locks it, by an
+	// UPDATE or a DELETE that writes its rows one by one. A scan that does
+	// not ask the WHERE takes every row it reads, so the write asks it of
+	// each. visit belongs to the path, not to the statement, as a search the
+	// write sets off while it runs, such as a foreign key check of the same
+	// table, reads rows that are not the write's to take.
 	visit func(Row) error
 }
 
 // accessPath decides the path of a search of table by where, which calls
-// the table alias, stopping where stop says. It reads x.lockingRead and
-// x.searchOuter as they are, so the path of a locking read or of a joined
-// table's search is decided while those are set.
-func (x *sqlExec) accessPath(table, alias string, where sqlir.Expr, stop *scanStop) *accessPath {
+// the table alias, for a statement that orders its rows by order and stops
+// where stop says. It reads x.lockingRead and x.searchOuter as they are, so
+// the path of a locking read or of a joined table's search is decided while
+// those are set.
+func (x *sqlExec) accessPath(table, alias string, where sqlir.Expr, order []sqlir.OrderKey, stop *scanStop) *accessPath {
 	p := &accessPath{table: table, alias: alias, where: where, stop: stop}
+	p.backward = slices.ContainsFunc(order, func(k sqlir.OrderKey) bool { return k.Desc })
 	p.search = x.searchRange(table, alias, where)
 	p.scan = p.search
 	if def := x.tx.db.defs[table]; len(p.search.cols) == 0 && def != nil && len(def.pk) > 0 {

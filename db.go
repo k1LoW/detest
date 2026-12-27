@@ -2262,6 +2262,11 @@ type Tx struct {
 	// InnoDB weighs a deadlock victim by.
 	undo        int
 	lockStructs map[lockStruct]bool
+	// entering is set while an insert waits at a gap of a secondary index,
+	// where InnoDB has put the row into the clustered index and written its
+	// undo record. detest waits for every gap first, and counts the record
+	// in undo as it writes the row.
+	entering bool
 	// waits counts the lock waits, each a lock struct of its own.
 	waits int
 	// explicit is the unique index entries the transaction locked

@@ -2309,7 +2309,7 @@ func (x *sqlExec) execInsert(ins *sqlir.InsertStmt) (*sqlResult, error) {
 		}
 		// Last before the write, as the duplicate checks above may wait
 		// while another transaction takes a gap lock the row falls into.
-		if err := x.tx.insertIntention(table, row); err != nil {
+		if err := x.tx.moveIntention(table, row, nil); err != nil {
 			return nil, err
 		}
 		delete(x.tx.deleted, lk)
@@ -2689,7 +2689,8 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 	}
 	var path *accessPath
 	if x.tx.db.kind.InnoDB() {
-		path = x.accessPath(table, alias, up.Where, stop)
+		path = x.accessPath(table, alias, up.Where, up.OrderBy, stop)
+		path.joined = len(up.From) > 0
 	}
 	if x.rowByRow(path, len(up.From) == 0 && len(up.OrderBy) == 0, changed) {
 		n, err := x.count(up.Limit, "LIMIT", nil)
@@ -2819,7 +2820,8 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 	}
 	var path *accessPath
 	if x.tx.db.kind.InnoDB() {
-		path = x.accessPath(table, alias, del.Where, stop)
+		path = x.accessPath(table, alias, del.Where, del.OrderBy, stop)
+		path.joined = len(del.Using) > 0
 	}
 	if x.rowByRow(path, len(del.Using) == 0 && len(del.OrderBy) == 0, nil) {
 		n, err := x.count(del.Limit, "LIMIT", nil)

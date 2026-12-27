@@ -1372,6 +1372,71 @@ func TestMySQLLockWaitTimeoutCode(t *testing.T) {
 	})
 }
 
+// A scan whose wait for a row times out keeps its transaction and gives up
+// the gap before that row, so an insert waiting there goes on.
+func TestInnoDBTimedOutScanFreesItsGap(t *testing.T) {
+	Explore(t, func(t *testing.T, s *Sim) {
+		db, _ := s.DB("app", mysqlBin())
+		mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+		var inserted chan struct{}
+		timedOut := false
+		s.Seed(func() {
+			mustExec(t, db, "INSERT INTO t VALUES (2, 0), (6, 0)")
+			inserted, timedOut = make(chan struct{}), false
+		})
+		// The scan can wait for the first transaction and time out on the
+		// second, after the insert has begun to wait for the scan.
+		s.Manual("holder", 1, func(p *Proc) error {
+			for range 2 {
+				tx, err := db.BeginTx(p.Context(), nil)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.Exec("UPDATE t SET v = v + 1 WHERE id = 6"); err != nil {
+					return errors.Join(err, tx.Rollback())
+				}
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		s.Manual("scanner", 1, func(p *Proc) error {
+			conn, err := db.Conn(p.Context())
+			if err != nil {
+				return err
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := conn.ExecContext(p.Context(), "SET SESSION innodb_lock_wait_timeout = 1"); err != nil {
+				return err
+			}
+			tx, err := conn.BeginTx(p.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			_, err = tx.Exec("UPDATE t SET v = 2 WHERE id >= 2 AND id < 9")
+			if errors.Is(err, ErrLockNotAvailable) {
+				timedOut = true
+				<-inserted
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
+		s.Manual("inserter", 1, func(p *Proc) error {
+			if _, err := db.ExecContext(p.Context(), "INSERT INTO t VALUES (5, 0)"); err != nil {
+				return err
+			}
+			close(inserted)
+			return nil
+		})
+		s.Sometimes("the scan times out", func(*State) bool { return timedOut })
+	}, MaxPreemptions(2))
+}
+
 // Equal bounds keep the open one, so the row on it is not locked.
 func TestMySQLEqualBoundsKeepTheOpenOne(t *testing.T) {
 	Explore(t, func(t *testing.T, s *Sim) {

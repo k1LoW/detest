@@ -237,7 +237,7 @@ func (x *sqlExec) claimUnique(table string, u *sqlir.UniqueDef, row Row, self st
 			if def := x.tx.db.defs[table]; dup != nil && def != nil {
 				order := def.indexOrder(true)
 				if i := slices.IndexFunc(order, func(ix secIndex) bool { return ix.unique == u }); i >= 0 {
-					x.tx.gapAround(table, x.tx.indexKey(table, order[i]), dup, false)
+					x.tx.gapAround(table, order[i], dup, false)
 				}
 			}
 			return dup, err
@@ -256,7 +256,7 @@ func (x *sqlExec) claimUnique(table string, u *sqlir.UniqueDef, row Row, self st
 		if def := x.tx.db.defs[table]; def != nil {
 			order := def.indexOrder(true)
 			if i := slices.IndexFunc(order, func(ix secIndex) bool { return ix.unique == u }); i >= 0 {
-				x.tx.gapAround(table, x.tx.indexKey(table, order[i]), dup, false)
+				x.tx.gapAround(table, order[i], dup, false)
 			}
 		}
 	}

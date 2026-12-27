@@ -1404,7 +1404,7 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath,
 	if !slices.Contains(plan.targets, alias) {
 		return nil, nil // FOR UPDATE OF names other tables
 	}
-	p := x.accessPath(table, alias, sel.Where, nil)
+	p := x.accessPath(table, alias, sel.Where, sel.OrderBy, nil)
 	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(p.scan.ranges) > 1) {
 		// MySQL may follow an index in the order the alias names, or in
 		// none for an alias of a constant, and stop at the LIMIT, where
@@ -1492,7 +1492,7 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 	if sel.Limit != nil || sel.Offset != nil {
 		return x.unsupported("a locking read joining tables with LIMIT or OFFSET, which stop MySQL's nested loop partway")
 	}
-	p := x.accessPath(table, alias, sel.Where, nil)
+	p := x.accessPath(table, alias, sel.Where, sel.OrderBy, nil)
 	sr := p.search
 	if !sr.unique || len(sr.ranges) != 1 {
 		return x.unsupported("a locking read joining tables whose first table is not looked up by one value of a unique key, so MySQL's optimizer chooses which table it reads first")
@@ -1553,7 +1553,7 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 		}
 		for _, r := range rows {
 			x.searchOuter = &searchOuter{table: jtable, alias: jalias, env: newJrow(alias, r).env(nil)}
-			if err := x.checkPath(x.accessPath(jtable, jalias, where, nil)); err != nil {
+			if err := x.checkPath(x.accessPath(jtable, jalias, where, sel.OrderBy, nil)); err != nil {
 				return err
 			}
 		}
@@ -1573,7 +1573,7 @@ func (x *sqlExec) joinLocks(sel *sqlir.SelectStmt, plan lockPlan, table, alias s
 	}
 	for _, r := range rows {
 		x.searchOuter = &searchOuter{table: jtable, alias: jalias, env: newJrow(alias, r).env(nil)}
-		jp := x.accessPath(jtable, jalias, where, nil)
+		jp := x.accessPath(jtable, jalias, where, sel.OrderBy, nil)
 		clear := x.pushDown(sel, jp)
 		err := x.lockPath(jp, mode, sel.Lock)
 		clear()

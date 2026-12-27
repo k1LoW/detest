@@ -417,8 +417,9 @@ func innodbVictim(members []*Tx) *Tx {
 // noteWait); a row locked otherwise, by a write or a foreign key or duplicate check,
 // holds a record lock on the primary key. detest has no pages, so an index's
 // records count as one page, and a row the transaction inserted holds an
-// implicit lock, no struct.
-func innodbWeight(t *Tx) int { return t.undo + len(t.heldStructs()) }
+// implicit lock, no struct. The undo record of an insert that waits at a
+// secondary index's gap counts through entering, before undo holds it.
+func innodbWeight(t *Tx) int { return t.undo + boolInt(t.entering) + len(t.heldStructs()) }
 
 // heldStructs is the set of lock structs innodbWeight counts: those its
 // locks and waits were recorded in, and IX on each table it wrote, which an
