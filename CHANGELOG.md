@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.16.0](https://github.com/k1LoW/detest/compare/v0.15.0...v0.16.0) - 2026-12-28
+
+### New Features 🎉
+- fix: stop a Read Committed scan of a secondary index at its LIMIT by @k1LoW in https://github.com/k1LoW/detest/pull/331
+### Fix bug 🐛
+- fix: refuse a write whose subquery holds a locking read of its own table by @k1LoW in https://github.com/k1LoW/detest/pull/337
+- fix: hold the gap behind an InnoDB scan while it waits for a record by @k1LoW in https://github.com/k1LoW/detest/pull/339
+- fix: read an InnoDB index from its end where MySQL does by @k1LoW in https://github.com/k1LoW/detest/pull/343
+### Other Changes
+- refactor: decide the path an InnoDB search reads a table by once by @k1LoW in https://github.com/k1LoW/detest/pull/326
+- refactor: hand a row-by-row write its rows through the path it searches by by @k1LoW in https://github.com/k1LoW/detest/pull/338
+
 ## [v0.15.0](https://github.com/k1LoW/detest/compare/v0.14.0...v0.15.0) - 2026-12-25
 
 ### New Features 🎉
