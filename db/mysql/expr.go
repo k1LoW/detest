@@ -44,7 +44,12 @@ func (c *conv) expr(n ast.ExprNode) (sqlir.Expr, error) {
 			// with floats, where one with a point only is a DECIMAL.
 			return &sqlir.FuncCall{Name: "mysql_double", Args: []sqlir.Expr{&sqlir.Const{Value: value(e.GetValue())}}}, nil
 		}
-		return &sqlir.Const{Value: value(e.GetValue())}, nil
+		k := &sqlir.Const{Value: value(e.GetValue())}
+		switch e.GetValue().(type) {
+		case test_driver.BinaryLiteral, test_driver.HexLiteral, test_driver.BitLiteral:
+			k.Binary = true
+		}
+		return k, nil
 	case *ast.ParenthesesExpr:
 		return c.expr(e.Expr)
 	case *ast.ColumnNameExpr:

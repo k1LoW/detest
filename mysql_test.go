@@ -899,6 +899,46 @@ func TestMySQLLockingAggregateWaitPolicy(t *testing.T) {
 	}
 }
 
+// A descending locking read at Read Committed locks the row below its range,
+// but not while a row is being inserted into the range, where MySQL waits
+// short of it. detest does not wait there, so difftest cannot hold the case.
+func TestMySQLDescendingReadStopsAtInsertedRow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		insert bool
+		want   error
+	}{
+		{"no insert", false, ErrLockNotAvailable},
+		{"insert in the range", true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSim(t)
+			db, _ := s.DB("app", mysqlBin())
+			mustExec(t, db, "CREATE TABLE t (id INT PRIMARY KEY)")
+			mustExec(t, db, "INSERT INTO t VALUES (2), (4), (6), (8)")
+			begin := func() *sql.Tx {
+				tx, err := db.BeginTx(t.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return tx
+			}
+			writer, reader := begin(), begin()
+			if tc.insert {
+				if _, err := writer.Exec("INSERT INTO t VALUES (7)"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := reader.Exec("SELECT id FROM t WHERE id BETWEEN 3 AND 9 ORDER BY id DESC FOR UPDATE"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Exec("SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT"); !errors.Is(err, tc.want) {
+				t.Errorf("lock of the row below the range: %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 // MySQL's UPDATE assigns left to right, Postgres's against the old row.
 func TestUpdateAssignmentOrder(t *testing.T) {
 	for _, tc := range []struct {

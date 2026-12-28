@@ -37,6 +37,7 @@ func (x *sqlExec) evalSelect(sel *sqlir.SelectStmt, outer *env) ([]string, []Row
 		defer func(c bool) { x.consistent = c }(x.consistent)
 		x.consistent = sel.Lock == nil && x.tx.consistent()
 	}
+	nested := x.blocks > 0 || !x.inSelect
 	x.blocks++
 	if len(sel.With) > 0 {
 		// The CTEs a query block declares shadow outer ones of the same
@@ -102,6 +103,7 @@ func (x *sqlExec) evalSelect(sel *sqlir.SelectStmt, outer *env) ([]string, []Row
 	case sel.Values != nil:
 		return x.evalValues(sel, outer)
 	case sel.Lock != nil:
+		locking.nested = nested
 		return x.evalLocking(sel, locking, outer)
 	case x.tx.db.kind.InnoDB() && x.tx.iso == Serializable && x.tx.block:
 		// InnoDB's Serializable turns every plain read of a transaction
@@ -112,6 +114,7 @@ func (x *sqlExec) evalSelect(sel *sqlir.SelectStmt, outer *env) ([]string, []Row
 		if err != nil {
 			return nil, nil, err
 		}
+		plan.nested = nested
 		return x.evalLocking(&locked, plan, outer)
 	}
 	rows, err := x.scan(sel, outer)
@@ -1248,7 +1251,7 @@ func (x *sqlExec) evalSetOp(sel *sqlir.SelectStmt, outer *env) ([]string, []Row,
 // skips are locked as well. On InnoDB the first table's search takes its
 // next-key locks first, and an aggregate is computed over the rows locked.
 func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) ([]string, []Row, error) {
-	var path *accessPath // the search a LIMIT stopped, whose order the rows follow
+	var path *accessPath // the search whose order the rows follow, if any
 	var err error
 	if x.tx.db.kind.InnoDB() {
 		// A locking read reads the latest rows, also as a subquery of a
@@ -1284,13 +1287,14 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 	if rows, err = x.where(sel, rows, outer); err != nil {
 		return nil, nil, err
 	}
+	rows = path.scanned(rows)
 	if err := x.inScanOrder(path, rows); err != nil {
 		return nil, nil, err
 	}
 	if isAggregate(sel) || sel.Distinct || len(sel.DistinctOn) > 0 || len(windowsOf(sel)) > 0 {
 		// planLocking lets these through on InnoDB only, which locks the
 		// rows the query reads and computes the rest over them.
-		locked, err := x.lockRows(sel, plan, rows, 0, -1, outer)
+		locked, err := x.lockRows(sel, plan, path, rows, 0, -1, outer)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1303,9 +1307,14 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 	if err != nil {
 		return nil, nil, err
 	}
-	locked, err := x.lockRows(sel, plan, rows, offset, limit, outer)
+	locked, err := x.lockRows(sel, plan, path, rows, offset, limit, outer)
 	if err != nil {
 		return nil, nil, err
+	}
+	if limit < 0 || len(locked) < limit {
+		if err := x.lockBelow(path, lockModeOf(sel.Lock), sel.Lock, nil); err != nil {
+			return nil, nil, err
+		}
 	}
 	return x.project(sel, locked, outer)
 }
@@ -1313,7 +1322,7 @@ func (x *sqlExec) evalLocking(sel *sqlir.SelectStmt, plan lockPlan, outer *env) 
 // lockRows locks the rows a locking read found, in order, with the locking
 // clause's wait policy, and returns those it locked as they are now, past
 // offset and up to limit (-1 for none).
-func (x *sqlExec) lockRows(sel *sqlir.SelectStmt, plan lockPlan, rows []jrow, offset, limit int, outer *env) ([]jrow, error) {
+func (x *sqlExec) lockRows(sel *sqlir.SelectStmt, plan lockPlan, path *accessPath, rows []jrow, offset, limit int, outer *env) ([]jrow, error) {
 	from, targets := plan.from, plan.targets
 	mode := lockModeOf(sel.Lock)
 	var locked []jrow
@@ -1330,6 +1339,9 @@ rows:
 			at, cur, ok, err := x.tx.lockLatest(table, r.by[a].Key(), func(lk lockKey) error {
 				if x.skipped[lk] && sel.Lock.SkipLocked {
 					return errSkipLocked
+				}
+				if path != nil && path.indexOnly && a == path.alias {
+					return nil // its index entry is locked
 				}
 				if (sel.Lock.SkipLocked || sel.Lock.NoWait) && x.tx.heldByOther(lk, mode) {
 					if sel.Lock.SkipLocked {
@@ -1396,7 +1408,7 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath,
 	alias := cmp.Or(f.Alias, relname(f.Name))
 	table := x.tx.db.resolve(f.Name)
 	mode := lockModeOf(sel.Lock)
-	x.lockingRead = sel
+	x.lockingRead, x.lockingNested = sel, plan.nested
 	defer func() { x.lockingRead = nil }()
 	if len(sel.Joins) > 0 && x.tx.db.kind.InnoDB() {
 		return nil, x.joinLocks(sel, plan, table, alias, mode)
@@ -1404,7 +1416,14 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath,
 	if !slices.Contains(plan.targets, alias) {
 		return nil, nil // FOR UPDATE OF names other tables
 	}
-	p := x.accessPath(table, alias, sel.Where, sel.OrderBy, nil)
+	var stop *scanStop
+	if len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 && !ordersByAlias(sel) {
+		var err error
+		if stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
+			return nil, err
+		}
+	}
+	p := x.accessPath(table, alias, sel.Where, sel.OrderBy, stop)
 	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(p.scan.ranges) > 1) {
 		// MySQL may follow an index in the order the alias names, or in
 		// none for an alias of a constant, and stop at the LIMIT, where
@@ -1417,14 +1436,8 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath,
 		// rows, where detest locks the whole search.
 		return nil, x.unsupported("a locking read with LIMIT and DISTINCT, GROUP BY or a window function")
 	}
-	if len(sel.Joins) == 0 && len(sel.GroupBy) == 0 && !isAggregate(sel) && !sel.Distinct && len(windowsOf(sel)) == 0 && !ordersByAlias(sel) {
-		var err error
-		if p.stop, err = x.stopAt(sel.OrderBy, sel.Limit, sel.Offset); err != nil {
-			return nil, err
-		}
-	}
 	defer x.pushDown(sel, p)()
-	if err := x.lockPath(p, mode, sel.Lock); err != nil || p.stop == nil {
+	if err := x.lockPath(p, mode, sel.Lock); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -1448,7 +1461,8 @@ func (x *sqlExec) anyRow(table string) Row {
 
 // pushDown sets x.pushdown for a locking read's search of a table by p,
 // when it goes through a secondary index that does not hold every column
-// the read uses of table, and returns the function that clears it.
+// the read uses of table, and returns the function that clears it. It sets
+// p.indexOnly when the index does hold them.
 func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, p *accessPath) func() {
 	sr := p.search
 	def := x.tx.db.defs[p.table]
@@ -1456,6 +1470,7 @@ func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, p *accessPath) func() {
 		return func() {}
 	}
 	x.pushdown = !x.covers(sel, p.table, p.alias, sr.cols)
+	p.indexOnly = p.dir == readBackward && !p.unsure && lockModeOf(sel.Lock) == lockShare && !x.pushdown
 	return func() { x.pushdown = false }
 }
 
@@ -1596,6 +1611,7 @@ func (x *sqlExec) isCTE(name string) bool {
 type lockPlan struct {
 	from    fromItems
 	targets []string
+	nested  bool // a query inside another statement or query
 }
 
 // planLocking checks a locking read and works out the FROM items it locks,

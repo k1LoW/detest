@@ -164,6 +164,8 @@ type sqlExec struct {
 	// lockingRead is the SELECT whose locking search is being taken, nil
 	// for an UPDATE's or a DELETE's, which read the whole row.
 	lockingRead *sqlir.SelectStmt
+	// lockingNested is lockPlan.nested of lockingRead.
+	lockingNested bool
 	// skipped is the rows a locking search's SKIP LOCKED passed over, on an
 	// index record another transaction holds, which the rows the statement
 	// then locks leave out too.
@@ -173,12 +175,14 @@ type sqlExec struct {
 // rowByRow reports whether InnoDB writes the rows of an UPDATE or a DELETE
 // that reads its table by p one by one as its search locks them, so that a
 // row's change, its checks and its error come before the search goes on to
-// the next. MySQL reads all the rows first when it sorts them, and when the
-// update changes a column of the index it searches by or of the primary key,
-// which it then holds apart; detest locks and writes them so otherwise too,
-// and here also for a write joining other tables, which it keeps whole.
-func (x *sqlExec) rowByRow(p *accessPath, simple bool, set []string) bool {
-	if !x.tx.db.kind.InnoDB() || !simple {
+// the next. MySQL reads all the rows first when it sorts them, when an UPDATE
+// has an ORDER BY it does not drop, and when the update changes a column of
+// the index it searches by or of the primary key, which it then holds apart;
+// detest locks and writes them so otherwise too, and here also for a write
+// joining other tables, which it keeps whole. set is the columns an UPDATE
+// changes, nil for a DELETE.
+func (x *sqlExec) rowByRow(p *accessPath, set []string) bool {
+	if !x.tx.db.kind.InnoDB() || p.joined || !p.unsorted && (set != nil || p.dir == readForward || p.unsure) {
 		return false
 	}
 	def := x.tx.db.defs[p.table]
@@ -2598,7 +2602,8 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 	// old row.
 	sequential := x.tx.db.kind.InnoDB() && len(up.From) == 0
 	done := map[string]bool{}
-	var matched int64 // LIMIT counts the rows matched, changed or not
+	moved := map[string]bool{} // the keys of the rows given another
+	var matched int64          // LIMIT counts the rows matched, changed or not
 	// apply updates the row of c if it still matches, once it is locked.
 	apply := func(c jrow) error {
 		key := c.base.Key()
@@ -2667,6 +2672,9 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 		if err != nil {
 			return err
 		}
+		if lk.key != key {
+			moved[lk.key] = true
+		}
 		// Last before the write, as the checks above may wait while another
 		// transaction takes a gap lock the new value falls into.
 		if err := x.tx.moveIntention(table, updated, cur); err != nil {
@@ -2692,7 +2700,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 		path = x.accessPath(table, alias, up.Where, up.OrderBy, stop)
 		path.joined = len(up.From) > 0
 	}
-	if x.rowByRow(path, len(up.From) == 0 && len(up.OrderBy) == 0, changed) {
+	if x.rowByRow(path, changed) {
 		n, err := x.count(up.Limit, "LIMIT", nil)
 		if err != nil {
 			return nil, err
@@ -2711,6 +2719,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	cands = path.scanned(cands)
 	if err := x.inScanOrder(path, cands); err != nil {
 		return nil, err
 	}
@@ -2726,6 +2735,11 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 			break
 		}
 		if err := apply(c); err != nil {
+			return nil, err
+		}
+	}
+	if limit < 0 || matched < int64(limit) {
+		if err := x.lockBelow(path, lockUpdate, nil, moved); err != nil {
 			return nil, err
 		}
 	}
@@ -2823,7 +2837,7 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 		path = x.accessPath(table, alias, del.Where, del.OrderBy, stop)
 		path.joined = len(del.Using) > 0
 	}
-	if x.rowByRow(path, len(del.Using) == 0 && len(del.OrderBy) == 0, nil) {
+	if x.rowByRow(path, nil) {
 		n, err := x.count(del.Limit, "LIMIT", nil)
 		if err != nil {
 			return nil, err
@@ -2842,6 +2856,7 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	cands = path.scanned(cands)
 	if err := x.inScanOrder(path, cands); err != nil {
 		return nil, err
 	}
@@ -2857,6 +2872,11 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 			break
 		}
 		if err := apply(c); err != nil {
+			return nil, err
+		}
+	}
+	if limit < 0 || out.affected < int64(limit) {
+		if err := x.lockBelow(path, lockUpdate, nil, nil); err != nil {
 			return nil, err
 		}
 	}

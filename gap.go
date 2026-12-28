@@ -184,6 +184,18 @@ func (tx *Tx) clusteredGap(table string, row Row) bool {
 	})
 }
 
+// duplicate reports a row, new or given another key, whose key the primary
+// key holds already. InnoDB finds the record there and checks it, which may
+// wait for the record and asks for no gap.
+func (tx *Tx) duplicate(table string, row, old Row) bool {
+	def := tx.db.defs[table]
+	if def == nil || len(def.pk) == 0 || old != nil && old.Key() == row.Key() {
+		return false
+	}
+	_, ok := tx.view(table, row.Key())
+	return ok
+}
+
 // awaitGaps waits for the gaps insertIntention, with unwritten, and
 // moveIntention wait for.
 func (tx *Tx) awaitGaps(table string, row, old Row, unwritten bool) error {
@@ -194,7 +206,7 @@ func (tx *Tx) awaitGaps(table string, row, old Row, unwritten bool) error {
 	var cancelWait func()
 	for {
 		holders := tx.gapHolders(table, row, old)
-		if len(holders) == 0 {
+		if len(holders) == 0 || tx.duplicate(table, row, old) {
 			return nil
 		}
 		if tx.p == nil {
@@ -317,19 +329,7 @@ func (x *sqlExec) lockPath(p *accessPath, mode lockMode, policy *sqlir.LockClaus
 	if !p.gaps && !p.secondary {
 		return nil
 	}
-	s := x.newScan(p, mode, policy)
-	if p.gaps && s.desc {
-		done, err := x.lockScanRange(p, mode, policy)
-		if err != nil || done {
-			return err
-		}
-		// The LIMIT stopped nothing, so the whole range is locked, as for a
-		// search without one.
-		whole := *p
-		whole.stop = nil
-		s = x.newScan(&whole, mode, policy)
-	}
-	return s.run()
+	return x.newScan(p, mode, policy).run()
 }
 
 // checkPath refuses a locking search by p whose locks detest does not model,
@@ -450,34 +450,39 @@ func scanCompare(cols, pk []string, a, b Row) int {
 	return c
 }
 
-// inScanOrder puts the rows of a statement whose LIMIT stops the scan in the
-// order the scan reads the index in, so the rows the LIMIT takes are the
-// ones MySQL's scan reaches first and the ones the scan locked. An ORDER BY
-// the scan follows sorts them afterwards and keeps that order among the
-// rows it ties, which are then in the order of the rest of the index and
-// of the primary key, backward for a descending scan.
+// inScanOrder puts the rows of a statement whose LIMIT stops the scan, or
+// whose scan reads the index from its end, in the order the scan reads the
+// index in, so the rows the LIMIT takes are the ones MySQL's scan reaches
+// first and the ones the scan locked. An ORDER BY the scan follows sorts them
+// afterwards and keeps that order among the rows it ties, which are then in
+// the order of the rest of the index and of the primary key, both from the
+// end for a scan from there.
 func (x *sqlExec) inScanOrder(p *accessPath, rows []jrow) error {
-	if p == nil || p.stop == nil {
+	if p == nil || p.stop == nil && p.dir == readForward {
 		return nil // the scan follows the index at any isolation level, gap locks or not
 	}
 	alias, sr := p.alias, p.scan
-	if len(p.stop.order) == 0 && sr.ambiguous {
-		// Which rows LIMIT takes follows the index MySQL's optimizer picks.
-		return x.unsupported("LIMIT over a search that more than one index serves")
+	if p.stop != nil {
+		if len(p.stop.order) == 0 && sr.ambiguous {
+			// Which rows LIMIT takes follows the index MySQL's optimizer picks.
+			return x.unsupported("LIMIT over a search that more than one index serves")
+		}
+		if _, ok := x.stopOrder(p); !ok {
+			return nil
+		}
+		if len(p.stop.order) > 0 && len(sr.ranges) == 1 && x.otherOrder(p) {
+			// The entries the ORDER BY ties are in an order detest does not
+			// know. Their values sort them no nearer to it than the order they
+			// were read in, which is left.
+			return nil
+		}
 	}
-	_, desc, ok := x.stopOrder(p)
-	if !ok || sr.ambiguous || len(sr.cols) == 0 {
-		return nil
-	}
-	if len(p.stop.order) > 0 && len(sr.ranges) == 1 && x.otherOrder(p) {
-		// The entries the ORDER BY ties are in an order detest does not
-		// know. Their values sort them no nearer to it than the order they
-		// were read in, which is left.
+	if sr.ambiguous || len(sr.cols) == 0 {
 		return nil
 	}
 	pk := x.tx.db.defs[p.table].pk
 	slices.SortStableFunc(rows, func(a, b jrow) int {
-		if desc {
+		if p.dir == readBackward {
 			a, b = b, a
 		}
 		return scanCompare(sr.cols, pk, a.by[alias], b.by[alias])
@@ -495,38 +500,57 @@ type scanStop struct {
 }
 
 // stopOrder is how a scan by p that stops at its LIMIT reads the index. It
-// gives the ranges in the order the scan reads them and whether it reads
-// each from its end. ok is false when the scan does not stop there, as
-// MySQL sorts the rows the search finds before the LIMIT takes any, or reads
-// them in an order detest does not follow. A single range is read in the
-// index's order, or backward for a descending ORDER BY of the first column
-// the search does not fix. Several ranges are read as scanRanges orders
-// them, each forward. The first column not fixed is the first MySQL does not
-// take for a constant.
-func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, desc, ok bool) {
+// gives the ranges in the order the scan reads them, each in the direction
+// p.dir says. ok is false when the scan does not stop there, as MySQL sorts
+// the rows the search finds before the LIMIT takes any, or reads them in an
+// order detest does not follow.
+func (x *sqlExec) stopOrder(p *accessPath) (ranges []valRange, ok bool) {
+	if p.dir != readForward {
+		return p.readOrder(p.scan.ranges), true
+	}
+	if p.unsure {
+		return nil, false
+	}
+	return x.limitOrder(p)
+}
+
+// limitOrder is the ranges of p, the lowest first, when the ORDER BY of a
+// statement with a LIMIT asks for the order of the index in one direction or
+// the other. A single range is in the index's order also for an ORDER BY of
+// the first column MySQL does not take for a constant. Several ranges are
+// ordered as scanRanges says.
+func (x *sqlExec) limitOrder(p *accessPath) (ranges []valRange, ok bool) {
 	stop, sr := p.stop, p.scan
 	if len(sr.key) == 0 || len(sr.ranges) == 0 || len(stop.order) > 1 {
-		return nil, false, false
+		return nil, false
 	}
 	if len(stop.order) == 1 {
 		c, isColumn := stop.order[0].Expr.(*sqlir.ColumnRef)
 		if !isColumn || sr.consts >= len(sr.cols) || c.Column != sr.cols[sr.consts] || c.Table != "" && !qualifies(c.Table, p.table, p.alias) {
-			return nil, false, false
+			return nil, false
 		}
-		desc = stop.order[0].Desc
 	}
 	if len(sr.ranges) > 1 {
-		ranges, ok = x.scanRanges(p.table, p.alias, sr, stop)
-		return ranges, false, ok
+		return x.scanRanges(p.table, p.alias, sr, stop)
 	}
 	if len(stop.order) == 1 && sr.consts < sr.eq {
 		// The ORDER BY is of a column the search leaves one value of.
 		// MySQL was seen to read the index forward for some such columns
 		// and backward for others, by their type and the condition's form,
 		// so the scan is not followed and the whole range is locked.
-		return nil, false, false
+		return nil, false
 	}
-	return sr.ranges, desc, true
+	return sr.ranges, true
+}
+
+// readOrder is ranges in the order a scan by p reads them, one an IN list
+// repeats once.
+func (p *accessPath) readOrder(ranges []valRange) []valRange {
+	ranges = distinctRanges(ranges)
+	if p.dir != readForward {
+		slices.Reverse(ranges)
+	}
+	return ranges
 }
 
 // otherOrder reports a scan by p through an index that InnoDB keeps in an
@@ -551,7 +575,7 @@ func (def *tableDef) otherOrder(c string) bool {
 // passed.
 func (x *sqlExec) followed(p *accessPath) bool {
 	def, sr := x.tx.db.defs[p.table], p.scan
-	if p.backward || p.joined || semijoined(p.where) || def == nil || len(def.pk) == 0 || x.otherOrder(p) || x.truncatedSearch(p) || len(p.search.key) == 0 && x.coveredBySecondary(p) {
+	if p.unsure || p.joined || semijoined(p.where) || def == nil || len(def.pk) == 0 || x.otherOrder(p) || x.truncatedSearch(p) || len(p.search.key) == 0 && x.coveredBySecondary(p) {
 		return false
 	}
 	// Several values of the columns the search fixes are ranges read in the
@@ -984,11 +1008,10 @@ func keyOfRange(r valRange) ixKey {
 
 // scanRanges is the ranges of sr, an IN list, in the order a scan that stops
 // at a LIMIT reads them, and whether that is the order stop asks for. InnoDB
-// reads the ranges one after another in the order of their keys, the
-// reverse for a descending ORDER BY, and each of them forward. A descending
-// ORDER BY is taken only over ranges of one key each, which a forward read
-// of each meets in its order, and only by the one column the keys differ in,
-// which orders the ranges as their keys do.
+// reads the ranges one after another in the order of their keys, and
+// accessPath.readOrder turns that around for a descending ORDER BY. An ORDER
+// BY is taken only over ranges of one key each, and only by the one column
+// the keys differ in, which orders the ranges as their keys do.
 func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop) ([]valRange, bool) {
 	// InnoDB orders an ENUM or a SET by its members' positions, which the
 	// ranges, ordered by value, do not follow.
@@ -1012,99 +1035,7 @@ func (x *sqlExec) scanRanges(table, alias string, sr indexSearch, stop *scanStop
 			return nil, false
 		}
 	}
-	if stop.order[0].Desc {
-		slices.Reverse(ranges)
-	}
 	return ranges, true
-}
-
-// lockScanRange takes the locks of a scan by p that reads its one range
-// backward and stops at its LIMIT, and of the gap from the last record it
-// read to the end of the range. done is false when the range runs out
-// first, and the whole range is to be locked instead. It is not on scan yet,
-// as MySQL locks the record below a range it reads backward and not the one
-// above (#334), so its locks change when it moves there.
-func (x *sqlExec) lockScanRange(p *accessPath, mode lockMode, policy *sqlir.LockClause) (done bool, err error) {
-	tx, table, sr, rg, n := x.tx, p.table, p.scan, p.scan.ranges[0], p.stop.n
-	cols := sr.key
-	var rows []Row
-	var last Row
-	count := 0
-	// A record lock may wait, and its holder may delete the row or move its
-	// value; the scan then starts over from the rows as they are, keeping the
-	// locks it took.
-scan:
-	for {
-		rows = x.indexRows(table, sr)
-		var in []Row
-		for _, r := range rows {
-			if rg.contains(keyOf(r, cols)) {
-				in = append(in, r)
-			}
-		}
-		slices.SortStableFunc(in, func(a, b Row) int { return -scanCompare(cols, tx.db.defs[table].pk, a, b) })
-		count, last = 0, nil
-		// A row another transaction is updating is met in both its versions,
-		// which are one row to the LIMIT.
-		counted := map[string]bool{}
-		for _, r := range in {
-			lk := lockKey{table, r.Key()}
-			kind := "next-key"
-			if x.closedStart(table, sr, rg, r) {
-				kind = "record"
-			}
-			keys, structs := x.recordKeys(table, sr, r, mode, kind, true)
-			_, skipped, err := x.lockKeys(table, r, keys, structs, mode, policy)
-			if err != nil {
-				return false, err
-			}
-			if !skipped {
-				// A row tx deleted itself stays in the index for the scan to
-				// pass, matching nothing; any other row gone or moved was
-				// changed by the holder the lock waited for.
-				cur, ok := tx.view(table, r.Key())
-				if !ok && !tx.deleted[lk] || ok && !sameKey(cur, r, cols) {
-					continue scan
-				}
-				match := ok && p.where == nil
-				if ok && !match {
-					if match, err = x.evalBool(p.where, newJrow(p.alias, cur).env(nil)); err != nil {
-						return false, err
-					}
-				}
-				if match && !counted[r.Key()] {
-					counted[r.Key()] = true
-					count++
-					if p.visit != nil {
-						if err := p.visit(cur); err != nil {
-							return false, err
-						}
-					}
-				}
-			}
-			last = r
-			if count >= n {
-				break scan
-			}
-		}
-		break
-	}
-	if count < n {
-		return false, nil
-	}
-	// The gap runs from the last record the scan read to where it started.
-	gap := valRange{lo: keyOf(last, cols), hasLo: true, loOpen: true}
-	if next := rangeEnd(rg, cols, rows); next != nil {
-		gap.hi, gap.hasHi, gap.hiOpen = keyOf(next, cols), true, true
-		// The record the scan reads past its end is the searched index's,
-		// and its row's too unless the read pushes its condition down.
-		keys, structs := x.recordKeys(table, sr, next, mode, "next-key", !x.pushdown)
-		if _, _, err := x.lockKeys(table, next, keys, structs, mode, nil); err != nil {
-			return false, err
-		}
-	}
-	tx.addGap(&gapLock{tx: tx, table: table, cols: cols, ranges: []valRange{gap}, clustered: x.clustered(table, sr)})
-	return true, nil
 }
 
 // closedStart reports r as the entry a range of the clustered index starts
@@ -1135,6 +1066,22 @@ func rangeEnd(rg valRange, cols []string, rows []Row) Row {
 		}
 	}
 	return next
+}
+
+// rangeBelow is the row of the last entry below rg among rows, by the index
+// ordered by cols, nil when the range reaches the start of the index.
+func rangeBelow(rg valRange, cols []string, rows []Row) Row {
+	var below Row
+	for _, r := range rows {
+		v := keyOf(r, cols)
+		if !rg.hasLo || rg.contains(v) || greater(v, rg.lo) {
+			continue
+		}
+		if below == nil || greater(v, keyOf(below, cols)) {
+			below = r
+		}
+	}
+	return below
 }
 
 // coveredBySecondary reports a locking read by p that a secondary index
@@ -1203,6 +1150,19 @@ func (tx *Tx) lockingRows(table string) []Row {
 	rows = append(rows, pending...)
 	slices.SortStableFunc(rows, func(a, b Row) int { return strings.Compare(a.Key(), b.Key()) })
 	return rows
+}
+
+// leftEntries is the rows of table whose key in an index tx has changed, as
+// they were. Their entries stay in the index, marked deleted, until tx
+// commits, and still bound the gaps a search locks.
+func (tx *Tx) leftEntries(table string, key []string) (out []Row) {
+	for lk, r := range tx.writes {
+		if old, ok := tx.db.committed[table][lk.key]; ok && lk.table == table && !sameKey(old, r, key) {
+			out = append(out, old)
+		}
+	}
+	slices.SortFunc(out, func(a, b Row) int { return strings.Compare(a.Key(), b.Key()) })
+	return out
 }
 
 // writing is the row tx is writing under lk while its checks have not

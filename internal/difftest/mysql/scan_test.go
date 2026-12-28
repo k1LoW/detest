@@ -346,7 +346,12 @@ var (
 // waits for the row. conn 1 then runs then, such as an insert next to the
 // waiting scan.
 func behind(name, hold string, scan difftest.Step, then string) difftest.Case {
-	return difftest.Case{Name: name, Schema: gapSchema, Seed: gapSeed, Conns: 2, Steps: []difftest.Step{
+	return behindIn(gapSchema, name, hold, scan, then)
+}
+
+// behindIn is behind for a table t of another schema.
+func behindIn(schema []string, name, hold string, scan difftest.Step, then string) difftest.Case {
+	return difftest.Case{Name: name, Schema: schema, Seed: gapSeed, Conns: 2, Steps: []difftest.Step{
 		difftest.S(0, rr), difftest.S(1, rr),
 		difftest.S(1, hold), scan, difftest.S(1, then),
 		difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
@@ -496,8 +501,430 @@ func refused(name, read, insert string) difftest.Case {
 	}}
 }
 
+// passed is a case that runs stmt on conn 0 in a transaction begun by begin
+// and then has conn 1 read which rows of t it left free, and run writes, the
+// ones that go through first and at most one that waits last.
+func passed(name, begin string, stmt difftest.Step, writes ...string) difftest.Case {
+	return passedIn(gapSchema, gapSeed, name, begin, stmt, writes...)
+}
+
+// put is an insert at a in the index of gapSchema, under an id of its own.
+func put(a int) string {
+	return fmt.Sprintf(`INSERT INTO t (id, a) VALUES (%d, %d)`, 3000+a, a)
+}
+
+// passedIn is passed for a table t of another schema.
+func passedIn(schema, seed []string, name, begin string, stmt difftest.Step, writes ...string) difftest.Case {
+	steps := []difftest.Step{difftest.S(0, begin), stmt, difftest.S(1, rc),
+		difftest.Q(1, `SELECT id FROM t WHERE id IN (1, 2, 4, 6, 8, 10) ORDER BY id FOR UPDATE SKIP LOCKED`)}
+	for _, w := range writes {
+		steps = append(steps, difftest.S(1, w))
+	}
+	steps = append(steps, difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`))
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 2, Steps: steps}
+}
+
+// met is a case where conn 1 runs hold and conn 0 runs scan, which may wait
+// for conn 1. Conn 1 then commits, and conn 2 reads which rows conn 0 left
+// free.
+func met(name, begin, hold string, scan difftest.Step) difftest.Case {
+	return difftest.Case{Name: name, Schema: gapSchema, Seed: gapSeed, Conns: 3, Steps: []difftest.Step{
+		difftest.S(0, begin), difftest.S(1, begin),
+		difftest.S(1, hold), scan, difftest.S(1, `COMMIT`),
+		difftest.S(2, rc),
+		difftest.Q(2, `SELECT id FROM t WHERE id IN (1, 2, 4, 6, 8, 10) ORDER BY id FOR UPDATE SKIP LOCKED`),
+		difftest.S(2, `COMMIT`), difftest.S(0, `COMMIT`),
+		difftest.Q(0, `SELECT id, a, v FROM t WHERE id < 100 ORDER BY id`),
+	}}
+}
+
+var (
+	// pairSchema's index on (a, b) holds two values of a with free values of
+	// b between its entries.
+	pairSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, v INT NOT NULL DEFAULT 0, KEY (a, b))`}
+	pairSeed   = []string{`INSERT INTO t (id, a, b) VALUES (1, 1, 2), (2, 1, 4), (4, 3, 2), (6, 3, 4), (8, 3, 6), (10, 5, 2)`,
+		`INSERT INTO t (id, a, b) VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0)", 100+i, 1000+i) })}
+
+	uniqueSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL DEFAULT 0, UNIQUE KEY (a))`}
+
+	outerSchema = append([]string{`CREATE TABLE o (id INT PRIMARY KEY, n INT NOT NULL)`}, gapSchema...)
+	outerSeed   = append([]string{`INSERT INTO o VALUES (1, 6)`}, gapSeed...)
+)
+
+const (
+	holdTwo  = `UPDATE t SET v = 1 WHERE id = 2`
+	holdFour = `UPDATE t SET v = 1 WHERE id = 4`
+)
+
+// MySQL reads an index from its end for an ORDER BY that index gives in a
+// descending order, with a LIMIT or without. It then holds the gap above the
+// range and not the record there, and reads the record below the range to
+// find that it ended, which stays locked with the gap below it.
+var backwardCases = []difftest.Case{
+	passed("a descending locking read of an index locks the entry below its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`), put(11), put(3)),
+	passed("a descending locking read of an index leaves the gap past the entry below its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`), put(1), put(9)),
+	passed("a descending locking read of the primary key locks the row below its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 11), fmt.Sprintf(insertID, 3)),
+	passed("a descending read at serializable locks the row below its range", ser,
+		difftest.Q(0, `SELECT id, v FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC`), fmt.Sprintf(insertID, 11), fmt.Sprintf(insertID, 3)),
+	passed("a descending update locks the row below its range", rr,
+		difftest.S(0, `UPDATE t SET v = 1 WHERE id BETWEEN 5 AND 9 ORDER BY id DESC`), fmt.Sprintf(insertID, 11), fmt.Sprintf(insertID, 3)),
+	passed("a descending delete locks the entry below its range", rr,
+		difftest.S(0, `DELETE FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC`), put(11), put(3)),
+	passed("a descending locking read from the start of an index locks nothing below it", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a <= 4 ORDER BY a DESC FOR UPDATE`), put(7), put(0)),
+	passed("a descending locking read to the end of the primary key locks past its last row", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE id >= 498 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 7), `INSERT INTO t (id, a) VALUES (9000, 3000)`),
+	passed("a descending locking read of a range with no entry locks the entry below", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 11 AND 14 ORDER BY a DESC FOR UPDATE`), put(7), put(9)),
+	passed("a descending locking read that takes no row locks the row below its range", rr,
+		difftest.Q(0, `SELECT id, v FROM t WHERE id BETWEEN 5 AND 9 AND v > 100 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 11), fmt.Sprintf(insertID, 3)),
+	// The condition on a is asked of the entry below the range before its row
+	// is read, unless the index holds all the read needs.
+	passed("a descending locking read past its index leaves the row of the entry below its range", rr,
+		difftest.Q(0, `SELECT id, v FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`), put(11), put(3)),
+	passed("a descending shared read of an index that holds its columns locks no row", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR SHARE`), put(11), put(3)),
+
+	passed("a descending locking read stops at its limit", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 3 AND 9 ORDER BY a DESC LIMIT 2 FOR UPDATE`), put(3), put(5)),
+	passed("a descending locking read with a limit leaves the row above its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 3 AND 9 ORDER BY id DESC LIMIT 1 FOR UPDATE`), fmt.Sprintf(insertID, 11), fmt.Sprintf(insertID, 9)),
+	passed("a descending locking read its limit does not stop locks the entry below its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC LIMIT 5 FOR UPDATE`), put(11), put(3)),
+	passed("a descending locking read in a select list stops at its limit", rr,
+		difftest.Q(0, `SELECT (SELECT id FROM t WHERE a BETWEEN 3 AND 9 ORDER BY a DESC LIMIT 1 FOR UPDATE) AS k`), put(3), put(9)),
+	passed("a descending update stops at its limit", rr,
+		difftest.S(0, `UPDATE t SET v = 1 WHERE a BETWEEN 3 AND 9 ORDER BY a DESC LIMIT 2`), put(3), put(5)),
+	passed("a descending delete stops at its limit", rr,
+		difftest.S(0, `DELETE FROM t WHERE id BETWEEN 3 AND 9 ORDER BY id DESC LIMIT 1`), fmt.Sprintf(insertID, 5), fmt.Sprintf(insertID, 7)),
+
+	// A lookup of one value by an ORDER BY of the primary key.
+	passed("a descending locking read of one value locks the entry below it", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a = 6 ORDER BY id DESC FOR UPDATE`), put(9), put(3)),
+	passed("a descending locking read past its index of one value locks the row below it", rr,
+		difftest.Q(0, `SELECT id, v FROM t WHERE a = 6 ORDER BY id DESC FOR UPDATE`), put(9), put(7)),
+	passed("a descending locking read that finds no entry of a value locks the gap of the entry below", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a = 5 ORDER BY id DESC FOR UPDATE`), put(7), put(3)),
+	passed("a descending update that finds no entry of a value locks the entry below", rr,
+		difftest.S(0, `UPDATE t SET v = 1 WHERE a = 5 ORDER BY id DESC`), put(7), put(3)),
+
+	// Ranges of one whole key each are read from the highest, each forward,
+	// when the ORDER BY does not tell their entries apart.
+	passed("a descending locking read of an IN list locks nothing below its values", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a IN (4, 8) ORDER BY a DESC FOR UPDATE`), put(1), put(3)),
+	passed("a descending locking read of an IN list by the primary key too locks the entry below each value", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a IN (4, 8) ORDER BY a DESC, id DESC FOR UPDATE`), put(11), put(1)),
+	passedIn(pairSchema, pairSeed, "a descending locking read of an IN list on a part of its index locks the entry below each value", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a IN (3, 5) ORDER BY a DESC FOR UPDATE`), `INSERT INTO t (id, a, b) VALUES (3000, 1, 1)`, `INSERT INTO t (id, a, b) VALUES (3001, 1, 3)`),
+	passedIn(pairSchema, pairSeed, "a locking read descending by the second column of its index locks the entry below its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a = 3 AND b >= 4 ORDER BY b DESC FOR UPDATE`), `INSERT INTO t (id, a, b) VALUES (3000, 5, 3)`, `INSERT INTO t (id, a, b) VALUES (3001, 3, 1)`),
+	passedIn(uniqueSchema, gapSeed, "a descending locking read of a unique index locks the entry below its range", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`), `INSERT INTO t (id, a) VALUES (3000, 11)`, `INSERT INTO t (id, a) VALUES (3001, 3)`),
+
+	// Read Committed keeps the record below the range too, unless the read
+	// asks its condition of the index and goes to the rows for the rest.
+	passed("read committed keeps the entry below a descending locking read of an index", rc,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 7)),
+	passed("read committed keeps the row below a descending locking read of the primary key", rc,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 7)),
+	passed("read committed keeps the row below a descending locking read that takes no row", rc,
+		difftest.Q(0, `SELECT id, v FROM t WHERE id BETWEEN 5 AND 9 AND v > 100 ORDER BY id DESC FOR UPDATE`)),
+	passed("read committed releases the entry below a descending locking read past its index", rc,
+		difftest.Q(0, `SELECT id, v FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`)),
+	passed("read committed keeps the row below a descending locking read of one value", rc,
+		difftest.Q(0, `SELECT id, v FROM t WHERE a = 6 ORDER BY id DESC FOR UPDATE`)),
+	passed("read committed locks nothing for a descending locking read that finds no entry of a value", rc,
+		difftest.Q(0, `SELECT id FROM t WHERE a = 5 ORDER BY id DESC FOR UPDATE`)),
+	passed("read committed keeps the row below a descending update of the primary key", rc,
+		difftest.S(0, `UPDATE t SET v = 1 WHERE id BETWEEN 5 AND 9 ORDER BY id DESC`)),
+	passed("read committed keeps the row below a descending update of an index", rc,
+		difftest.S(0, `UPDATE t SET v = 1 WHERE a BETWEEN 5 AND 9 ORDER BY a DESC`)),
+	passed("read committed keeps the row below a descending delete", rc,
+		difftest.S(0, `DELETE FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC`)),
+	passed("read committed locks nothing below a descending locking read its limit stops", rc,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC LIMIT 2 FOR UPDATE`)),
+
+	// The record below the range may be held.
+	met("a descending locking read waits for the row below its range", rr, holdFour,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE`)),
+	met("a descending locking read of an index waits for the row below its range", rr, holdFour,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`)),
+	met("a descending locking read does not wait for the row above its range", rr, `UPDATE t SET v = 1 WHERE id = 10`,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE`)),
+	met("a descending locking read that skips the row below its range locks the next", rr, holdFour,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE SKIP LOCKED`)),
+	met("a descending NOWAIT read fails on the row below its range", rr, holdFour,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE NOWAIT`)),
+	met("a descending locking read goes past an entry below its range that its row left", rr, `UPDATE t SET a = 3000 WHERE id = 4`,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE`)),
+	met("read committed waits for the row below a descending locking read", rc, holdFour,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE`)),
+	met("read committed waits for the row below a descending delete", rc, holdFour,
+		difftest.S(0, `DELETE FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC`)),
+	// InnoDB hands an UPDATE through the primary key the committed row before
+	// it waits, and that one is out of the range.
+	met("read committed does not wait for the row below a descending update of the primary key", rc, holdFour,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE id BETWEEN 5 AND 9 ORDER BY id DESC`)),
+	met("read committed waits for the row below a descending update of an index", rc, holdFour,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a BETWEEN 5 AND 9 ORDER BY a DESC`)),
+
+	{
+		Name:   "read committed leaves a row put behind a waiting descending delete",
+		Schema: gapSchema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rc), difftest.S(1, rc),
+			difftest.S(1, holdFour),
+			difftest.S(0, `DELETE FROM t WHERE a BETWEEN 3 AND 9 ORDER BY a DESC`),
+			difftest.S(1, put(9)),
+			difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+		},
+	},
+	{
+		Name:   "read committed leaves a row put behind a waiting descending update with a limit",
+		Schema: gapSchema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rc), difftest.S(1, rc),
+			difftest.S(1, holdSix),
+			difftest.S(0, `UPDATE t SET v = v + 2 WHERE a BETWEEN 3 AND 9 ORDER BY a DESC LIMIT 2`),
+			difftest.S(1, put(9)),
+			difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+			difftest.Q(0, `SELECT id, v FROM t WHERE id < 100 OR id = 3009 ORDER BY id`),
+		},
+	},
+	{
+		Name:   "read committed leaves a row put behind a waiting descending locking read",
+		Schema: gapSchema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rc), difftest.S(1, rc),
+			difftest.S(1, holdTwo),
+			difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 3 AND 9 ORDER BY a DESC FOR UPDATE`),
+			difftest.S(1, put(7)),
+			difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+		},
+	},
+
+	// The gap is held from above the range down to the entry below the one
+	// the scan waits for.
+	behind("an insert above the row a descending locking read waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 7)),
+	behind("an insert at the top of the range a descending locking read has read is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 9)),
+	behind("an insert just below the row a descending locking read waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 5)),
+	behind("an insert above the range of a waiting descending locking read goes through", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 11)),
+	behind("an insert above the entry a descending locking read of an index waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 7)),
+	behind("an insert just below the entry a descending locking read of an index waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 5)),
+	behind("an insert behind a waiting descending read with a limit is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC LIMIT 3 FOR UPDATE`), fmt.Sprintf(insertID, 7)),
+	behind("an insert behind a waiting descending update is a deadlock", holdSix,
+		difftest.S(0, `UPDATE t SET v = 2 WHERE a BETWEEN 2 AND 9 ORDER BY a DESC`), fmt.Sprintf(insertA, 7)),
+	// The delete has written row 8 by then, which counts in the choice of the
+	// transaction that fails.
+	behind("an insert behind a waiting descending delete is a deadlock", holdSix,
+		difftest.S(0, `DELETE FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC`), fmt.Sprintf(insertID, 7)),
+	behind("an insert into a range a descending locking read has read while it waits below it is a deadlock", holdTwo,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 3 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 5)),
+	behind("an update of the greater value of an IN list a descending read waits in is a deadlock", holdFour,
+		difftest.Q(0, `SELECT id FROM t WHERE a IN (4, 8) ORDER BY a DESC FOR UPDATE`), `UPDATE t SET v = 1 WHERE id = 8`),
+	behind("a descending locking read of an IN list waits before it locks the lesser values", `UPDATE t SET v = 1 WHERE id = 8`,
+		difftest.Q(0, `SELECT id FROM t WHERE a IN (4, 8) ORDER BY a DESC FOR UPDATE`), holdFour),
+
+	{
+		// The transaction's own old entry (4, 4) stays in the index until it
+		// commits, so the gap below the range ends there.
+		Name:   "a descending locking read stops its gap at an entry the transaction moved",
+		Schema: gapSchema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr),
+			difftest.S(0, `UPDATE t SET a = 5 WHERE id = 4`),
+			difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 6 AND 8 ORDER BY a DESC FOR UPDATE`),
+			difftest.S(1, rr),
+			difftest.S(1, fmt.Sprintf(insertA, 3)),
+			difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`),
+		},
+	},
+
+	// detest does not follow the direction MySQL reads these in, and takes the
+	// gap once it has read the whole range. An insert ahead of MySQL's scan
+	// goes through.
+	behind("an insert above a waiting DISTINCT read in a descending order goes through", holdSix,
+		difftest.Q(0, `SELECT DISTINCT a FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 7)),
+	behind("an insert below a waiting GROUP BY read in a descending order goes through", holdSix,
+		difftest.Q(0, `SELECT a, COUNT(*) FROM t WHERE a BETWEEN 2 AND 9 GROUP BY a ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 3)),
+	{
+		Name:   "an insert below a waiting descending update searching by a subquery's rows goes through",
+		Schema: append([]string{`CREATE TABLE o (id INT PRIMARY KEY)`}, gapSchema...),
+		Seed:   append([]string{`INSERT INTO o VALUES (2), (4), (6), (8)`}, gapSeed...),
+		Conns:  2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr), difftest.S(1, rr),
+			difftest.S(1, holdSix),
+			difftest.S(0, `UPDATE t SET v = 2 WHERE id BETWEEN 2 AND 9 AND id IN (SELECT id FROM o) ORDER BY id DESC`),
+			difftest.S(1, fmt.Sprintf(insertID, 3)),
+			difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+		},
+	},
+}
+
+// An insert of a key the primary key holds finds the record and fails on it
+// without asking for the gap around it. A value an index holds is put beside
+// it, into the gap, and one of a unique index waits for the record.
+var duplicateCases = []difftest.Case{
+	behind("an insert of a row the transaction put where a locking read waits is a duplicate", fmt.Sprintf(insertID, 5),
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id FOR UPDATE`), fmt.Sprintf(insertID, 5)),
+	behind("an insert of a row a descending locking read waits for is a duplicate", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 ORDER BY id DESC FOR UPDATE`), fmt.Sprintf(insertID, 6)),
+	{
+		Name:   "an insert of a row a shared locking read holds is a duplicate",
+		Schema: gapSchema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rr), difftest.S(1, rr),
+			difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 2 AND 9 FOR SHARE`),
+			difftest.S(1, fmt.Sprintf(insertID, 4)),
+			difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`),
+		},
+	},
+	behindIn(uniqueSchema, "an insert of a unique value a descending locking read waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 6)),
+	behind("an insert of a value a descending locking read of an index waits for is a deadlock", holdSix,
+		difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 2 AND 9 ORDER BY a DESC FOR UPDATE`), fmt.Sprintf(insertA, 6)),
+}
+
+// victim is a case where write takes a part of the rows at a = 10 before it
+// waits for one conn 1 holds, and conn 1 then inserts into the gap behind it.
+// InnoDB rolls the lighter transaction back. MySQL changes the rows as it
+// scans them when it drops the ORDER BY, which makes conn 0 the heavier.
+func victim(name, write string) difftest.Case {
+	return difftest.Case{Name: name, Schema: fixedSchema, Seed: fixedSeed, Conns: 2, Steps: []difftest.Step{
+		difftest.S(0, rr), difftest.S(1, rr),
+		difftest.S(1, `UPDATE t SET v = 0 WHERE id = 1`), difftest.S(0, write),
+		difftest.S(1, `INSERT INTO t VALUES (3000, 10, 0, 0)`),
+		difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+		difftest.Q(0, `SELECT id, v FROM t WHERE a = 10 ORDER BY id`),
+	}}
+}
+
+var victimCases = []difftest.Case{
+	victim("an update ordered by the column it fixes changes the rows as it scans them", `UPDATE t SET v = 9 WHERE a = 10 ORDER BY a LIMIT 3`),
+	victim("an update ordered descending by the column it fixes changes the rows as it scans them", `UPDATE t SET v = 9 WHERE a = 10 ORDER BY a DESC LIMIT 3`),
+	victim("an update of every row ordered by the column it fixes changes them as it scans them", `UPDATE t SET v = 9 WHERE a = 10 ORDER BY a`),
+	victim("an update of every row ordered descending by the column it fixes changes them as it scans them", `UPDATE t SET v = 9 WHERE a = 10 ORDER BY a DESC`),
+	victim("a delete ordered by the column it fixes deletes the rows as it scans them", `DELETE FROM t WHERE a = 10 ORDER BY a LIMIT 3`),
+	victim("a delete ordered descending by the column it fixes deletes the rows as it scans them", `DELETE FROM t WHERE a = 10 ORDER BY a DESC LIMIT 3`),
+	victim("an update ordered by the next column reads the rows before it changes any", `UPDATE t SET v = 9 WHERE a = 10 ORDER BY b LIMIT 3`),
+}
+
+var (
+	// The index on (a, b) holds the rows of fixedSeed at a = NULL as 4, 2 and
+	// at a = 10 as 3, 6, 1, 8, which is not the order of their ids.
+	fixedSchema = []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT NOT NULL, v INT NOT NULL, KEY (a, b))`}
+	fixedSeed   = []string{`INSERT INTO t VALUES (1, 10, 2, 1), (2, NULL, 2, 2), (3, 10, 1, 3), (4, NULL, 1, 4), (6, 10, 1, 6), (8, 10, 7, 8)`,
+		`INSERT INTO t VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, 0, 0)", 100+i, 1000+i) })}
+)
+
+// MySQL drops an ORDER BY of columns the WHERE fixes to a value, DESC or not,
+// and stops a forward scan at the LIMIT as without one. It does not take a
+// column NULL fixes for such a constant. A SELECT sorts by it, and an UPDATE
+// or a DELETE reads the index from its end for it.
+func fixedCases(iso, begin string) []difftest.Case {
+	return []difftest.Case{
+		stopped(iso+" stops a read ordered descending by the column it fixes", begin, tiedSeed,
+			difftest.Q(0, `SELECT v FROM t WHERE a = 10 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 10, 9),
+		stopped(iso+" stops a read ordered descending by the column BETWEEN one value fixes", begin, tiedSeed,
+			difftest.Q(0, `SELECT v FROM t WHERE a BETWEEN 10 AND 10 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 10, 9),
+		stopped(iso+" stops an update ordered descending by the column it fixes", begin, tiedSeed,
+			difftest.S(0, `UPDATE t SET v = 0 WHERE a = 10 ORDER BY a DESC LIMIT 1`), 10, 9),
+		stopped(iso+" stops a delete ordered descending by the column it fixes", begin, tiedSeed,
+			difftest.S(0, `DELETE FROM t WHERE a = 10 ORDER BY a DESC LIMIT 1`), 10, 9),
+		stopped(iso+" reads a range forward for a descending order by another column it fixes", begin, tiedSeed,
+			difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 10 AND 12 AND v = 10 ORDER BY v DESC LIMIT 1 FOR UPDATE`), 7, 8, 10),
+		stoppedIn(fixedSchema, iso+" stops a read ordered descending by the leading column it fixes", begin, fixedSeed,
+			difftest.Q(0, `SELECT id FROM t WHERE a = 10 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 1, 6, 8, 3),
+		stoppedIn(fixedSchema, iso+" stops an update ordered descending by the leading column it fixes", begin, fixedSeed,
+			difftest.S(0, `UPDATE t SET v = 0 WHERE a = 10 ORDER BY a DESC LIMIT 1`), 1, 6, 8, 3),
+		stoppedIn(fixedSchema, iso+" reads a range past the column it fixes from its end with a limit", begin, fixedSeed,
+			difftest.Q(0, `SELECT id FROM t WHERE a = 10 AND b > 1 ORDER BY a DESC LIMIT 1 FOR UPDATE`), 6, 1, 8),
+		stoppedIn(fixedSchema, iso+" reads a range past the column it fixes forward without a limit", begin, fixedSeed,
+			difftest.Q(0, `SELECT id FROM t WHERE a = 10 AND b > 1 ORDER BY a DESC FOR UPDATE`), 6, 1),
+		stoppedIn(fixedSchema, iso+" updates a range past the column it fixes forward with a limit", begin, fixedSeed,
+			difftest.S(0, `UPDATE t SET v = 0 WHERE a = 10 AND b > 1 ORDER BY a DESC LIMIT 1`), 6, 8, 1),
+		stoppedIn(fixedSchema, iso+" sorts a read ordered descending by a column NULL fixes", begin, fixedSeed,
+			difftest.Q(0, `SELECT id FROM t WHERE a IS NULL ORDER BY a DESC, b DESC LIMIT 1 FOR UPDATE`), 4),
+		stoppedIn(fixedSchema, iso+" reads an index from its end for an update ordered descending by a column NULL fixes", begin, fixedSeed,
+			difftest.S(0, `UPDATE t SET v = 0 WHERE a IS NULL ORDER BY a DESC LIMIT 1`), 4, 2),
+		stoppedIn(fixedSchema, iso+" sorts an update of NULLs ordered descending by the next column", begin, fixedSeed,
+			difftest.S(0, `UPDATE t SET v = 0 WHERE a IS NULL ORDER BY b DESC LIMIT 1`), 4),
+		// <=> with NULL written out is as IS NULL for a column of numbers.
+		stoppedIn(fixedSchema, iso+" sorts a read ordered descending by a number <=> NULL fixes", begin, fixedSeed,
+			difftest.Q(0, `SELECT id FROM t WHERE a <=> NULL ORDER BY a DESC, b DESC LIMIT 1 FOR UPDATE`), 4),
+	}
+}
+
+// late is a case where conn 1 holds the row at b = 6 of a table t of schema,
+// whose rows have b at 2, 4, 6, 8 and 10 and part in the column p, and conn
+// 0's scan waits for it when conn 1 inserts a row at b.
+func late(name, column, index, part, scan string, b int) difftest.Case {
+	return difftest.Case{Name: name, Conns: 2,
+		Schema: []string{fmt.Sprintf(`CREATE TABLE t (id INT%s, b INT NOT NULL, p %s NOT NULL, v INT NOT NULL DEFAULT 0, %s)`, map[bool]string{true: " PRIMARY KEY"}[index != "KEY (b)"], column, index)},
+		Seed: []string{fmt.Sprintf(`INSERT INTO t (id, b, p) VALUES (2, 2, '%[1]s'), (4, 4, '%[1]s'), (6, 6, '%[1]s'), (8, 8, '%[1]s'), (10, 10, '%[1]s')`, part),
+			`INSERT INTO t (id, b, p) VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d, '%s')", 100+i, 1000+i, part) })},
+		Steps: []difftest.Step{
+			difftest.S(0, rr), difftest.S(1, rr),
+			difftest.S(1, `UPDATE t SET v = 1 WHERE b = 6`),
+			difftest.S(0, scan),
+			difftest.S(1, fmt.Sprintf(`INSERT INTO t (id, b, p) VALUES (3000, %d, '%s')`, b, part)),
+			difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+		}}
+}
+
+const lateScan = `UPDATE t SET v = 2 WHERE b BETWEEN 2 AND 9 ORDER BY b DESC`
+
+// detest does not know the direction MySQL reads these in, or the order of
+// the index, and keeps the locks of a forward read, with the gap taken once
+// the whole range is read. What holds in both directions is pinned here.
+var lateCases = []difftest.Case{
+	late("an insert below a waiting descending scan of an index with an ENUM part goes through",
+		`ENUM('queued','failed')`, "KEY (b, p)", "queued", lateScan, 3),
+	late("an insert below a waiting descending scan of an index with a SET part goes through",
+		`SET('x','a')`, "KEY (b, p)", "x", lateScan, 3),
+	late("an insert below a waiting descending scan of an index with a case-insensitive part goes through",
+		`VARCHAR(10)`, "KEY (b, p)", "x", lateScan, 3),
+	late("an insert below a waiting descending scan of an index with a prefix part goes through",
+		`VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`, "KEY (b, p(3))", "wxyz", lateScan, 3),
+	late("an insert below a waiting descending scan of a table with no primary key goes through",
+		`VARCHAR(10)`, "KEY (b)", "x", lateScan, 3),
+	passedIn(uniqueSchema, gapSeed, "a descending locking read of an IN list on a unique index locks nothing below its values", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a IN (6, 8) ORDER BY a DESC, id DESC FOR UPDATE`), put(3)),
+	passed("a descending locking read of a range of one value reads it forward", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE a >= 6 AND a <= 6 ORDER BY a DESC FOR UPDATE`), put(3), put(5)),
+	passed("read committed locks the rows of a descending locking read of an IN list on the primary key", rc,
+		difftest.Q(0, `SELECT id FROM t WHERE id IN (4, 8) ORDER BY id DESC FOR UPDATE`)),
+	stoppedIn(queueSchema, "a descending update past LIKE with no wildcard locks every row it sorts", rr, queueSeed,
+		difftest.S(0, `UPDATE t SET v = 0 WHERE worker LIKE 'w' ORDER BY run_at DESC`), 1, 7),
+	passed("a locking read with a limit in the descending order of another index locks every row it sorts", rr,
+		difftest.Q(0, `SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY a DESC LIMIT 1 FOR UPDATE`), fmt.Sprintf(insertID, 3), fmt.Sprintf(insertID, 5)),
+
+	// MySQL drops the ORDER BY of a subquery with no LIMIT and reads forward.
+	passedIn(outerSchema, outerSeed, "a descending locking read in EXISTS leaves the row below its value", rr,
+		difftest.Q(0, `SELECT id FROM o WHERE EXISTS (SELECT id FROM t WHERE a = 6 ORDER BY id DESC FOR UPDATE)`), put(3)),
+	passedIn(outerSchema, outerSeed, "a descending locking read in FROM locks the entry above its range", rr,
+		difftest.Q(0, `SELECT s.id FROM (SELECT id FROM t WHERE a BETWEEN 5 AND 9 ORDER BY a DESC FOR UPDATE) s ORDER BY s.id`), put(3), put(9)),
+	passedIn(outerSchema, outerSeed, "read committed leaves the row below a descending locking read in a CTE", rc,
+		difftest.Q(0, `WITH s AS (SELECT id FROM t WHERE id BETWEEN 5 AND 9 ORDER BY id DESC FOR UPDATE) SELECT s.id FROM s ORDER BY s.id`)),
+	passedIn(outerSchema, outerSeed, "read committed takes the row of a descending locking read that reads an outer column", rc,
+		difftest.Q(0, `SELECT o.id, (SELECT t.id FROM t WHERE t.a BETWEEN 3 AND 9 AND t.a <= o.n ORDER BY t.a DESC LIMIT 1 FOR UPDATE) AS k FROM o`)),
+	passedIn(outerSchema, outerSeed, "read committed takes the row of a joined table an index searches in a descending order", rc,
+		difftest.Q(0, `SELECT t.id FROM o JOIN t ON t.v < o.n WHERE o.id = 1 AND t.a = 4 ORDER BY t.a DESC FOR UPDATE`)),
+}
+
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases) {
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases, backwardCases, duplicateCases, victimCases, fixedCases("read committed", rc), fixedCases("repeatable read", rr), lateCases) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
