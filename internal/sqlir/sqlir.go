@@ -522,6 +522,9 @@ type Const struct {
 	// Text is a Postgres numeric literal as written, whose digits give the
 	// scale it reads back with (1.50), which Value does not keep.
 	Text string
+	// Binary marks a MySQL x'..' or b'..' literal. Value has it as written,
+	// not the bytes it stands for.
+	Binary bool
 }
 
 // BinaryExpr is a binary operator: comparison, arithmetic, AND, OR, LIKE.
