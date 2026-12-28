@@ -59,6 +59,8 @@ type colScope struct {
 	// same expression a * gives.
 	star  bool
 	plain colSet
+	// stars are the qualifiers of the select list's *, "" for a bare one.
+	stars []string
 	// outputExprs are the select list's expressions by output name, and
 	// outputList in order unless a * stands in it, which an ORDER BY of the
 	// name or the position orders by the collation of.
@@ -1206,6 +1208,9 @@ func (c *columnChecker) query(sel *sqlir.SelectStmt, outer *colScope) (colSet, e
 			sc.outputList = append(sc.outputList, t.Expr)
 		}
 		sc.star = sc.star || t.Star
+		if t.Star {
+			sc.stars = append(sc.stars, t.Table)
+		}
 		if r, ok := t.Expr.(*sqlir.ColumnRef); ok && !t.Star && targetName(t) == r.Column {
 			sc.plain[r.Column] = true
 		}
@@ -2729,11 +2734,54 @@ func (c *columnChecker) orderExpr(e sqlir.Expr, sc *colScope) error {
 		// A column of the * may give the name as well, which Postgres
 		// fails as ambiguous unless the two are the same expression.
 		return c.x.unsupported(fmt.Sprintf("output name %q, which a * may give too", r.Column))
+	case found && sc.plain[r.Column] && sc.starGivesAnother(sc.outputExprs[r.Column]):
+		return c.x.unsupported(fmt.Sprintf("output name %q, which a * gives from another table", r.Column))
 	case found:
 		c.x.noteOutput(r, sc.outputExprs[r.Column])
 		return nil
 	}
+	// A column only one * gives is the output column of the name, however
+	// many items of the input have one.
+	if from, known := sc.starItems(r.Column); known && len(from) == 1 {
+		col := &sqlir.ColumnRef{Table: from[0], Column: r.Column}
+		if err := c.exprs(col, sc); err != nil {
+			return err
+		}
+		c.x.noteOutput(r, col)
+		return nil
+	}
 	return c.exprs(e, sc)
+}
+
+// starItems are the items a * of the select list takes a column of the name
+// from, and whether the columns of each such item are known.
+func (sc *colScope) starItems(name string) (from []string, known bool) {
+	known = true
+	for _, q := range sc.stars {
+		for alias, cols := range sc.items {
+			if q != "" && alias != q {
+				continue
+			}
+			found, once := cols.has(name)
+			if cols == nil || found && !once {
+				known = false
+			} else if found && !slices.Contains(from, alias) {
+				from = append(from, alias)
+			}
+		}
+	}
+	return from, known
+}
+
+// starGivesAnother reports a * giving the name of the output column e from
+// another table than e reads, which Postgres fails as ambiguous.
+func (sc *colScope) starGivesAnother(e sqlir.Expr) bool {
+	r, ok := e.(*sqlir.ColumnRef)
+	if !ok || r.Table == "" {
+		return false
+	}
+	from, _ := sc.starItems(r.Column)
+	return slices.ContainsFunc(from, func(alias string) bool { return alias != r.Table })
 }
 
 // mayHave reports whether an item of sc or of a scope around it has, or may
