@@ -923,8 +923,108 @@ var lateCases = []difftest.Case{
 		difftest.Q(0, `SELECT t.id FROM o JOIN t ON t.v < o.n WHERE o.id = 1 AND t.a = 4 ORDER BY t.a DESC FOR UPDATE`)),
 }
 
+// read is a case that runs the locking read q alone in a transaction begun by
+// begin.
+func read(schema, seed []string, name, begin, q string) difftest.Case {
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 1, Steps: []difftest.Step{
+		difftest.S(0, begin), difftest.Q(0, q), difftest.S(0, `COMMIT`),
+	}}
+}
+
+// heldTen is a case where conn 1 holds row 10 of tieSeed while conn 0 runs q.
+func heldTen(name, begin, q string) difftest.Case {
+	return difftest.Case{Name: name, Schema: scanSchema, Seed: tieSeed, Conns: 2, Steps: []difftest.Step{
+		difftest.S(0, begin), difftest.S(1, begin),
+		difftest.S(1, `UPDATE t SET v = 50 WHERE id = 10`), difftest.Q(0, q),
+		difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+	}}
+}
+
+// heldNine is a case where conn 1 holds row 9 of tieSeed while conn 0 runs q
+// and then writes row next, which is a deadlock when q holds that row.
+func heldNine(name, begin, q string, next int) difftest.Case {
+	return difftest.Case{Name: name, Schema: scanSchema, Seed: tieSeed, Conns: 2, Steps: []difftest.Step{
+		difftest.S(0, begin), difftest.S(1, begin),
+		difftest.S(1, `UPDATE t SET v = 50 WHERE id = 9`), difftest.Q(0, q),
+		difftest.S(1, fmt.Sprintf(`UPDATE t SET v = 51 WHERE id = %d`, next)),
+		difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+	}}
+}
+
+// numbered is a case that inserts the rows of the query q into a table whose
+// AUTO_INCREMENT ids tell the order they were read in.
+func numbered(name, begin, q string) difftest.Case {
+	return difftest.Case{Name: name, Schema: append([]string{`CREATE TABLE c (n INT AUTO_INCREMENT PRIMARY KEY, id INT NOT NULL)`}, scanSchema...), Seed: scanSeed, Conns: 1,
+		Steps: []difftest.Step{
+			difftest.S(0, begin), difftest.S(0, `INSERT INTO c (id) `+q),
+			difftest.Q(0, `SELECT n, id FROM c ORDER BY n`), difftest.S(0, `COMMIT`),
+		}}
+}
+
+var (
+	// Rows 2, 9 and 10 tie on a. As strings, which detest's own keys are,
+	// their ids come in another order.
+	tieSeed = []string{`INSERT INTO t VALUES (9, 10, 9), (10, 10, 10), (2, 10, 2), (7, 5, 7), (1, 20, 1)`, scanFill}
+
+	// turnedPairs' rows of a = 3 are in the order of b from the last id to the
+	// first.
+	turnedPairs = []string{`INSERT INTO t (id, a, b) VALUES (8, 3, 2), (6, 3, 4), (4, 3, 6), (2, 1, 4)`, pairSeed[1]}
+
+	// turnedSeed's rows are in the same order in the index on a, by v and as
+	// detest reads them, and in another in the primary key.
+	turnedSeed = []string{`INSERT INTO t VALUES (10, 5, 1), (9, 10, 2)`, scanFill}
+)
+
+// A locking read with no ORDER BY returns its rows in the order the scan of
+// the index its WHERE searches meets them, the index's columns and then the
+// primary key.
+func returnedCases(iso, begin string) []difftest.Case {
+	in := func(schema, seed []string, name, q string) difftest.Case {
+		return read(schema, seed, iso+name, begin, q)
+	}
+	return []difftest.Case{
+		in(scanSchema, scanSeed, " returns the rows of a range in the order of its index", `SELECT id FROM t WHERE a >= 5 AND a <= 10 FOR UPDATE`),
+		in(scanSchema, scanSeed, " returns the rows of an IN list in the order of its index", `SELECT id FROM t WHERE a IN (10, 5) FOR SHARE`),
+		in(scanSchema, scanSeed, " returns the rows of an index that does not cover the read in its order", `SELECT id, v FROM t WHERE a >= 5 AND a <= 10 FOR UPDATE`),
+		in(scanSchema, tieSeed, " returns the rows of one key in the order of the primary key", `SELECT id, v FROM t WHERE a = 10 FOR UPDATE`),
+		in(pairSchema, turnedPairs, " returns the rows past a column an equality fixes in the order of the next", `SELECT id, v FROM t WHERE a = 3 AND b IN (6, 2, 4, 6) FOR UPDATE`),
+		in(uniqueSchema, []string{`INSERT INTO t (id, a) VALUES (1, 8), (2, 5), (3, 6)`, `INSERT INTO t (id, a) VALUES ` + seqRows(400, func(i int) string { return fmt.Sprintf("(%d, %d)", 100+i, 1000+i) })},
+			" returns the rows of a unique index in its order", `SELECT id, v FROM t WHERE a IN (8, 5, 7, 6) FOR UPDATE`),
+		in(scanSchema, tieSeed, " returns the rows of a primary key search in its order", `SELECT id, v FROM t WHERE id < 50 FOR UPDATE`),
+		in(scanSchema, tieSeed, " returns the rows of a scan of the whole table in the order of the primary key", `SELECT id, v FROM t WHERE v > 0 FOR UPDATE`),
+		// The read waits for row 9 with rows 1, 2 and 7 locked and row 10 not.
+		heldNine(iso+" leaves the rows past the one a primary key search waits for", begin, `SELECT id, v FROM t WHERE id < 50 FOR UPDATE`, 10),
+		heldNine(iso+" holds the rows before the one a primary key search waits for", begin, `SELECT id, v FROM t WHERE id < 50 FOR UPDATE`, 2),
+		heldNine(iso+" leaves the rows past the one a scan of the whole table waits for", begin, `SELECT id, v FROM t WHERE v > 0 FOR UPDATE`, 10),
+		heldNine(iso+" holds the rows before the one a scan of the whole table waits for", begin, `SELECT id, v FROM t WHERE v > 0 FOR UPDATE`, 2),
+		heldTen(iso+" returns the rows of a read that waited in the order of its index", begin, `SELECT id FROM t WHERE a = 10 FOR UPDATE`),
+		heldTen(iso+" returns the rows of a read that passed one over in the order of its index", begin, `SELECT id FROM t WHERE a <= 10 FOR UPDATE SKIP LOCKED`),
+		numbered(iso+" inserts the rows of a locking read in the order of its index", begin, `SELECT id FROM t WHERE a >= 5 AND a <= 10 FOR UPDATE`),
+		// detest does not know the order of these, and leaves the rows as it
+		// read them. The seeds are ones that order is right for.
+		in(enumSchema, enumSeed, " leaves the rows of an index an ENUM orders", `SELECT id FROM t WHERE b = 5 FOR UPDATE`),
+		in(nameSchema, nameSeed, " leaves the rows of an index a collation orders", `SELECT id FROM t WHERE b = 5 FOR UPDATE`),
+		in(scanSchema, turnedSeed, " leaves the rows of a read with no search that an index covers", `SELECT id FROM t WHERE a + 0 < 50 FOR UPDATE`),
+		in(scanSchema, []string{`INSERT INTO t VALUES (10, 10, 1), (9, 5, 2)`, scanFill}, " leaves the rows a window function orders", `SELECT id, ROW_NUMBER() OVER (ORDER BY v) FROM t WHERE a <= 10 FOR UPDATE`),
+	}
+}
+
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases, backwardCases, duplicateCases, victimCases, fixedCases("read committed", rc), fixedCases("repeatable read", rr), lateCases) {
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases, backwardCases, duplicateCases, victimCases, fixedCases("read committed", rc), fixedCases("repeatable read", rr), lateCases,
+		returnedCases("read committed", rc), returnedCases("repeatable read", rr), []difftest.Case{
+			// It locks the rows it reads at this level, and none at Read
+			// Committed.
+			numbered("repeatable read inserts the rows of a plain read in the order of its index", rr, `SELECT id FROM t WHERE a >= 5 AND a <= 10`),
+			read(scanSchema, scanSeed, "a plain read at serializable returns its rows in the order of its index", ser, `SELECT id, v FROM t WHERE a >= 5 AND a <= 10`),
+			// The read takes the rows of the primary key one by one, so one
+			// that fails on row 9 has locked row 2 and not row 10.
+			{Name: "read committed locks the rows of a primary key search in its order", Schema: scanSchema, Seed: tieSeed, Conns: 3, Steps: []difftest.Step{
+				difftest.S(0, rc), difftest.S(1, rc), difftest.S(1, `UPDATE t SET v = 50 WHERE id = 9`),
+				difftest.Q(0, `SELECT id, v FROM t WHERE id < 50 FOR UPDATE NOWAIT`),
+				difftest.S(2, rc), difftest.Q(2, `SELECT id FROM t WHERE id IN (2, 10) ORDER BY id FOR UPDATE SKIP LOCKED`),
+				difftest.S(2, `COMMIT`), difftest.S(1, `COMMIT`), difftest.S(0, `COMMIT`),
+			}},
+		}) {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
 			difftest.Run(t, backend{}, c)
