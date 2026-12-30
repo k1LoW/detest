@@ -1424,6 +1424,9 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath,
 		}
 	}
 	p := x.accessPath(table, alias, sel.Where, sel.OrderBy, stop)
+	// Decided here and not where the rows are sorted, as followed asks of
+	// x.lockingRead, which is not set there.
+	p.returned = len(sel.OrderBy) == 0 && x.plainRead(p) && x.followed(p)
 	if sel.Limit != nil && x.tx.db.kind.InnoDB() && (ordersByOwnColumnAlias(sel, table, alias) || ordersByAlias(sel) && len(p.scan.ranges) > 1) {
 		// MySQL may follow an index in the order the alias names, or in
 		// none for an alias of a constant, and stop at the LIMIT, where

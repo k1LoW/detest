@@ -453,12 +453,13 @@ func scanCompare(cols, pk []string, a, b Row) int {
 // inScanOrder puts the rows of a statement whose LIMIT stops the scan, or
 // whose scan reads the index from its end, in the order the scan reads the
 // index in, so the rows the LIMIT takes are the ones MySQL's scan reaches
-// first and the ones the scan locked. An ORDER BY the scan follows sorts them
-// afterwards and keeps that order among the rows it ties, which are then in
-// the order of the rest of the index and of the primary key, both from the
-// end for a scan from there.
+// first and the ones the scan locked. The rows of a locking read that p says
+// are returned in that order are put in it too. An ORDER BY the scan follows
+// sorts them afterwards and keeps that order among the rows it ties, which
+// are then in the order of the rest of the index and of the primary key, both
+// from the end for a scan from there.
 func (x *sqlExec) inScanOrder(p *accessPath, rows []jrow) error {
-	if p == nil || p.stop == nil && p.dir == readForward {
+	if p == nil || p.stop == nil && p.dir == readForward && !p.returned {
 		return nil // the scan follows the index at any isolation level, gap locks or not
 	}
 	alias, sr := p.alias, p.scan

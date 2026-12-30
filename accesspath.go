@@ -69,6 +69,12 @@ type accessPath struct {
 	// ORDER BY MySQL drops, as the WHERE fixes every column it names, in a
 	// shape knownDir lists.
 	unsorted bool
+	// returned is set for a locking read with no ORDER BY that returns its
+	// rows in the order its scan meets them. That is the order of the path
+	// detest assumes. MySQL may search an index by a condition searchRange
+	// does not read, such as NOT (a > 10), and returns them in the order of
+	// that index then.
+	returned bool
 	// joined is set for a write that joins other tables. MySQL's optimizer
 	// picks the table it reads first, and reads this one by lookups of the
 	// join's key when that is another, in an order detest does not know.
