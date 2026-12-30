@@ -389,9 +389,9 @@ func (x *sqlExec) recordKeys(table string, sr indexSearch, r Row, mode lockMode,
 // returns those tx did not hold before. When another transaction holds one
 // of them, NOWAIT fails and SKIP LOCKED passes the record over, taking
 // none, and reports it skipped.
-func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockStruct, mode lockMode, policy *sqlir.LockClause) (taken []lockKey, skipped bool, err error) {
+func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockStruct, mode lockMode, reach rowReach, policy *sqlir.LockClause) (taken []lockKey, skipped bool, err error) {
 	tx := x.tx
-	if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode) }) {
+	if policy != nil && (policy.SkipLocked || policy.NoWait) && slices.ContainsFunc(keys, func(k lockKey) bool { return tx.heldByOther(k, mode, reach) }) {
 		if policy.SkipLocked {
 			x.skip(lockKey{table, r.Key()})
 			return nil, true, nil
@@ -402,7 +402,11 @@ func (x *sqlExec) lockKeys(table string, r Row, keys []lockKey, structs []lockSt
 		if _, held := tx.db.locks[k][tx]; !held {
 			taken = append(taken, k)
 		}
-		if err := tx.lockModeAs(k, mode, structs[i]); err != nil {
+		by := reach
+		if k.table != table {
+			by = reachRow // the index's entry, which every way to it conflicts at
+		}
+		if err := tx.lockWith(k, mode, by, structs[i], structs[i]); err != nil {
 			return nil, false, err
 		}
 	}

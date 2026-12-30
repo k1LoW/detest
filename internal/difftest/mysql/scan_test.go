@@ -772,6 +772,95 @@ var backwardCases = []difftest.Case{
 	},
 }
 
+// lighter is a deadlock of a shared reader of an index of schema on a and a
+// writer of the value it read. The reader holds one lock struct less than it
+// would with the row's, which makes it the lighter of the two.
+func lighter(name string, schema []string) difftest.Case {
+	return difftest.Case{Name: name, Schema: schema, Seed: gapSeed, Conns: 2,
+		Steps: []difftest.Step{
+			difftest.S(0, rc), difftest.S(1, rc),
+			difftest.Q(0, `SELECT id FROM t WHERE a = 6 FOR SHARE`),
+			difftest.S(1, holdTwo),
+			difftest.S(1, `UPDATE t SET a = 11 WHERE id = 6`),
+			difftest.S(0, `UPDATE t SET v = 2 WHERE id = 2`),
+			difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`),
+			difftest.Q(1, `SELECT id, a, v FROM t WHERE id < 100 ORDER BY id`),
+		},
+	}
+}
+
+// beside is a case where conn 0 runs first and conn 1 then, each in a
+// transaction begin starts, and both commit.
+func beside(schema, seed []string, name, begin string, first difftest.Step, then ...difftest.Step) difftest.Case {
+	steps := append([]difftest.Step{difftest.S(0, begin), difftest.S(1, begin), first}, then...)
+	return difftest.Case{Name: name, Schema: schema, Seed: seed, Conns: 2,
+		Steps: append(steps, difftest.S(0, `COMMIT`), difftest.S(1, `COMMIT`), difftest.Q(1, `SELECT * FROM t WHERE id < 100 ORDER BY id`))}
+}
+
+// MySQL serves a shared locking read from a secondary index alone when that
+// index, with the primary key its entries end in, holds every column the read
+// uses. It locks the entries and the gaps around them, and no row. A statement
+// that looks a row up by its primary key goes to the row at once, so it passes
+// the read, unless it moves or deletes the entry.
+func coveredCases(iso, begin string) []difftest.Case {
+	covering := []string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, KEY (a))`}
+	one, some := difftest.Q(0, `SELECT id FROM t WHERE a = 6 FOR SHARE`), difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 FOR SHARE`)
+	write := difftest.S(1, holdSix)
+	var cases []difftest.Case
+	addIn := func(schema, seed []string, name string, first difftest.Step, then ...difftest.Step) {
+		cases = append(cases, beside(schema, seed, iso+" "+name, begin, first, then...))
+	}
+	add := func(name string, first difftest.Step, then ...difftest.Step) {
+		addIn(outerSchema, outerSeed, name, first, then...)
+	}
+	for _, r := range []struct {
+		kind string
+		read difftest.Step
+	}{{"a value", one}, {"a range", some}} {
+		add("an update by the primary key passes a shared read of an index alone by "+r.kind, r.read, write, difftest.S(1, `UPDATE t SET v = 2 WHERE id = 6`))
+		add("an update by the primary key waits to move an entry a shared read holds by "+r.kind, r.read, difftest.S(1, `UPDATE t SET a = 11 WHERE id = 6`))
+		add("a delete by the primary key waits for an entry a shared read holds by "+r.kind, r.read, difftest.S(1, `DELETE FROM t WHERE id = 6`))
+		add("a NOWAIT read by the primary key passes a shared read of an index alone by "+r.kind, r.read, difftest.Q(1, `SELECT v FROM t WHERE id = 6 FOR UPDATE NOWAIT`))
+		add("a SKIP LOCKED read by the primary key takes the row of an entry a shared read holds by "+r.kind, r.read, difftest.Q(1, `SELECT v FROM t WHERE id = 6 FOR UPDATE SKIP LOCKED`))
+	}
+	add("an update by the primary key passes the entry past a shared read's range", some, difftest.S(1, `UPDATE t SET v = 1 WHERE id = 10`))
+	add("a shared read of an index alone passes an update by the primary key", difftest.S(0, holdSix), difftest.Q(1, some.SQL))
+	add("a shared read of an index alone passes a read by the primary key", difftest.Q(0, `SELECT v FROM t WHERE id = 6 FOR UPDATE`), difftest.Q(1, one.SQL))
+	add("a NOWAIT shared read of an index alone passes an update by the primary key", difftest.S(0, holdSix), difftest.Q(1, `SELECT id FROM t WHERE a = 6 FOR SHARE NOWAIT`))
+	add("a SKIP LOCKED shared read of an index alone takes a row held by its primary key", difftest.S(0, holdSix), difftest.Q(1, `SELECT id FROM t WHERE a BETWEEN 5 AND 9 FOR SHARE SKIP LOCKED`))
+	add("a shared read of an index alone waits for an entry its row leaves", difftest.S(0, `UPDATE t SET a = 11 WHERE id = 6`), difftest.Q(1, some.SQL))
+	add("a shared read of an index alone waits for the entry of a deleted row", difftest.S(0, `DELETE FROM t WHERE id = 6`), difftest.Q(1, some.SQL))
+	add("a transaction updates again by the primary key the row of an entry a shared read holds", difftest.S(1, holdSix), one, difftest.S(1, `UPDATE t SET v = 2 WHERE id = 6`),
+		difftest.S(1, `INSERT INTO t (id, a) VALUES (6, 6) ON DUPLICATE KEY UPDATE v = 3`))
+	add("an update by the primary key passes a count over an index", difftest.Q(0, `SELECT COUNT(*) FROM t WHERE a BETWEEN 5 AND 9 FOR SHARE`), write)
+	add("an update by the primary key passes a shared read of an IN list", difftest.Q(0, `SELECT id FROM t WHERE a IN (4, 6) FOR SHARE`), write)
+	add("an update by the primary key passes a shared read with a limit", difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 4 AND 9 ORDER BY a LIMIT 2 FOR SHARE`), write)
+	add("an update by the primary key passes an insert from a select of an index", difftest.S(0, `INSERT INTO o SELECT id + 10, a FROM t WHERE a = 6`), write)
+	addIn(uniqueSchema, gapSeed, "an update by the primary key passes a shared read of a unique index alone", one, write)
+	addIn(pairSchema, pairSeed, "an update by the primary key passes a shared read of a part of an index", difftest.Q(0, `SELECT b FROM t WHERE a = 3 FOR SHARE`), write)
+	addIn(covering, gapSeed, "a read by the primary key passes a shared read of an index that holds the row", difftest.Q(0, `SELECT * FROM t WHERE a = 6 FOR SHARE`), difftest.Q(1, `SELECT a FROM t WHERE id = 6 FOR UPDATE`))
+
+	// A read that goes to the rows locks them.
+	add("an update by the primary key waits for an exclusive read of an index", difftest.Q(0, `SELECT id FROM t WHERE a = 6 FOR UPDATE`), write)
+	add("an update by the primary key waits for a shared read past its index", difftest.Q(0, `SELECT id, v FROM t WHERE a = 6 FOR SHARE`), write)
+	add("an update by the primary key waits for a shared read whose condition is past its index", difftest.Q(0, `SELECT id FROM t WHERE a = 6 AND v = 0 FOR SHARE`), write)
+	add("an update by the primary key waits for a transaction that read the row after its entry", one, difftest.Q(0, `SELECT v FROM t WHERE id = 6 FOR SHARE`), write)
+	// MySQL reads these by the entries too, by its optimizer's choice and in
+	// ways detest finds no index for.
+	add("a scan of an index waits for a shared read of it", some, difftest.Q(1, `SELECT id FROM t WHERE a + 0 = 6 FOR UPDATE`))
+	add("a NOWAIT scan of an index fails on a shared read of it", some, difftest.Q(1, `SELECT id FROM t WHERE a + 0 = 6 FOR UPDATE NOWAIT`))
+	add("an update by a negated condition waits for a shared read of an index", some, difftest.S(1, `UPDATE t SET v = 1 WHERE NOT (a > 7)`))
+	add("an update by a range of the primary key and a negated condition waits for a shared read of an index", some, difftest.S(1, `UPDATE t SET v = 1 WHERE id > 0 AND NOT (a > 7)`))
+	add("a read by a subquery's value waits for a shared read of an index", some, difftest.Q(1, `SELECT v FROM t WHERE a = (SELECT n FROM o WHERE id = 1) FOR UPDATE`))
+	add("an update by the key of a join waits for a shared read of an index", some, difftest.S(1, `UPDATE t JOIN o ON t.a = o.n SET t.v = 1 WHERE o.id = 1`))
+	add("a read grouped by an index waits for a shared read of it", some, difftest.Q(1, `SELECT a, COUNT(v) FROM t GROUP BY a HAVING a = 6 FOR UPDATE`))
+	add("a scan of an index waits for a shared read of it though the transaction has the row by its primary key", difftest.S(1, holdSix), one, difftest.Q(1, `SELECT id FROM t WHERE a + 0 = 6 FOR UPDATE`))
+	add("a shared read of an index waits for a scan of it", difftest.Q(0, `SELECT id FROM t WHERE a + 0 = 6 FOR UPDATE`), difftest.Q(1, some.SQL))
+	add("a shared read of an index waits for a scan of it by a transaction that updated the row before", difftest.S(0, holdSix),
+		difftest.Q(0, `SELECT id FROM t WHERE a + 0 = 6 FOR UPDATE`), difftest.Q(1, one.SQL))
+	return cases
+}
+
 // An insert of a key the primary key holds finds the record and fails on it
 // without asking for the gap around it. A value an index holds is put beside
 // it, into the gap, and one of a unique index waits for the record.
@@ -1010,7 +1099,14 @@ func returnedCases(iso, begin string) []difftest.Case {
 }
 
 func TestDiffScan(t *testing.T) {
-	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases, backwardCases, duplicateCases, victimCases, fixedCases("read committed", rc), fixedCases("repeatable read", rr), lateCases,
+	for _, c := range slices.Concat(scanCases, sortedCases, selfCases, waitCases, gapCases, backwardCases, coveredCases("read committed", rc), coveredCases("repeatable read", rr), []difftest.Case{
+		lighter("a deadlock rolls back a shared reader of an index that holds its columns", gapSchema),
+		// MySQL reads the index on the expression here, which holds no a, and
+		// not KEY (a), which holds every column the read uses.
+		beside([]string{`CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, v INT NOT NULL DEFAULT 0, KEY (a), UNIQUE KEY ((a * 1000 + id)))`}, gapSeed, "an update by the primary key waits for a shared read of an index on an expression", rc,
+			difftest.Q(0, `SELECT id FROM t WHERE a BETWEEN 5 AND 7 AND a * 1000 + id = 6006 FOR SHARE`), difftest.S(1, holdSix)),
+		lighter("a deadlock rolls back a shared reader of a unique index that holds its columns", uniqueSchema),
+	}, duplicateCases, victimCases, fixedCases("read committed", rc), fixedCases("repeatable read", rr), lateCases,
 		returnedCases("read committed", rc), returnedCases("repeatable read", rr), []difftest.Case{
 			// It locks the rows it reads at this level, and none at Read
 			// Committed.

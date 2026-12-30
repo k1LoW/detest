@@ -1343,7 +1343,15 @@ rows:
 				if path != nil && path.indexOnly && a == path.alias {
 					return nil // its index entry is locked
 				}
-				if (sel.Lock.SkipLocked || sel.Lock.NoWait) && x.tx.heldByOther(lk, mode) {
+				// The scan came to the rows it locked by their entries. A row
+				// put into the range behind it is none of them.
+				reach := reachRow
+				if path != nil && a == path.alias {
+					if reach = path.reach; reach == reachEntry && !x.tx.entryOnly[lk] {
+						reach = reachScan
+					}
+				}
+				if (sel.Lock.SkipLocked || sel.Lock.NoWait) && x.tx.heldByOther(lk, mode, reach) {
 					if sel.Lock.SkipLocked {
 						return errSkipLocked
 					}
@@ -1351,7 +1359,7 @@ rows:
 						return x.tx.db.kind.Error(sqlir.LockNotAvailable, fmt.Sprintf("could not obtain lock on row in relation %q", relname(table)), relname(table), "", "")
 					}
 				}
-				return x.tx.lockMode(lk, mode)
+				return x.tx.lockReached(lk, mode, reach)
 			})
 			if errors.Is(err, errSkipLocked) {
 				continue rows
@@ -1439,6 +1447,7 @@ func (x *sqlExec) rangeLocks(sel *sqlir.SelectStmt, plan lockPlan) (*accessPath,
 		// rows, where detest locks the whole search.
 		return nil, x.unsupported("a locking read with LIMIT and DISTINCT, GROUP BY or a window function")
 	}
+	p.reach = p.searchReach()
 	defer x.pushDown(sel, p)()
 	if err := x.lockPath(p, mode, sel.Lock); err != nil {
 		return nil, err
@@ -1465,7 +1474,8 @@ func (x *sqlExec) anyRow(table string) Row {
 // pushDown sets x.pushdown for a locking read's search of a table by p,
 // when it goes through a secondary index that does not hold every column
 // the read uses of table, and returns the function that clears it. It sets
-// p.indexOnly when the index does hold them.
+// p.indexOnly when the index does hold them, and p.reach for a read from the
+// start of the index.
 func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, p *accessPath) func() {
 	sr := p.search
 	def := x.tx.db.defs[p.table]
@@ -1474,6 +1484,9 @@ func (x *sqlExec) pushDown(sel *sqlir.SelectStmt, p *accessPath) func() {
 	}
 	x.pushdown = !x.covers(sel, p.table, p.alias, sr.cols)
 	p.indexOnly = p.dir == readBackward && !p.unsure && lockModeOf(sel.Lock) == lockShare && !x.pushdown
+	if x.readsEntries(sel, p) {
+		p.reach = reachEntry
+	}
 	return func() { x.pushdown = false }
 }
 

@@ -344,7 +344,7 @@ func (s *scan) lockEntry(r Row, kind string, withRow bool) (taken []lockKey, ski
 	}
 	if kind != "next-key" || !s.follows {
 		taken, skipped, err = s.lockRecords(r, keys, structs)
-		if skipped && kind == "next-key" && s.desc && tx.heldByOther(keys[0], s.mode) {
+		if skipped && kind == "next-key" && s.desc && tx.heldByOther(keys[0], s.mode, s.p.reach) {
 			s.split(r)
 		}
 		return taken, skipped, err
@@ -361,7 +361,7 @@ func (s *scan) lockEntry(r Row, kind string, withRow bool) (taken []lockKey, ski
 	}
 	s.reach(s.passed(r))
 	taken, skipped, err = s.lockRecords(r, keys, structs)
-	if err != nil && len(tx.conflicting(keys[0], s.mode)) > 0 {
+	if err != nil && len(tx.conflicting(keys[0], s.mode, s.p.reach)) > 0 {
 		// The index's record was not granted, and its gap goes with it. When
 		// the row's lock is the one that failed, InnoDB holds the record's.
 		if before == nil {
@@ -372,7 +372,7 @@ func (s *scan) lockEntry(r Row, kind string, withRow bool) (taken []lockKey, ski
 		tx.gapChanged(s.held)
 		tx.freeGaps(map[string]bool{table: true})
 	}
-	if skipped && s.desc && tx.heldByOther(keys[0], s.mode) {
+	if skipped && s.desc && tx.heldByOther(keys[0], s.mode, s.p.reach) {
 		s.split(r)
 	}
 	return taken, skipped, err
@@ -386,16 +386,16 @@ func (s *scan) lockEntry(r Row, kind string, withRow bool) (taken []lockKey, ski
 func (s *scan) lockRecords(r Row, keys []lockKey, structs []lockStruct) (taken []lockKey, skipped bool, err error) {
 	x, table := s.x, s.p.table
 	if s.p.dir == readForward || s.p.unsure || len(keys) < 2 {
-		return x.lockKeys(table, r, keys, structs, s.mode, s.policy)
+		return x.lockKeys(table, r, keys, structs, s.mode, s.p.reach, s.policy)
 	}
-	taken, skipped, err = x.lockKeys(table, r, keys[:1], structs[:1], s.mode, s.policy)
+	taken, skipped, err = x.lockKeys(table, r, keys[:1], structs[:1], s.mode, s.p.reach, s.policy)
 	if err != nil || skipped {
 		return taken, skipped, err
 	}
 	if cur, ok := x.tx.view(table, r.Key()); !ok || s.entry(cur) != s.entry(r) {
 		return taken, false, nil
 	}
-	row, skipped, err := x.lockKeys(table, r, keys[1:], structs[1:], s.mode, s.policy)
+	row, skipped, err := x.lockKeys(table, r, keys[1:], structs[1:], s.mode, s.p.reach, s.policy)
 	return append(taken, row...), skipped, err
 }
 
@@ -488,7 +488,7 @@ func (s *scan) leaveBelow() error {
 				end = s.entryBelow(end)
 				continue
 			}
-			if lk := (lockKey{p.table, end.Key()}); tx.heldByOther(lk, s.mode) {
+			if lk := (lockKey{p.table, end.Key()}); tx.heldByOther(lk, s.mode, p.reach) {
 				if _, ok := tx.db.committed[p.table][lk.key]; ok {
 					return nil
 				}
@@ -573,7 +573,7 @@ func (x *sqlExec) lockBelow(p *accessPath, mode lockMode, policy *sqlir.LockClau
 		if !s.steps[0][0].contains(keyOf(r, s.sr.key)) {
 			continue
 		}
-		if x.tx.heldByOther(lockKey{p.table, r.Key()}, mode) {
+		if x.tx.heldByOther(lockKey{p.table, r.Key()}, mode, p.reach) {
 			if !passes {
 				return nil
 			}
@@ -598,7 +598,7 @@ func (s *scan) stop(r Row) error {
 		if end := rangeEnd(s.steps[s.at][0], key, s.entries()); end != nil {
 			gap.hi, gap.hasHi, gap.hiOpen = keyOf(end, key), true, true
 			keys, structs := x.recordKeys(table, s.sr, end, s.mode, "next-key", !x.pushdown)
-			if _, _, err := x.lockKeys(table, end, keys, structs, s.mode, nil); err != nil {
+			if _, _, err := x.lockKeys(table, end, keys, structs, s.mode, s.p.reach, nil); err != nil {
 				return err
 			}
 		}

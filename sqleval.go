@@ -2114,7 +2114,7 @@ func (x *sqlExec) callFunc(name string, args []any) (any, error) {
 			valuesKey(&kb, d(i))
 		}
 		lk := lockKey{"__advisory__", kb.String()}
-		if name == "pg_try_advisory_xact_lock" && x.tx.heldByOther(lk, lockUpdate) {
+		if name == "pg_try_advisory_xact_lock" && x.tx.heldByOther(lk, lockUpdate, reachRow) {
 			x.tx.depProbe(lk)
 			return false, nil
 		}

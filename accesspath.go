@@ -59,8 +59,10 @@ type accessPath struct {
 	ref bool
 	// indexOnly is set for a shared locking read from the end of a secondary
 	// index that holds every column it reads, which does not go to the rows.
-	// detest locks the rows of such a read from the start of an index.
+	// Such a read from the start of an index comes to the rows by reachEntry.
 	indexOnly bool
+	// reach is how the statement comes to the rows it locks.
+	reach rowReach
 	// took is the primary keys of the rows a scan for a descending ORDER BY
 	// matched at Read Committed. A row put into the range behind the scan
 	// while it waited is none of them.
@@ -194,12 +196,7 @@ func (x *sqlExec) knownDir(p *accessPath, order []sqlir.OrderKey) (dir readDir, 
 	if def == nil || len(sr.key) == 0 || len(sr.ranges) == 0 || len(sqlir.Selects(p.where)) > 0 || x.truncatedSearch(p) || !x.plainRead(p) {
 		return 0, false
 	}
-	binary := false
-	walkNodes(p.where, func(n any) {
-		k, ok := n.(*sqlir.Const)
-		binary = binary || ok && k.Binary
-	})
-	if binary {
+	if binaryLiteral(p.where) {
 		return 0, false // detest searches by the literal's text, so it reads another range
 	}
 	if len(def.pk) == 0 && !x.clustered(p.table, sr) {
@@ -262,6 +259,58 @@ func (x *sqlExec) knownDir(p *accessPath, order []sqlir.OrderKey) (dir readDir, 
 		return 0, false
 	}
 	return readBackward, true
+}
+
+// binaryLiteral reports a condition with an x'..' literal.
+func binaryLiteral(where sqlir.Expr) bool {
+	found := false
+	walkNodes(where, func(n any) {
+		k, ok := n.(*sqlir.Const)
+		found = found || ok && k.Binary
+	})
+	return found
+}
+
+// searchReach is reachKey for a search that fixes every column of the primary
+// key to one value, and reachScan for any other. A list of values is none, as
+// MySQL may read another index for it, and neither is the search of a table
+// joined to others, whose keys may come from them.
+func (p *accessPath) searchReach() rowReach {
+	sr := p.search
+	if sr.index == "PRIMARY" && sr.unique && sr.consts == len(sr.cols) && len(sr.ranges) == 1 && !p.joined {
+		return reachKey
+	}
+	return reachScan
+}
+
+// rowReach is p.reach, for a statement that may have no path.
+func (p *accessPath) rowReach() rowReach {
+	if p == nil {
+		return reachRow
+	}
+	return p.reach
+}
+
+// readsEntries reports a shared locking read by p from the start of a
+// secondary index that holds every column it reads, for which MySQL locks the
+// entries and not the rows.
+//
+// A read is taken for one only in the shapes MySQL was compared in, as a lock
+// detest leaves out by mistake lets a write through that waits in production.
+// The rest lock the rows. Those are a join, a nested read, one with a subquery
+// or an x'..' literal, one by an expression MySQL may search another index
+// for, an index that holds a part of a column, an ENUM, a SET or a
+// case-insensitive column, and a table with no primary key, whose rows no
+// lookup reaches by it.
+func (x *sqlExec) readsEntries(sel *sqlir.SelectStmt, p *accessPath) bool {
+	def, sr := x.tx.db.defs[p.table], p.search
+	missing := func(c string) bool { return !slices.Contains(sr.cols, c) && !slices.Contains(def.pk, c) }
+	// covers takes a * for a read of a column the index does not hold, which
+	// it is not when the index holds the whole row.
+	return len(def.pk) > 0 && !p.unsure && p.dir != readBackward && lockModeOf(sel.Lock) == lockShare &&
+		(x.covers(sel, p.table, p.alias, sr.cols) || !slices.ContainsFunc(def.columns, missing)) &&
+		len(sel.Joins) == 0 && !x.lockingNested && len(sqlir.Selects(sel)) == 1 && !binaryLiteral(p.where) &&
+		!x.truncatedSearch(p) && !slices.ContainsFunc(sr.key, def.otherOrder)
 }
 
 // plainRead reports a statement whose ORDER BY orders the rows of the search

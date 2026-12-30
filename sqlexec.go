@@ -2254,7 +2254,7 @@ func (x *sqlExec) execInsert(ins *sqlir.InsertStmt) (*sqlResult, error) {
 		// from every value: a key made from an id column alone can match a
 		// row with other unique values, which Postgres would not wait on.
 		_, keyedByID := row["id"]
-		if noPK && len(x.tx.conflicting(lk, lockUpdate)) > 0 && (keyedByID || !x.inUniqueIndex(table, row)) {
+		if noPK && len(x.tx.conflicting(lk, lockUpdate, reachRow)) > 0 && (keyedByID || !x.inUniqueIndex(table, row)) {
 			return nil, x.unsupported("a row equal to one another transaction is writing in a table without a primary key")
 		}
 		if !noPK {
@@ -2605,6 +2605,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 	moved := map[string]bool{} // the keys of the rows given another
 	var matched int64          // LIMIT counts the rows matched, changed or not
 	// apply updates the row of c if it still matches, once it is locked.
+	var path *accessPath
 	apply := func(c jrow) error {
 		key := c.base.Key()
 		c, joined, err := x.lockJoinedReads(up.From, c)
@@ -2615,7 +2616,7 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 			return nil // a joined row it waited for is gone
 		}
 		mode := x.tx.db.updateLock(table, assignedColumns(up.Set))
-		key, cur, ok, err := x.tx.lockLatest(table, key, func(lk lockKey) error { return x.tx.lockMode(lk, mode) })
+		key, cur, ok, err := x.tx.lockLatest(table, key, func(lk lockKey) error { return x.tx.lockReached(lk, mode, path.rowReach()) })
 		if err != nil {
 			return err
 		}
@@ -2695,10 +2696,10 @@ func (x *sqlExec) execUpdate(up *sqlir.UpdateStmt) (*sqlResult, error) {
 			changed = append(changed, c) // ON UPDATE CURRENT_TIMESTAMP changes it too
 		}
 	}
-	var path *accessPath
 	if x.tx.db.kind.InnoDB() {
 		path = x.accessPath(table, alias, up.Where, up.OrderBy, stop)
 		path.joined = len(up.From) > 0
+		path.reach = path.searchReach()
 	}
 	if x.rowByRow(path, changed) {
 		n, err := x.count(up.Limit, "LIMIT", nil)
@@ -2803,8 +2804,9 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 	out := x.returningResult(del.Returning, x.tableCols(table), alias)
 	done := map[string]bool{}
 	// apply deletes the row of c if it still matches, once it is locked.
+	var path *accessPath
 	apply := func(c jrow) error {
-		key, cur, ok, err := x.tx.lockLatest(table, c.base.Key(), x.tx.lock)
+		key, cur, ok, err := x.tx.lockLatest(table, c.base.Key(), func(lk lockKey) error { return x.tx.lockReached(lk, lockUpdate, path.rowReach()) })
 		if err != nil {
 			return err
 		}
@@ -2832,10 +2834,10 @@ func (x *sqlExec) execDelete(del *sqlir.DeleteStmt) (*sqlResult, error) {
 		out.affected++
 		return x.appendReturningIn(out, del.Returning, cur, c.rebind(alias, cur).env(nil))
 	}
-	var path *accessPath
 	if x.tx.db.kind.InnoDB() {
 		path = x.accessPath(table, alias, del.Where, del.OrderBy, stop)
 		path.joined = len(del.Using) > 0
+		path.reach = path.searchReach()
 	}
 	if x.rowByRow(path, nil) {
 		n, err := x.count(del.Limit, "LIMIT", nil)
