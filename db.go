@@ -2276,6 +2276,10 @@ type Tx struct {
 	// writer: rows it put into a primary key and index entries it wrote or
 	// removed, which turn explicit when another transaction waits for one.
 	implicit map[lockKey]bool
+	// entryOnly is the rows the transaction holds for a shared read that
+	// locks their index entries alone, and keyOnly the ones it holds
+	// exclusively by lookups of the primary key. Neither waits for the other.
+	entryOnly, keyOnly map[lockKey]bool
 	// grants is the lock structs each of the transaction's locks was
 	// granted in, which a request a granted lock covers does not add to.
 	grants map[lockKey][]lockStruct

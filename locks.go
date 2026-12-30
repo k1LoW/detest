@@ -40,11 +40,33 @@ func (m lockMode) conflicts(o lockMode) bool {
 // took.
 type rowLock map[*Tx]lockMode
 
+// rowReach is how a statement on InnoDB comes to a row it locks. A shared read
+// MySQL serves from a secondary index alone locks the index's entry and not
+// the row. A writer that goes by an index meets that lock at the entry, and one
+// that looks the row up by its primary key does not meet it. detest does not
+// know which index MySQL reads for a statement, so the read keeps a hold on the
+// row, which only a lookup by the primary key passes. Whatever index the
+// statistics have MySQL pick, that lookup goes to the row at once.
+type rowReach int
+
+const (
+	// reachRow is a row locked with no search of the statement's own, such as
+	// by an insert, a foreign key check or an operation of Tx.
+	reachRow rowReach = iota
+	// reachScan is a row a search came to by a way MySQL may choose.
+	reachScan
+	// reachKey is a row looked up by the whole of its primary key.
+	reachKey
+	// reachEntry is a row whose entry alone a shared read locks on MySQL.
+	reachEntry
+)
+
 // rowWait is the lock a blocked process waits for.
 type rowWait struct {
-	key  lockKey
-	mode lockMode
-	tx   *Tx
+	key   lockKey
+	mode  lockMode
+	reach rowReach
+	tx    *Tx
 	// insert is the row an InnoDB insert waits to put into a gap another
 	// transaction locked, and old the row it updates, if it is an update
 	// moving an index value.
@@ -63,7 +85,7 @@ func (w *rowWait) blockers() []*Tx {
 	if w.writers {
 		return w.tx.writersOf(w.key)
 	}
-	return w.tx.conflicting(w.key, w.mode)
+	return w.tx.conflicting(w.key, w.mode, w.reach)
 }
 
 // writersOf returns the transactions other than tx that hold lk as the
@@ -174,13 +196,18 @@ func (tx *Tx) awaitWriters(lk lockKey) error {
 }
 
 // conflicting returns the transactions other than tx whose hold on lk
-// conflicts with mode.
-func (tx *Tx) conflicting(lk lockKey, mode lockMode) []*Tx {
+// conflicts with mode, for a statement that comes to the row by reach.
+func (tx *Tx) conflicting(lk lockKey, mode lockMode, reach rowReach) []*Tx {
+	// A statement locks its row more than once, and a reader of the entry may
+	// come in between. A scan of a row the transaction has by its primary key
+	// waits for the reader all the same, as MySQL may come to it by the entry.
+	passes := reach == reachKey || reach == reachRow && tx.db.locks[lk][tx] > lockShare
 	var out []*Tx
 	for o, m := range tx.db.locks[lk] {
-		if o != tx && m.conflicts(mode) {
-			out = append(out, o)
+		if o == tx || !m.conflicts(mode) || passes && o.entryOnly[lk] || reach == reachEntry && o.keyOnly[lk] {
+			continue
 		}
+		out = append(out, o)
 	}
 	return out
 }
@@ -193,17 +220,22 @@ func (tx *Tx) lock(lk lockKey) error { return tx.lockMode(lk, lockUpdate) }
 // a deadlock error, as Postgres's detector does; a cycle through a mutex or
 // another transaction of this process hangs in Postgres and is reported.
 func (tx *Tx) lockMode(lk lockKey, mode lockMode) error {
+	return tx.lockReached(lk, mode, reachRow)
+}
+
+// lockReached is lockMode for a row a statement comes to by reach.
+func (tx *Tx) lockReached(lk lockKey, mode lockMode, reach rowReach) error {
 	var key lockStruct
 	if !strings.HasPrefix(lk.table, "\x00") {
 		key = structKey(lk.table, "PRIMARY", mode, "record")
 	}
-	return tx.lockModeAs(lk, mode, key)
+	return tx.lockWith(lk, mode, reach, key, key)
 }
 
 // lockModeAs is lockMode for a lock InnoDB keeps in the lock struct key,
 // which a wait for it weighs too.
 func (tx *Tx) lockModeAs(lk lockKey, mode lockMode, key lockStruct) error {
-	return tx.lockWith(lk, mode, key, key)
+	return tx.lockWith(lk, mode, reachRow, key, key)
 }
 
 // lockImplicit takes the lock InnoDB holds implicitly on a record the
@@ -211,12 +243,12 @@ func (tx *Tx) lockModeAs(lk lockKey, mode lockMode, key lockStruct) error {
 // removes: no lock struct, and, as a statement's rollback undoes the write,
 // no lock left once it fails. A wait for it weighs as wait does.
 func (tx *Tx) lockImplicit(lk lockKey, wait lockStruct) error {
-	return tx.lockWith(lk, lockUpdate, lockStruct{}, wait)
+	return tx.lockWith(lk, lockUpdate, reachRow, lockStruct{}, wait)
 }
 
 // lockWith takes a lock that InnoDB keeps in the struct grant once granted,
 // none for an implicit lock, and in the struct wait while it waits.
-func (tx *Tx) lockWith(lk lockKey, mode lockMode, grant, wait lockStruct) error {
+func (tx *Tx) lockWith(lk lockKey, mode lockMode, reach rowReach, grant, wait lockStruct) error {
 	// Another goroutine using the transaction may have had it aborted, such
 	// as by a deadlock, while this operation stood at its yield point after
 	// its own check. Postgres refuses any statement of an aborted
@@ -233,20 +265,25 @@ func (tx *Tx) lockWith(lk lockKey, mode lockMode, grant, wait lockStruct) error 
 	}
 	var cancelWait func()
 	for {
-		conflict := tx.conflicting(lk, mode)
+		conflict := tx.conflicting(lk, mode, reach)
 		if len(conflict) == 0 {
 			holders := tx.db.locks[lk]
 			if holders == nil {
 				holders = rowLock{}
 				tx.db.locks[lk] = holders
 			}
-			if cur, held := holders[tx]; !held {
+			cur, held := holders[tx]
+			tx.noteReach(lk, mode, reach, cur)
+			if !held {
 				holders[tx] = mode
 				tx.locks = append(tx.locks, lk)
 				tx.db.effects++
 			} else if mode > cur {
 				holders[tx] = mode
 				tx.db.effects++
+			}
+			if tx.entryOnly[lk] {
+				return nil // InnoDB has no lock on the row, which a struct would weigh
 			}
 			if grant == (lockStruct{}) && tx.db.kind.InnoDB() {
 				if tx.implicit == nil {
@@ -269,10 +306,43 @@ func (tx *Tx) lockWith(lk lockKey, mode lockMode, grant, wait lockStruct) error 
 			}
 			return nil
 		}
-		if err := tx.awaitOnce(rowWait{key: lk, mode: mode, tx: tx}, conflict, wait, &cancelWait); err != nil {
+		if err := tx.awaitOnce(rowWait{key: lk, mode: mode, reach: reach, tx: tx}, conflict, wait, &cancelWait); err != nil {
 			return err
 		}
 	}
+}
+
+// noteReach records how tx came to the row of lk, which it holds in the mode
+// held, 0 for none, and is now granted in mode. What the lock is known by is
+// its strongest reach, as a scan that locks a row a lookup locked before may
+// have locked its entry too.
+func (tx *Tx) noteReach(lk lockKey, mode lockMode, reach rowReach, held lockMode) {
+	if reach == reachEntry {
+		if held == 0 {
+			tx.entryOnly = setKey(tx.entryOnly, lk)
+		}
+		return
+	}
+	if tx.entryOnly[lk] {
+		delete(tx.entryOnly, lk)
+		tx.db.effects++
+	}
+	switch {
+	case mode <= lockShare:
+	case reach == reachKey && held <= lockShare:
+		tx.keyOnly = setKey(tx.keyOnly, lk)
+	case reach == reachScan && tx.keyOnly[lk]:
+		delete(tx.keyOnly, lk)
+		tx.db.effects++
+	}
+}
+
+func setKey(m map[lockKey]bool, lk lockKey) map[lockKey]bool {
+	if m == nil {
+		m = map[lockKey]bool{}
+	}
+	m[lk] = true
+	return m
 }
 
 // awaitOnce blocks tx in the wait w for the transactions in conflict, which
@@ -692,6 +762,8 @@ func (tx *Tx) releaseLocks(keys []lockKey) {
 		delete(tx.grants, lk)
 		delete(tx.implicit, lk)
 		delete(tx.explicit, lk)
+		delete(tx.entryOnly, lk)
+		delete(tx.keyOnly, lk)
 		if len(holders) == 0 {
 			delete(tx.db.locks, lk)
 		}
@@ -768,8 +840,8 @@ func (tx *Tx) wakeNow(keys map[lockKey]bool) {
 // conflicts with mode, for NOWAIT, SKIP LOCKED and the try locks, which give
 // up on the lock rather than wait. It marks the holders as passed over, so a
 // read that waits instead asks conflicting directly.
-func (tx *Tx) heldByOther(lk lockKey, mode lockMode) bool {
-	holders := tx.conflicting(lk, mode)
+func (tx *Tx) heldByOther(lk lockKey, mode lockMode, reach rowReach) bool {
+	holders := tx.conflicting(lk, mode, reach)
 	markPassedOver(holders)
 	return len(holders) > 0
 }
